@@ -1,0 +1,81 @@
+# deploy/Caddyfile
+# Automatic HTTPS (Let's Encrypt / ZeroSSL) for Caisson Control Plane & Discovery Endpoints.
+{
+	email ops@caisson.tools
+}
+
+api.caisson.tools {
+	@compressible not path /mcp /mcp/*
+	encode @compressible zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	@mcp path /mcp /mcp/* /v1/* /healthz
+	handle @mcp {
+		reverse_proxy mcp-server:8787 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		respond "Caisson API — MCP endpoint is at https://api.caisson.tools/mcp (docs: https://caisson.tools/llms.txt)" 404
+	}
+}
+
+www.caisson.tools {
+	redir https://caisson.tools{uri} permanent
+}
+
+caisson.tools {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Root /llms.txt (llms.txt v2)
+	handle /llms.txt {
+		root * /srv/caisson-public
+		header Content-Type "text/markdown; charset=utf-8"
+		header Cache-Control "public, max-age=300"
+		file_server
+	}
+
+	# A2A v1.0 Agent Card + legacy v0.3 alias
+	handle /.well-known/agent-card.json {
+		root * /srv/caisson-public
+		header Content-Type "application/a2a+json; charset=utf-8"
+		header Cache-Control "public, max-age=3600"
+		header Access-Control-Allow-Origin "*"
+		file_server
+	}
+
+	handle /.well-known/agent.json {
+		root * /srv/caisson-public
+		rewrite * /.well-known/agent-card.json
+		header Content-Type "application/a2a+json; charset=utf-8"
+		header Cache-Control "public, max-age=3600"
+		header Access-Control-Allow-Origin "*"
+		file_server
+	}
+
+	# Dynamic workspace discovery & Stuck-State Capture Markdown routes (proxied to control plane)
+	@dynamic_md path /w/* /artifacts/*
+	handle @dynamic_md {
+		reverse_proxy mcp-server:8787
+	}
+
+	handle {
+		root * /srv/caisson-public
+		try_files {path} /llms.txt
+		file_server
+	}
+}

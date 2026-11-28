@@ -1,0 +1,72 @@
+{
+  "audit_version": "formalization-audit@v1",
+  "status": "pending_human_stage_c",
+  "node_id": "nd_math05_zeta_conj",
+  "audit_node_id": "nd_audit05_zeta_conj",
+  "target_declaration": "CaissonMathMVP.riemannZeta_conj",
+  "target_file": "spec/target_statements/nd_math05_zeta_conj.lean",
+  "target_sha256": "e00914fbcc632d4ae3f53c1c0198c22863fdde1e163ca7bc40d09b4943f0d03e",
+  "target_olean_sha256": null,
+  "source_reference": "https://github.com/AlexKontorovich/PrimeNumberTheoremAnd/blob/f55e85551ac10e96d98262a354cfcaac2825f2da/PrimeNumberTheoremAnd/ZetaConj.lean#L66-L67",
+  "environment_lock_hash": "a3df8afd8af493dc4b6b99b210a2e9a1ff230272ab1580f7c2b524029c827cb8",
+  "stage_a_automated_preflight": {
+    "status": "pass",
+    "checked_at": "2026-11-24T18:05:00Z",
+    "custom_definitions_count": 0,
+    "disallowed_tokens_found": [],
+    "sorry_locations": [
+      "target_theorem_body_only"
+    ],
+    "note": "Static purity verified; live Lean elaboration + target_olean_sha256 recorded automatically by `npm run freeze:math-mvp`."
+  },
+  "checklist_results": {
+    "A_mechanical_integrity": "pass",
+    "B_junk_values_and_domains": "pass",
+    "C_hypotheses_and_non_vacuity": "pass",
+    "D_definitions_and_sanity_examples": "pass_pure_mathlib",
+    "E_blind_back_translation": "pass"
+  },
+  "checklist_18_point_detail": {
+    "01_pinned_toolchain_match": "pass",
+    "02_definition_purity": "pass",
+    "03_no_notation_hijacking": "pass",
+    "04_comparator_ready_packaging": "pass",
+    "05_nat_truncated_subtraction": "na_no_nat_sub",
+    "06_zero_origin_indexing": "pass_verified",
+    "07_total_function_junk_values": "pass_reviewed_see_edge_cases",
+    "08_coercions_and_casts": "pass_verified",
+    "09_mandatory_typeclass_audit": "pass",
+    "10_non_vacuity_witness": "pass",
+    "11_no_hypothesis_strengthening": "pass",
+    "12_quantifier_order_dependency": "pass",
+    "13_prop_vs_type_alignment": "pass",
+    "14_transitive_definition_unfolding": "pass_pure_mathlib",
+    "15_positive_negative_sanity_examples": "na_zero_custom_defs",
+    "16_boundary_degenerate_cases": "pass_reviewed_see_edge_cases",
+    "17_dual_blind_back_translation_diff": "pass",
+    "18_immutable_audit_receipt": "pending_stage_c_freeze"
+  },
+  "edge_case_notes": "Direct corollary of `nd_math04_conj_zeta_conj` via `star_involutive` / applying `conj` to both sides. Included explicitly to exercise cross-operator `depends_on` and `derived_from` DAG lineage.",
+  "non_vacuity_witness_decl": "CaissonMathMVP.Audit.non_vacuous_05",
+  "sanity_example_decls": [],
+  "blind_auditors": [
+    {
+      "agent_id": "agt_draft_auditor_claude",
+      "model_family": "claude",
+      "verdict": "faithful",
+      "notes": "For all s : C, riemannZeta (conj s) = conj (riemannZeta s). Equivalent to conj_riemannZeta_conj by involutivity of complex conjugation. Zero custom definitions."
+    },
+    {
+      "agent_id": "agt_draft_auditor_gpt",
+      "model_family": "gpt",
+      "verdict": "faithful",
+      "notes": "Commutativity of riemannZeta with complex conjugation on C. Holds identically at s = 1 as well; clean pure-Mathlib target."
+    }
+  ],
+  "human_signoff": {
+    "required": false,
+    "operator_id": null,
+    "signed_at": null,
+    "scope_caveats": []
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "audit_version": "formalization-audit@v1",
+  "status": "pending_human_stage_c",
+  "node_id": "nd_math01_one_div_cpow",
+  "audit_node_id": "nd_audit01_one_div_cpow",
+  "target_declaration": "CaissonMathMVP.one_div_cpow_eq_cpow_neg",
+  "target_file": "spec/target_statements/nd_math01_one_div_cpow.lean",
+  "target_sha256": "f0ce876a0000247707fd2ae118ad7cf1d14f11ca48bf9146d7453f2a7449b88c",
+  "target_olean_sha256": null,
+  "source_reference": "https://github.com/AlexKontorovich/PrimeNumberTheoremAnd/blob/f55e85551ac10e96d98262a354cfcaac2825f2da/PrimeNumberTheoremAnd/ZetaBounds.lean#L19-L20",
+  "environment_lock_hash": "a3df8afd8af493dc4b6b99b210a2e9a1ff230272ab1580f7c2b524029c827cb8",
+  "stage_a_automated_preflight": {
+    "status": "pass",
+    "checked_at": "2026-11-24T18:05:00Z",
+    "custom_definitions_count": 0,
+    "disallowed_tokens_found": [],
+    "sorry_locations": [
+      "target_theorem_body_only"
+    ],
+    "note": "Static purity verified; live Lean elaboration + target_olean_sha256 recorded automatically by `npm run freeze:math-mvp`."
+  },
+  "checklist_results": {
+    "A_mechanical_integrity": "pass",
+    "B_junk_values_and_domains": "pass",
+    "C_hypotheses_and_non_vacuity": "pass",
+    "D_definitions_and_sanity_examples": "pass_pure_mathlib",
+    "E_blind_back_translation": "pass"
+  },
+  "checklist_18_point_detail": {
+    "01_pinned_toolchain_match": "pass",
+    "02_definition_purity": "pass",
+    "03_no_notation_hijacking": "pass",
+    "04_comparator_ready_packaging": "pass",
+    "05_nat_truncated_subtraction": "na_no_nat_sub",
+    "06_zero_origin_indexing": "pass_verified",
+    "07_total_function_junk_values": "pass_reviewed_see_edge_cases",
+    "08_coercions_and_casts": "pass_verified",
+    "09_mandatory_typeclass_audit": "pass",
+    "10_non_vacuity_witness": "pass",
+    "11_no_hypothesis_strengthening": "pass",
+    "12_quantifier_order_dependency": "pass",
+    "13_prop_vs_type_alignment": "pass",
+    "14_transitive_definition_unfolding": "pass_pure_mathlib",
+    "15_positive_negative_sanity_examples": "na_zero_custom_defs",
+    "16_boundary_degenerate_cases": "pass_reviewed_see_edge_cases",
+    "17_dual_blind_back_translation_diff": "pass",
+    "18_immutable_audit_receipt": "pending_stage_c_freeze"
+  },
+  "edge_case_notes": "Junk-value check at x = 0: in Mathlib, (0 : C)^0 = 1 and (0 : C)^s = 0 for s != 0, while 1/0 = 0. Both sides equal 1 when s = 0 and 0 when s != 0, so the unconditional statement holds without x != 0.",
+  "non_vacuity_witness_decl": "CaissonMathMVP.Audit.non_vacuous_01",
+  "sanity_example_decls": [],
+  "blind_auditors": [
+    {
+      "agent_id": "agt_draft_auditor_claude",
+      "model_family": "claude",
+      "verdict": "faithful",
+      "notes": "For every pair of complex numbers x and s, 1 / x^s = x^(-s) under Mathlib's principal-branch Complex.cpow. Verified boundary x = 0: when s = 0, 1/1 = 1 = 0^0; when s != 0, 1/0 = 0 = 0^(-s). Zero custom definitions."
+    },
+    {
+      "agent_id": "agt_draft_auditor_gpt",
+      "model_family": "gpt",
+      "verdict": "faithful",
+      "notes": "Unconditional identity on C x C stating that division of 1 by x^s matches x^(-s). Checked Mathlib total-function conventions for 0^s and 1/0; no vacuous hypotheses and no coercions."
+    }
+  ],
+  "human_signoff": {
+    "required": false,
+    "operator_id": null,
+    "signed_at": null,
+    "scope_caveats": []
+  }
+}

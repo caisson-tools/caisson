@@ -1,0 +1,74 @@
+{
+  "audit_version": "formalization-audit@v1",
+  "status": "pending_human_stage_c",
+  "node_id": "nd_math07_tail_integrable",
+  "audit_node_id": "nd_audit07_tail_integrable",
+  "target_declaration": "CaissonMathMVP.sawtooth_mul_cpow_integrableOn",
+  "target_file": "spec/target_statements/nd_math07_tail_integrable.lean",
+  "target_sha256": "cc702e58e81ed89713edd421df26260f7f27f22b2cf5069e62767b4e66f71b41",
+  "target_olean_sha256": null,
+  "source_reference": "https://github.com/AlexKontorovich/PrimeNumberTheoremAnd/blob/f55e85551ac10e96d98262a354cfcaac2825f2da/PrimeNumberTheoremAnd/ZetaBounds.lean#L951-L1040",
+  "environment_lock_hash": "a3df8afd8af493dc4b6b99b210a2e9a1ff230272ab1580f7c2b524029c827cb8",
+  "stage_a_automated_preflight": {
+    "status": "pass",
+    "checked_at": "2026-11-24T18:05:00Z",
+    "custom_definitions_count": 0,
+    "disallowed_tokens_found": [],
+    "sorry_locations": [
+      "target_theorem_body_only"
+    ],
+    "note": "Static purity verified; live Lean elaboration + target_olean_sha256 recorded automatically by `npm run freeze:math-mvp`."
+  },
+  "checklist_results": {
+    "A_mechanical_integrity": "pass",
+    "B_junk_values_and_domains": "pass",
+    "C_hypotheses_and_non_vacuity": "pass",
+    "D_definitions_and_sanity_examples": "pass_pure_mathlib",
+    "E_blind_back_translation": "pass"
+  },
+  "checklist_18_point_detail": {
+    "01_pinned_toolchain_match": "pass",
+    "02_definition_purity": "pass",
+    "03_no_notation_hijacking": "pass",
+    "04_comparator_ready_packaging": "pass",
+    "05_nat_truncated_subtraction": "na_no_nat_sub",
+    "06_zero_origin_indexing": "pass_verified",
+    "07_total_function_junk_values": "pass_reviewed_see_edge_cases",
+    "08_coercions_and_casts": "pass_verified",
+    "09_mandatory_typeclass_audit": "pass",
+    "10_non_vacuity_witness": "pass",
+    "11_no_hypothesis_strengthening": "pass",
+    "12_quantifier_order_dependency": "pass",
+    "13_prop_vs_type_alignment": "pass",
+    "14_transitive_definition_unfolding": "pass_pure_mathlib",
+    "15_positive_negative_sanity_examples": "na_zero_custom_defs",
+    "16_boundary_degenerate_cases": "pass_reviewed_see_edge_cases",
+    "17_dual_blind_back_translation_diff": "pass",
+    "18_immutable_audit_receipt": "pending_stage_c_freeze"
+  },
+  "edge_case_notes": "Crucial domain guards verified: `hN : 0 < N` prevents the singularity at x = 0 (without `0 < N`, x^(-s-1) fails to be integrable near 0 when Re(s) > 0); `hs : 0 < s.re` ensures `-s.re - 1 < -1` so the tail decays faster than 1/x. Uses default Lebesgue volume measure on `Set.Ioi (N : \u211d)`.",
+  "non_vacuity_witness_decl": "CaissonMathMVP.Audit.non_vacuous_07",
+  "sanity_example_decls": [],
+  "blind_auditors": [
+    {
+      "agent_id": "agt_draft_auditor_claude",
+      "model_family": "claude",
+      "verdict": "faithful",
+      "notes": "For natural N > 0 and complex s with Re(s) > 0, the complex-valued function x |-> (floor(x) + 1/2 - x) * x^(-s-1) is integrable on (N, +inf) with respect to Lebesgue measure. Checked that N > 0 excludes 0 and Re(s) > 0 guarantees decay exponent < -1; coercions from Int -> Real -> Complex are explicit and exact."
+    },
+    {
+      "agent_id": "agt_draft_auditor_gpt",
+      "model_family": "gpt",
+      "verdict": "faithful",
+      "notes": "Integrability of the Euler-Maclaurin remainder kernel on (N, inf) for Re(s) > 0 and N >= 1. Uses Mathlib `MeasureTheory.IntegrableOn` (default `volume`). No vacuous hypotheses or junk-value leakage on `Set.Ioi (N : R)` since every x > N >= 1 is strictly positive."
+    }
+  ],
+  "human_signoff": {
+    "required": true,
+    "operator_id": null,
+    "signed_at": null,
+    "scope_caveats": [
+      "Crucial domain guards verified: `hN : 0 < N` prevents the singularity at x = 0 (without `0 < N`, x^(-s-1) fails to be integrable near 0 when Re(s) > 0); `hs : 0 < s.re` ensures `-s.re - 1 < -1` so the tail decays faster than 1/x. Uses default Lebesgue volume measure on `Set.Ioi (N : \u211d)`."
+    ]
+  }
+}

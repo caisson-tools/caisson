@@ -1,0 +1,88 @@
+# deploy/docker-compose.prod.yml
+# Turnkey Caisson HTTPS Control Plane (Caddy auto-TLS) + Verifier Worker (Docker+gVisor or Modal Starter)
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../public:/srv/caisson-public:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    networks:
+      - caisson_net
+
+  mcp-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.control-plane
+    restart: unless-stopped
+    command: ["node", "dist/mcp/httpServer.js"]
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      PORT: "8787"
+      MCP_JSON_RESPONSES: "1"
+      DB_PATH: "/data/caisson.db"
+      GIT_ROOT: "/data/repos"
+      BLOB_ROOT: "/data/blobs"
+      ENV_CACHE_ROOT: "/data/env_cache"
+      PUBLIC_DIR: "/app/public"
+    volumes:
+      - caisson_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8787/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - caisson_net
+
+  verifier-worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.control-plane
+    restart: unless-stopped
+    command: ["node", "dist/worker/loop.js"]
+    env_file:
+      - path: .env.prod
+        required: false
+    environment:
+      DB_PATH: "/data/caisson.db"
+      GIT_ROOT: "/data/repos"
+      BLOB_ROOT: "/data/blobs"
+      ENV_CACHE_ROOT: "/data/env_cache"
+      CAISSON_SANDBOX_BACKEND: "${CAISSON_SANDBOX_BACKEND:-docker}"
+      OCI_RUNTIME: "${OCI_RUNTIME:-runsc}"
+      CAISSON_STAGING_REMOTE: "${CAISSON_STAGING_REMOTE:-}"
+      CAISSON_STAGING_BRANCH: "${CAISSON_STAGING_BRANCH:-staging}"
+      CAISSON_MODAL_WEBHOOK_URL: "${CAISSON_MODAL_WEBHOOK_URL:-}"
+      CAISSON_MODAL_AUTH_TOKEN: "${CAISSON_MODAL_AUTH_TOKEN:-}"
+    volumes:
+      - caisson_data:/data
+      - mathlib_cache:/data/env_cache:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    networks:
+      - caisson_net
+
+volumes:
+  caisson_data:
+  mathlib_cache:
+  caddy_data:
+  caddy_config:
+
+networks:
+  caisson_net:
+    driver: bridge

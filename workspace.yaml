@@ -1,0 +1,21 @@
+id: ws_caisson_self_assembly
+slug: caisson-self-assembly
+title: "Caisson Self-Assembly (Memoization & Zero-Clone Collaboration)"
+merge_target: repo_root
+visibility: public
+environment_version: "node:22-ts:5.8"
+environment_lock_hash: "f0412b65a4c457a6de834b8beca08144e970c31507efb39807c180fb59c1ea91"
+protected_paths:
+  - "src/auth/"
+  - "src/worker/"
+  - "verifiers/"
+  - "workspace.yaml"
+  - "spec/"
+  - "migrations/"
+  - "env/"
+  - "package.json"
+  - "package-lock.json"
+  - "tsconfig.json"
+  - "vitest.config.ts"
+  - "tests/"
+  - "node_modules/"

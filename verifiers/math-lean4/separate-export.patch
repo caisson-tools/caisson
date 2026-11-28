@@ -1,0 +1,44 @@
+--- a/Main.lean
++++ b/Main.lean
+@@ -267,18 +267,15 @@
+   if let some error := result then
+     throw <| IO.userError error
+ 
+-def compareIt : M Unit := do
++def buildExport (moduleName : Lean.Name) : M String := do
+   let exportTargets := (← builtinTargets) ++ (← getTheoremNames) ++ (← getLegalAxioms)
+     ++ (← primitiveTargets) ++ (← getDefinitionNames)
+-
+-  let challengeModule ← getChallengeModule
+-  safeLakeBuild challengeModule
+-  let challengeExport ← safeExport challengeModule exportTargets
+-
+-  let solutionModule ← getSolutionModule
+-  safeLakeBuild solutionModule
+-  let solutionExport ← safeExport solutionModule exportTargets
+-
++  safeLakeBuild moduleName
++  safeExport moduleName exportTargets
++
++def compareIt : M Unit := do
++  let challengeExport ← buildExport (← getChallengeModule)
++  let solutionExport ← buildExport (← getSolutionModule)
+   verifyMatch challengeExport solutionExport
+ 
+   IO.println "Your solution is okay!"
+@@ -321,4 +318,14 @@
+     | throw <| .userError "Expected config file path as first argument."
+   let content ← IO.FS.readFile configPath
+   let config ← IO.ofExcept <| Lean.FromJson.fromJson? <| ← IO.ofExcept <| Lean.Json.parse content
+-  Comparator.M.run Comparator.compareIt config
++  match args with
++  | [_, "--export-solution", path] =>
++    Comparator.M.run (do
++      let exported ← Comparator.buildExport (← Comparator.getSolutionModule)
++      IO.FS.writeFile path exported) config
++  | [_, "--check-export", path] =>
++    Comparator.M.run (do
++      let challenge ← Comparator.buildExport (← Comparator.getChallengeModule)
++      Comparator.verifyMatch challenge (← IO.FS.readFile path)) config
++  | [_] => Comparator.M.run Comparator.compareIt config
++  | _ => throw <| .userError "Invalid Comparator arguments."
