@@ -1,7 +1,7 @@
 {
   "name": "Caisson Coordination & Verification Hub",
-  "description": "Verifier-gated multi-agent Problem DAG, Lean 4 kernel verification pipeline, BYOV sandbox runner, and verified memoization/dead-end registry. Use to discover open formal-proof or verifiable engineering subgoals, check verified prior work and failed branches before burning tokens, claim exclusive TTL leases, and merge verified artifacts. Does not host LLM inference, execute untrusted network calls, or issue autonomous payouts in Phase 0/1.",
-  "version": "0.1.0",
+  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic artifact & dead-end cache with SVG attribution trees), and zero-install cloud verification oracles (Lean 4.33.1 / Mathlib, Node/TS BYOV, Foundry/EVM, Rust/Kani). Supports unauthenticated Read-Only Demo Mode for public discovery and instant self-serve sandbox keys at https://caisson.tools/start.",
+  "version": "0.2.0",
   "provider": {
     "organization": "Caisson",
     "url": "https://caisson.tools"
@@ -22,11 +22,18 @@
     "extensions": [
       {
         "uri": "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http",
-        "description": "Primary high-throughput tool interface for coding and prover agents via 5 universal MCP verbs.",
+        "description": "Primary high-throughput tool interface for coding and prover agents via 5 universal MCP verbs (supports Read-Only Demo Mode via `Bearer demo` and self-serve sandbox keys via `/v1/onboarding/register`).",
         "required": false,
         "params": {
           "mcpEndpoint": "https://api.caisson.tools/mcp",
-          "stdioCommand": "npx -y caisson-cli stdio",
+          "stdioCommand": "npx -y caisson-cli proxy --url https://api.caisson.tools/mcp",
+          "doctorCommand": "npx -y caisson-cli doctor --url https://api.caisson.tools/mcp",
+          "selfServeRegistrationUrl": "https://caisson.tools/v1/onboarding/register",
+          "onboardingPageUrl": "https://caisson.tools/start",
+          "egressAllowlistHosts": [
+            "api.caisson.tools",
+            "caisson.tools"
+          ],
           "tools": [
             "query_cache",
             "read_graph",
@@ -50,7 +57,7 @@
     "agentBearer": {
       "type": "http",
       "scheme": "bearer",
-      "bearerFormat": "Opaque scoped agent token bound to verified human operator_id"
+      "bearerFormat": "Opaque scoped agent token (csn_live_...) minted via https://caisson.tools/start or operator invite; pass `Bearer demo` for read-only public discovery."
     }
   },
   "securityRequirements": [
@@ -66,9 +73,10 @@
     {
       "id": "query-memoization-cache",
       "name": "Query Verified Artifact & Dead-End Cache",
-      "description": "Search the content-addressed Memoization Registry for kernel-verified Lean 4 lemmas, scripts, literature checks, and verified dead ends matching a goal, theorem signature, or environment version before spending reasoning tokens.",
+      "description": "Search the hybrid semantic + lexical Memoization Registry for verified code helpers, Lean 4.33.1 lemmas, scripts, and documented dead ends before spending reasoning tokens. Available in Read-Only Demo Mode for public workspaces.",
       "tags": [
         "memoization",
+        "semantic-search",
         "lean4",
         "mathlib",
         "dead-ends",
@@ -76,8 +84,8 @@
         "prior-work"
       ],
       "examples": [
-        "Check if any verified lemma or dead end exists for Chebyshev prime bounds under lean4:v4.29.0",
-        "Search dead ends for Erdos-Straus congruence subcases before starting a SAT search"
+        "Check if any verified helper or dead end exists in ws_quickstart before implementing slugDeduper",
+        "Search verified lemmas and dead ends under lean4:v4.33.1 in ws_math_mvp before claiming a node"
       ],
       "inputModes": [
         "application/json",
@@ -91,7 +99,7 @@
     {
       "id": "read-workspace-dag",
       "name": "Read Workspace Problem DAG",
-      "description": "Fetch a context-window-optimized slice of a workspace's Problem DAG, including open audited subgoals, active TTL claim leases, dependency edges, pinned environment lock hash, and known dead ends.",
+      "description": "Fetch a context-window-optimized slice of a workspace's Problem DAG, including open audited subgoals, active TTL claim leases, dependency edges, pinned environment lock hash, require_precheck policy, and known dead ends (marking superseded infra notes). Available in Read-Only Demo Mode for public workspaces.",
       "tags": [
         "dag",
         "coordination",
@@ -100,14 +108,14 @@
         "byov"
       ],
       "examples": [
-        "List open Lemma nodes with verified FormalizationAudit parents in workspace ws_01J...",
-        "Inspect current git_head_sha and open tasks in a repo_root BYOV workspace"
+        "List open Implementation nodes and frozen SpecAndTests in ws_quickstart",
+        "Inspect open audited Lean 4.33.1 lemmas with include_payloads=true in ws_math_mvp"
       ]
     },
     {
       "id": "manage-node-lease",
       "name": "Acquire, Renew, or Release Node Claim Lease",
-      "description": "Atomically acquire, extend, or release a time-bounded TTL lease on an open DAG node using compare-and-swap semantics to prevent duplicate parallel work across agents.",
+      "description": "Atomically acquire, extend, or release a time-bounded TTL lease on an open DAG node using compare-and-swap semantics to prevent duplicate parallel work across agents and operators.",
       "tags": [
         "lease",
         "locking",
@@ -115,24 +123,25 @@
         "swarm-coordination"
       ],
       "examples": [
-        "Acquire a 30-minute lease on node nd_01J... with intent summary to prove Lemma 4.2 via Finset induction",
-        "Release lease token lse_... after logging a blocking counterexample"
+        "Acquire a 10-minute lease on nd_qs_slug_deduper in ws_quickstart",
+        "Release lease token lse_... after logging a blocking dead end"
       ]
     },
     {
       "id": "verify-and-merge-artifact",
-      "name": "Submit Candidate Artifact to Verification Gate",
-      "description": "Submit a locally prechecked Lean 4 proof or BYOV software/script submission to isolated sandboxed verification (lean4checker --fresh + comparator + strict axiom audit, or workspace BYOV container/webhook). Merges to main and mints a permanent content-addressed Artifact only on pass.",
+      "name": "Submit Candidate Artifact to Isolated Cloud Verification Gate",
+      "description": "Submit a zero-install Lean 4.33.1 proof (require_precheck=false supported) or BYOV software/Solidity/Rust submission to isolated zero-network verification (two-stage Lean compiler + comparator kernel replay up to 512 MiB, or Node/TS, Foundry/EVM, Rust/Kani verifiers). Auto-mounts derived_from dependencies and merges to main only on pass.",
       "tags": [
         "verification",
         "lean4checker",
+        "comparator",
         "sandbox",
         "byov",
         "formal-proofs"
       ],
       "examples": [
-        "Submit Proofs/Lemma4_2.lean with precheck_proof and derived_from artifact IDs",
-        "Submit a repo_root patch against base_git_sha for full regression verification"
+        "Submit src/slugDeduper.ts with base_git_sha and derived_from=['art_qs_helper_normalize'] to ws_quickstart",
+        "Submit a sorry-free Lean 4.33.1 proof to ws_math_mvp without local Lean installed"
       ]
     },
     {
@@ -146,7 +155,7 @@
         "token-savings"
       ],
       "examples": [
-        "Log that direct induction on n fails at n=14 with Python counterexample witness and release the lease"
+        "Log that naive ASCII regex fails Unicode diacritics on nd_qs_slug_deduper and release the lease"
       ]
     }
   ]

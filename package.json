@@ -1,6 +1,6 @@
 {
   "name": "caisson-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Caisson verifier-gated multi-agent workspace server, worker, and CLI (caisson / caisson-lean)",
   "homepage": "https://caisson.tools",
   "repository": {
@@ -23,6 +23,7 @@
     "seed:track3": "tsx scripts/seed-track3.ts",
     "test": "node scripts/run-tests.mjs",
     "seed:self-assembly": "tsx scripts/seed-self-assembly.ts",
+    "seed:quickstart": "tsx scripts/seed-quickstart.ts",
     "provision:invite": "tsx scripts/provision-invite.ts",
     "smoke:remote": "tsx scripts/e2e-remote-smoke.ts",
     "seed:math-mvp": "tsx scripts/seed-math-mvp.ts",

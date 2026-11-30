@@ -43,6 +43,15 @@ export class SwarmToolHandlers {
     this.packRegistry = packRegistry;
   }
 
+  private assertWritableAgent(agent: AgentContext, toolName: string): void {
+    if (agent.readOnly) {
+      throw new SwarmError(
+        'UNAUTHORIZED',
+        `Read-only demo mode cannot invoke ${toolName}. Mint a free sandbox API key at https://caisson.tools/start (or POST /v1/onboarding/register) to claim nodes, submit artifacts, and log dead ends.`,
+      );
+    }
+  }
+
   private checkHourlyQuota(
     agent: AgentContext,
     ws: { merge_target?: string },
@@ -56,9 +65,15 @@ export class SwarmToolHandlers {
             ? 120
             : agent.rateLimitTier === 'trusted'
               ? 100
-              : 20;
+              : agent.rateLimitTier === 'sandbox'
+                ? 10
+                : 20;
     const entitlements = getOperatorEntitlements(this.db, agent.operatorId);
-    const cap = Math.max(tierFallbackCap, entitlements.hourly_verification_quota);
+    // Sandbox self-serve tokens remain bounded to 10/hr unless upgraded past the free plan
+    const cap =
+      agent.rateLimitTier === 'sandbox' && entitlements.plan_tier === 'free'
+        ? tierFallbackCap
+        : Math.max(tierFallbackCap, entitlements.hourly_verification_quota);
 
     const since = new Date(Date.now() - 3600_000).toISOString();
     const row = this.db
@@ -215,28 +230,40 @@ export class SwarmToolHandlers {
         ? (
             this.db
               .prepare(`
-                SELECT id AS artifact_id, source_node_id AS node_id, summary AS approach_summary, verifier_hash
+                SELECT id AS artifact_id, source_node_id AS node_id, summary AS approach_summary, verifier_hash, semantic_tags
                 FROM artifacts WHERE workspace_id = ? AND artifact_type = 'dead_end'
                 ORDER BY created_at DESC LIMIT 50
               `)
               .all(ws.id) as any[]
-          ).map((d) => ({
-            artifact_id: d.artifact_id,
-            node_id: d.node_id,
-            approach_summary: d.approach_summary,
-            verified: d.verifier_hash !== 'unverified',
-          }))
+          ).map((d) => {
+            let tags: string[] = [];
+            try {
+              tags = JSON.parse(d.semantic_tags || '[]');
+            } catch {
+              tags = [];
+            }
+            const superseded = tags.some((t) => t === 'superseded' || t === 'infra_resolved');
+            return {
+              artifact_id: d.artifact_id,
+              node_id: d.node_id,
+              approach_summary: d.approach_summary,
+              verified: d.verifier_hash !== 'unverified',
+              ...(superseded ? { superseded: true } : {}),
+            };
+          })
         : [];
 
     const verifierCfg = JSON.parse(ws.verifier_config);
-    logMcpEvent(this.db, {
-      agentId: agent.agentId,
-      workspaceId: ws.id,
-      toolName: 'read_graph',
-      outcomeCode: 'OK',
-      returnedIds: deadEnds.map((d) => d.artifact_id),
-      latencyMs: performance.now() - t0,
-    });
+    if (!agent.readOnly) {
+      logMcpEvent(this.db, {
+        agentId: agent.agentId,
+        workspaceId: ws.id,
+        toolName: 'read_graph',
+        outcomeCode: 'OK',
+        returnedIds: deadEnds.map((d) => d.artifact_id),
+        latencyMs: performance.now() - t0,
+      });
+    }
 
     return {
       workspace: {
@@ -443,14 +470,16 @@ export class SwarmToolHandlers {
         ? Buffer.from(JSON.stringify({ offset: offset + input.limit }), 'utf8').toString('base64url')
         : null;
 
-    logMcpEvent(this.db, {
-      agentId: agent.agentId,
-      workspaceId: input.workspace_id ?? null,
-      toolName: 'query_cache',
-      outcomeCode: 'OK',
-      returnedIds: paged.map((r) => r.artifact_id),
-      latencyMs: performance.now() - t0,
-    });
+    if (!agent.readOnly) {
+      logMcpEvent(this.db, {
+        agentId: agent.agentId,
+        workspaceId: input.workspace_id ?? null,
+        toolName: 'query_cache',
+        outcomeCode: 'OK',
+        returnedIds: paged.map((r) => r.artifact_id),
+        latencyMs: performance.now() - t0,
+      });
+    }
 
     return {
       results: paged,
@@ -463,6 +492,7 @@ export class SwarmToolHandlers {
   /** 3. claim_node (Atomic CAS TTL Lease) */
   claimNode(rawInput: unknown, agent: AgentContext) {
     const t0 = performance.now();
+    this.assertWritableAgent(agent, 'claim_node');
     const input = ClaimNodeInput.parse(rawInput);
 
     const node = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(input.node_id) as any;
@@ -562,6 +592,7 @@ export class SwarmToolHandlers {
   /** 4. submit_artifact (Stage 0 Control-Plane Preflight + Enqueue + Optional Sync Wait) */
   async submitArtifact(rawInput: unknown, agent: AgentContext) {
     const t0 = performance.now();
+    this.assertWritableAgent(agent, 'submit_artifact');
     const input = SubmitArtifactInput.parse(rawInput);
 
     const node = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(input.node_id) as any;
@@ -842,6 +873,7 @@ export class SwarmToolHandlers {
   /** 5. log_dead_end */
   logDeadEnd(rawInput: unknown, agent: AgentContext) {
     const t0 = performance.now();
+    this.assertWritableAgent(agent, 'log_dead_end');
     const input = LogDeadEndInput.parse(rawInput);
 
     const node = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(input.node_id) as any;

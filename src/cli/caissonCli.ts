@@ -17,6 +17,7 @@ import { computePilotReport, formatPilotReportMarkdown } from '../analytics/metr
 import { runStageAFileCheck } from '../audit/stageA.js';
 import { openDatabase } from '../db/sqlite.js';
 import { BareGitStore } from '../storage/gitStore.js';
+import { formatDoctorReport, runCaissonDoctor } from './doctor.js';
 import { formatWorkspaceInviteCard } from './inviteCard.js';
 import { resolveProxyToken, startMcpStdioProxy } from './mcpProxy.js';
 
@@ -107,6 +108,33 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
       );
     }
     return 0;
+  }
+
+  if (cmd === 'doctor') {
+    const url = flag('--url') ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
+    const webUrl = flag('--web-url');
+    const token = resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env') });
+    const workspaceId = flag('--workspace');
+    const timeoutRaw = flag('--timeout');
+    const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
+    const allowHttp1 = args.includes('--allow-http1');
+    const asJson = args.includes('--json');
+
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+      io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+      return 2;
+    }
+
+    runCaissonDoctor({ url, webUrl, token, workspaceId, timeoutMs, allowHttp1 })
+      .then((report) => {
+        io.stdout(asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
+        process.exit(report.ok ? 0 : 1);
+      })
+      .catch((err) => {
+        io.stderr(`[caisson doctor] Fatal error: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(1);
+      });
+    return null;
   }
 
   if (cmd === 'proxy') {
@@ -515,6 +543,7 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
   io.stderr(
     [
       'Commands:',
+      '  caisson doctor [--url <URL>] [--token <KEY> | --token-env <VAR>] [--workspace <ws_id>] [--web-url <URL>] [--allow-http1] [--json]',
       '  caisson config --url <URL> --token <KEY> [--proxy]',
       '  caisson proxy --url <URL> [--token <KEY> | --token-env <VAR>] [--timeout <ms>] [--allow-http1]',
       '  caisson invite --workspace <ws_id> [--title <name>] [--token <KEY>] [--no-precheck]',
@@ -533,10 +562,44 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
   return 2;
 }
 
+/**
+ * Async wrapper for CLI commands such as `caisson doctor` that return a Promise exit code
+ * without forcing `process.exit` (ideal for tests and programmatic callers).
+ */
+export async function runCliAsync(args: string[], io: CliIo = DEFAULT_IO): Promise<number | null> {
+  if (args[0] === 'doctor') {
+    const flag = makeFlagGetter(args);
+    const url = flag('--url') ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
+    const webUrl = flag('--web-url');
+    const token = resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env') });
+    const workspaceId = flag('--workspace');
+    const timeoutRaw = flag('--timeout');
+    const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
+    const allowHttp1 = args.includes('--allow-http1');
+    const asJson = args.includes('--json');
+
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+      io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+      return 2;
+    }
+
+    const report = await runCaissonDoctor({ url, webUrl, token, workspaceId, timeoutMs, allowHttp1 });
+    io.stdout(asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
+    return report.ok ? 0 : 1;
+  }
+  return runCli(args, io);
+}
+
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const code = runCli(process.argv.slice(2));
-  if (code !== null) {
-    process.exit(code);
-  }
+  runCliAsync(process.argv.slice(2))
+    .then((code) => {
+      if (code !== null) {
+        process.exit(code);
+      }
+    })
+    .catch((err) => {
+      console.error(`[caisson] Fatal error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    });
 }

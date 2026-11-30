@@ -41,6 +41,14 @@ caisson.tools {
 		-Server
 	}
 
+	# Human + Agent Landing Page (GET / — HTML by default, Accept: text/markdown -> /llms.txt)
+	@landing path /
+	handle @landing {
+		reverse_proxy mcp-server:8787 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
 	# Dynamic root /llms.txt (llms.txt v2 — live public workspace index from control plane)
 	handle /llms.txt {
 		reverse_proxy mcp-server:8787
@@ -53,10 +61,12 @@ caisson.tools {
 		reverse_proxy mcp-server:8787
 	}
 
-	# Dynamic workspace discovery, Stuck-State Markdown, Repo Browser, Web Explorer, and public read APIs
-	@dynamic_web path /w/* /artifacts/* /explore /explore/* /v1/packs /v1/packs/* /v1/bounties /v1/bounties/*
+	# Self-serve onboarding, live /docs/*.md, workspace discovery, Stuck-State Markdown, Repo Browser, Web Explorer, and public APIs
+	@dynamic_web path /start /start/* /docs /docs/* /v1/onboarding /v1/onboarding/* /w /w/* /artifacts/* /explore /explore/* /v1/packs /v1/packs/* /v1/bounties /v1/bounties/*
 	handle @dynamic_web {
-		reverse_proxy mcp-server:8787
+		reverse_proxy mcp-server:8787 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	handle {

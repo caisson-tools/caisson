@@ -10,7 +10,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { createAdminRouter } from '../admin/adminRoutes.js';
 import { computePilotReport } from '../analytics/metrics.js';
-import { assertWorkspaceAccess, authenticateBearerHeader } from '../auth/agentAuth.js';
+import {
+  assertWorkspaceAccess,
+  authenticateBearerHeader,
+  authenticateBearerOrDemoHeader,
+} from '../auth/agentAuth.js';
 import {
   publicJwkFromPrivateKey,
   signAgentCard,
@@ -31,7 +35,13 @@ import { BareGitStore } from '../storage/gitStore.js';
 import { SwarmError } from '../types/errors.js';
 import { VerifierResultSchema } from '../types/schemas.js';
 import { createDiscoveryRouter } from '../web/discoveryRoutes.js';
+import { createDocsRouter } from '../web/docsRoutes.js';
 import { createExplorerRouter } from '../web/explorer/index.js';
+import { createLandingRouter } from '../web/landing.js';
+import {
+  createOnboardingRouter,
+  type OnboardingRateLimiter,
+} from '../web/onboardingRoutes.js';
 import { createRepoBrowserRouter } from '../web/repoBrowser.js';
 import { finalizeVerificationRun } from '../worker/finalize.js';
 import { prepareOciInputDir } from '../worker/prepareInput.js';
@@ -44,6 +54,7 @@ export interface HttpAppDeps {
   blobs?: ContentAddressedBlobStore;
   publicDir?: string;
   webBaseUrl?: string;
+  apiUrl?: string;
   adminToken?: string;
   agentCardPrivateKeyPem?: string;
   agentCardKid?: string;
@@ -52,6 +63,8 @@ export interface HttpAppDeps {
   stripeWebhookSecret?: string;
   stripePriceMap?: Partial<Record<Exclude<PlanTier, 'free'>, string>>;
   packRegistry?: DomainPackRegistry;
+  onboardingRateLimiter?: OnboardingRateLimiter;
+  onboardingInviteCodes?: string[];
 }
 
 function verifyRunCallbackToken(run: any, token: string): boolean {
@@ -69,7 +82,7 @@ export async function handleMcpWebRequest(
   parsedBody?: unknown,
 ): Promise<Response> {
   try {
-    const agent = authenticateBearerHeader(db, request.headers.get('authorization') ?? undefined);
+    const agent = authenticateBearerOrDemoHeader(db, request.headers.get('authorization') ?? undefined);
     const server = createScopedMcpServer(handlers, agent);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -106,9 +119,10 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       },
     }),
   );
+  app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, service: 'caisson', version: '0.1.0' });
+    res.json({ ok: true, service: 'caisson', version: '0.2.0' });
   });
 
   // Public Domain Pack SDK Discovery API (E5-3)
@@ -153,7 +167,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
         res.status(response.status).setHeader('Content-Length', bytes.length);
         res.end(bytes);
       } else {
-        const agent = authenticateBearerHeader(db, req.headers.authorization);
+        const agent = authenticateBearerOrDemoHeader(db, req.headers.authorization);
         const server = createScopedMcpServer(handlers, agent);
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         res.on('close', () => {
@@ -391,6 +405,23 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     res.setHeader('ETag', etag);
     res.status(200).send(body);
   });
+
+  const apiUrl =
+    deps.apiUrl ??
+    process.env.CAISSON_API_URL ??
+    (webBaseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${webBaseUrl.replace(/\/+$/, '')}/mcp`);
+
+  // Epic 7: Human + Agent Landing Page (GET /), Self-Serve Onboarding (/start + /v1/onboarding/register), and Live /docs/*.md
+  app.use(createLandingRouter(db, { baseUrl: webBaseUrl, apiUrl, packRegistry }));
+  app.use(
+    createOnboardingRouter(db, {
+      baseUrl: webBaseUrl,
+      apiUrl,
+      rateLimiter: deps.onboardingRateLimiter,
+      allowedInviteCodes: deps.onboardingInviteCodes,
+    }),
+  );
+  app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));
 
   // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, and Thin Read-Only Web Explorer (E3-5)
   app.use(createDiscoveryRouter(db, git, webBaseUrl));

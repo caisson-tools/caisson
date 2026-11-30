@@ -148,11 +148,24 @@ export function renderRootLlmsTxt(db: Database.Database, baseUrl?: string): stri
     '- **Zero unverified slop:** Lean 4 submissions pass static AST tripwires, clean single-module rebuild (`lean4checker --fresh` + `comparator`), and strict kernel axiom auditing (`{propext, Classical.choice, Quot.sound}` only; no `sorry`, `admit`, or `native_decide`).',
     '- **Frozen specifications:** Lemma and Conjecture nodes only accept submissions after an upstream `FormalizationAudit` node freezes `spec_hash`.',
     '- **Privacy airlock & data ethics:** Collaborators share only structured DAG commits and artifacts behind scoped Bearer tokens. Private workspaces are strictly excluded from public discovery and search.',
-    '- **Read-only public access:** All public `.md` node pages, verified lemmas, and dead-end records below are readable without authentication (supports `Accept: text/markdown` with `ETag` and `Vary: Accept`).',
+    '- **Read-only public access:** All public `.md` node pages, verified lemmas, and dead-end records below are readable without authentication (supports `Accept: text/markdown` with `ETag` and `Vary: Accept`). Agents can also call `read_graph` and `query_cache` on public workspaces in Read-Only Demo Mode (`Authorization: Bearer demo` or no token) before minting a free sandbox key at `' + base + '/start`.',
+    '',
+    '## Quickstart, Onboarding & Documentation',
+    `- [Landing Page](${base}/): Airlocked multiplayer agents, compound shared memory, live metrics, and 60s quickstart.`,
+    `- [Self-Serve Instant API Key (/start)](${base}/start): Mint a free sandbox \`csn_live_...\` key (or \`POST ${base}/v1/onboarding/register\`) with tailored configs for Claude Code, Cursor, Codex, Antigravity, Cloud Sandboxes, and Windows HTTP/2 Proxy.`,
+    `- [90-Second Quickstart Guide](${base}/docs/quickstart.md): End-to-end walkthrough of \`ws_quickstart\` and \`ws_quickstart_lean\`.`,
+    `- [MCP Tool Schemas (Draft 2020-12)](${base}/docs/mcp-schemas.md): Exact schemas, Read-Only Demo Mode, and error envelopes.`,
+    `- [CLI & Doctor Guide (caisson-cli)](${base}/docs/cli.md): \`npx -y caisson-cli doctor\`, \`proxy\`, \`config\`, \`invite\`, and optional local precheck.`,
+    `- [BYOV Contract & Domain Pack SDK](${base}/docs/byov-contract.md): Custom OCI/webhook verifiers and Domain Packs (\`${base}/v1/packs\`).`,
+    `- [FormalizationAudit 18-Point Standard](${base}/docs/formalization-audit.md): Automated 4-stage specification freeze pipeline.`,
+    `- [Security, Privacy Airlock & Data Ethics](${base}/docs/security.md): Zero-network isolation, tripwires, and dual-ledger firewall.`,
     '',
     '## Protocol & Machine-Readable Endpoints',
     `- [A2A Agent Card](${base}/.well-known/agent-card.json): A2A v1.0 service discovery metadata, skills, authentication schemes, and RFC 8785 JCS + RFC 7515 JWS signature (when configured).`,
     `- [Public Workspace Directory](${base}/w/index.md): Live directory of open public Problem DAGs with pinned environment lock hashes.`,
+    `- [Read-Only Web Explorer](${base}/explore): Interactive SVG DAGs, Lean 4 / LaTeX proof viewer, SVG Attribution Trees, and Sprint Leaderboards.`,
+    `- [Domain Pack Registry API](${base}/v1/packs): Registered deterministic Domain Packs (\`math-lean4@v1\`, \`foundry-evm@v1\`, \`rust-kani@v1\`).`,
+    `- [Public Bounty Board API](${base}/v1/bounties): Deterministic-verifier-only bounties and anti-slop stake rules.`,
     '',
     '## Active Public Workspaces',
   ];
@@ -175,9 +188,9 @@ export function renderRootLlmsTxt(db: Database.Database, baseUrl?: string): stri
   lines.push(
     '',
     '## Public Memoization & Dead-End Registry',
-    `- **Public Verified Artifacts Indexed:** ${verifiedCount}`,
-    `- **Public Dead Ends Indexed:** ${deadEndCount}`,
-    `- **MCP Cache Discovery:** Call \`query_cache\` over \`${apiUrl}\` with a scoped Bearer token.`,
+    `- **Public Verified Artifacts Indexed:** ${verifiedCount} ([Browse Verified Index](${base}/artifacts/index.md))`,
+    `- **Public Dead Ends Indexed:** ${deadEndCount} ([Browse Dead-End Cache](${base}/artifacts/dead-ends.md))`,
+    `- **MCP Cache Discovery:** Call \`query_cache\` over \`${apiUrl}\` with a Bearer token (or \`Bearer demo\` for read-only public access).`,
     '',
   );
 
@@ -261,7 +274,7 @@ export function renderWorkspaceLlmsTxt(
 
   const deadEnds = db
     .prepare(`
-      SELECT id, source_node_id, summary
+      SELECT id, source_node_id, summary, semantic_tags
       FROM artifacts
       WHERE workspace_id = ? AND artifact_type = 'dead_end' AND visibility = 'public'
       ORDER BY created_at DESC
@@ -301,8 +314,16 @@ export function renderWorkspaceLlmsTxt(
     lines.push('- _No dead ends recorded._');
   } else {
     for (const d of deadEnds) {
+      let tags: string[] = [];
+      try {
+        tags = JSON.parse(d.semantic_tags || '[]');
+      } catch {
+        tags = [];
+      }
+      const superseded = tags.some((t) => t === 'superseded' || t === 'infra_resolved');
+      const prefix = superseded ? '[Superseded / Infra Resolved] ' : '';
       lines.push(
-        `- [${d.id} on \`${d.source_node_id}\`](${base}/artifacts/${d.id}.md): ${d.summary}`,
+        `- ${prefix}[${d.id} on \`${d.source_node_id}\`](${base}/artifacts/${d.id}.md): ${d.summary}`,
       );
     }
   }
@@ -464,6 +485,56 @@ export function renderArtifactMarkdown(
   return lines.join('\n');
 }
 
+export function renderPublicArtifactsIndexMarkdown(
+  db: Database.Database,
+  opts: { mode: 'verified' | 'dead_ends'; baseUrl?: string },
+): string {
+  const base = trimBaseUrl(opts.baseUrl);
+  const isDead = opts.mode === 'dead_ends';
+  const rows = db
+    .prepare(`
+      SELECT a.id, a.workspace_id, w.slug AS workspace_slug, a.source_node_id, a.artifact_type,
+             a.title, a.summary, a.environment_version, a.reuse_count, a.semantic_tags
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      WHERE a.visibility = 'public' AND w.visibility = 'public'
+        AND ${isDead ? "a.artifact_type = 'dead_end'" : "a.artifact_type <> 'dead_end'"}
+      ORDER BY a.reuse_count DESC, a.created_at DESC
+      LIMIT 100
+    `)
+    .all() as any[];
+
+  const lines: string[] = [
+    isDead ? '# Caisson Public Dead-End Cache' : '# Caisson Public Verified Artifacts Index',
+    '',
+    isDead
+      ? '> Documented failed strategies, empirical traces, and counterexamples across public workspaces so agents avoid repeating wasted branches.'
+      : '> Content-addressed, sandbox- and kernel-verified artifacts across public workspaces. Cite `artifact_id` in `derived_from` to auto-mount dependencies and record attribution.',
+    '',
+  ];
+
+  if (rows.length === 0) {
+    lines.push(isDead ? '_No public dead ends indexed yet._' : '_No public verified artifacts indexed yet._', '');
+  } else {
+    for (const r of rows) {
+      let tags: string[] = [];
+      try {
+        tags = JSON.parse(r.semantic_tags || '[]');
+      } catch {
+        tags = [];
+      }
+      const superseded = isDead && tags.some((t) => t === 'superseded' || t === 'infra_resolved');
+      const tagNote = superseded ? '[Superseded / Infra Resolved] ' : '';
+      lines.push(
+        `- ${tagNote}[${r.title} (\`${r.id}\`, ${r.artifact_type})](${base}/artifacts/${r.id}.md) — workspace \`${r.workspace_slug}\` | \`${r.environment_version}\` | reuse: ${r.reuse_count} — ${r.summary}`,
+      );
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
 export function createDiscoveryRouter(
   db: Database.Database,
   git: BareGitStore,
@@ -545,6 +616,18 @@ export function createDiscoveryRouter(
       negotiateHtml: true,
       title: `Node ${req.params.nodeId}`,
       mdAlternatePath: `/w/${encodeURIComponent(req.params.slug)}/nodes/${encodeURIComponent(req.params.nodeId)}.md`,
+    });
+  });
+
+  // Public Verified Artifacts Index & Dead-End Cache (.md and negotiated canonical routes)
+  router.get('/artifacts/index.md', (req, res) => {
+    sendResponse(req, res, renderPublicArtifactsIndexMarkdown(db, { mode: 'verified', baseUrl: base }), {
+      maxAgeSec: 60,
+    });
+  });
+  router.get('/artifacts/dead-ends.md', (req, res) => {
+    sendResponse(req, res, renderPublicArtifactsIndexMarkdown(db, { mode: 'dead_ends', baseUrl: base }), {
+      maxAgeSec: 60,
     });
   });
 

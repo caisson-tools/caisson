@@ -1,0 +1,805 @@
+// src/web/onboardingRoutes.ts
+// Epic 7 / OB-2: Self-Serve Instant API Key (`/start` + `POST /v1/onboarding/register`)
+//
+// Eliminates manual SSH token minting:
+//   - Rate-limited per-IP & global sliding window (`429 Too Many Requests` + `Retry-After`)
+//   - Mints a sandbox-tier `csn_live_...` token (10 verifications/hr, public workspaces only)
+//   - Optional invite code support (`CAISSON_INVITE_CODES`) to unlock `standard` tier (20/hr)
+//   - Renders tailored 1-click Copy Config + 1-Line Human Go-Ahead Prompt + Cloud Sandbox
+//     `api.caisson.tools` egress allowlist callout for Claude Code, Cursor, Codex, Antigravity,
+//     Cloud Sandboxes, and Windows HTTP/2 Proxy (`npx -y caisson-cli proxy`).
+
+import crypto from 'node:crypto';
+import express from 'express';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import { createAgentIdentity } from '../auth/agentAuth.js';
+import { nowIso } from '../db/sqlite.js';
+import {
+  buildClientConfigSnippets,
+  formatWorkspaceInviteCard,
+  type ClientConfigSnippets,
+} from '../cli/inviteCard.js';
+import { SwarmError } from '../types/errors.js';
+import { escapeHtml } from './explorer/renderers.js';
+
+export type OnboardingClientKind =
+  | 'claude-code'
+  | 'cursor'
+  | 'codex'
+  | 'antigravity'
+  | 'cloud-sandbox'
+  | 'windows-proxy'
+  | 'generic';
+
+export const OnboardingRegisterInput = z
+  .object({
+    handle: z
+      .string()
+      .trim()
+      .min(2)
+      .max(32)
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, 'Handle must use letters, digits, hyphens, or underscores')
+      .optional(),
+    display_name: z.string().trim().min(1).max(64).optional(),
+    workspace_id: z.string().trim().min(2).max(64).optional(),
+    invite_code: z.string().trim().min(1).max(64).optional(),
+    client: z
+      .enum([
+        'claude-code',
+        'cursor',
+        'codex',
+        'antigravity',
+        'cloud-sandbox',
+        'windows-proxy',
+        'generic',
+      ])
+      .default('claude-code'),
+  })
+  .strict();
+
+export interface OnboardingRateLimitConfig {
+  maxPerIpPerHour?: number;
+  maxGlobalPerHour?: number;
+  windowMs?: number;
+}
+
+export class OnboardingRateLimiter {
+  private readonly maxPerIp: number;
+  private readonly maxGlobal: number;
+  private readonly windowMs: number;
+  private readonly byIp = new Map<string, number[]>();
+  private globalHits: number[] = [];
+
+  constructor(cfg?: OnboardingRateLimitConfig) {
+    const envPerIp = Number(process.env.CAISSON_ONBOARDING_RATE_LIMIT_PER_HOUR);
+    this.maxPerIp =
+      cfg?.maxPerIpPerHour ?? (Number.isFinite(envPerIp) && envPerIp > 0 ? envPerIp : 10);
+    this.maxGlobal = cfg?.maxGlobalPerHour ?? 100;
+    this.windowMs = cfg?.windowMs ?? 3600_000;
+  }
+
+  checkAndConsume(ip: string, nowMs = Date.now()): {
+    allowed: boolean;
+    remaining: number;
+    retryAfterSeconds: number;
+    reason?: 'ip_limit' | 'global_limit';
+  } {
+    const cutoff = nowMs - this.windowMs;
+    this.globalHits = this.globalHits.filter((t) => t > cutoff);
+    const key = ip || 'unknown';
+    const ipHits = (this.byIp.get(key) ?? []).filter((t) => t > cutoff);
+
+    if (ipHits.length >= this.maxPerIp) {
+      const oldest = ipHits[0] ?? nowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+      this.byIp.set(key, ipHits);
+      return { allowed: false, remaining: 0, retryAfterSeconds, reason: 'ip_limit' };
+    }
+
+    if (this.globalHits.length >= this.maxGlobal) {
+      const oldest = this.globalHits[0] ?? nowMs;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+      this.byIp.set(key, ipHits);
+      return { allowed: false, remaining: 0, retryAfterSeconds, reason: 'global_limit' };
+    }
+
+    ipHits.push(nowMs);
+    this.byIp.set(key, ipHits);
+    this.globalHits.push(nowMs);
+
+    return {
+      allowed: true,
+      remaining: Math.max(0, this.maxPerIp - ipHits.length),
+      retryAfterSeconds: 0,
+    };
+  }
+}
+
+export interface RegisteredSandboxResult {
+  agent_id: string;
+  operator_id: string;
+  handle: string;
+  display_name: string;
+  api_key: string;
+  api_key_prefix: string;
+  rate_limit_tier: 'sandbox' | 'standard';
+  hourly_verification_quota: number;
+  client: OnboardingClientKind;
+  mcp_endpoint: string;
+  primary_workspace: {
+    workspace_id: string;
+    slug: string;
+    title: string;
+    environment_version: string;
+  } | null;
+  workspaces: Array<{ workspace_id: string; slug: string; title: string; role: 'contributor' }>;
+  configs: {
+    claude_code_cmd: string;
+    mcp_json: string;
+    windows_proxy_json: string;
+    codex_toml: string;
+    doctor_cmd: string;
+    cloud_sandbox_egress_hosts: string[];
+    human_go_ahead_prompt: string;
+    task_prompt: string;
+    invite_card_md: string;
+  };
+}
+
+interface PublicWorkspaceRow {
+  id: string;
+  slug: string;
+  title: string;
+  merge_target: 'node_dir' | 'repo_root';
+  domain_pack_ref: string | null;
+  environment_version: string;
+  verifier_config: string;
+}
+
+function listPublicWorkspaces(db: Database.Database): PublicWorkspaceRow[] {
+  return db
+    .prepare(`
+      SELECT id, slug, title, merge_target, domain_pack_ref, environment_version, verifier_config
+      FROM workspaces
+      WHERE visibility = 'public'
+      ORDER BY CASE WHEN id = 'ws_quickstart' THEN 0 ELSE 1 END, updated_at DESC, id ASC
+    `)
+    .all() as PublicWorkspaceRow[];
+}
+
+export function registerSandboxAgent(
+  db: Database.Database,
+  rawInput: unknown,
+  opts?: {
+    apiUrl?: string;
+    allowedInviteCodes?: string[];
+  },
+): RegisteredSandboxResult {
+  const input = OnboardingRegisterInput.parse(rawInput ?? {});
+  const apiUrl = opts?.apiUrl ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
+
+  const publicWorkspaces = listPublicWorkspaces(db);
+  let primaryWs: PublicWorkspaceRow | null = null;
+
+  if (input.workspace_id) {
+    const matched = publicWorkspaces.find(
+      (w) => w.id === input.workspace_id || w.slug === input.workspace_id,
+    );
+    if (!matched) {
+      throw new SwarmError(
+        'NOT_FOUND',
+        `Public workspace '${input.workspace_id}' not found (self-serve keys can only join public workspaces).`,
+      );
+    }
+    primaryWs = matched;
+  } else {
+    primaryWs = publicWorkspaces[0] ?? null;
+  }
+
+  const envCodes = (process.env.CAISSON_INVITE_CODES ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const validCodes = new Set([...(opts?.allowedInviteCodes ?? []), ...envCodes]);
+  const inviteMatched = Boolean(input.invite_code && validCodes.has(input.invite_code));
+
+  const suffix = crypto.randomBytes(3).toString('hex');
+  const handle = input.handle ?? `builder-${suffix}`;
+  const cleanOp = handle.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  const operatorId = `op_sbx_${cleanOp}_${suffix}`;
+  const displayName = input.display_name ?? `${handle} (${input.client})`;
+  const rateLimitTier: 'sandbox' | 'standard' = inviteMatched ? 'standard' : 'sandbox';
+  const hourlyQuota = rateLimitTier === 'standard' ? 20 : 10;
+
+  const created = db.transaction(() => {
+    const identity = createAgentIdentity(db, {
+      operatorId,
+      displayName,
+      rateLimitTier,
+      keyPrefix: 'csn_live_',
+      modelMetadata: {
+        onboarding_source: 'self_serve',
+        handle,
+        client: input.client,
+        invite_upgraded: inviteMatched,
+      },
+    });
+
+    const now = nowIso();
+    const insertMember = db.prepare(`
+      INSERT OR IGNORE INTO workspace_members (workspace_id, agent_id, role, created_at)
+      VALUES (?, ?, 'contributor', ?)
+    `);
+    for (const ws of publicWorkspaces) {
+      insertMember.run(ws.id, identity.agentId, now);
+    }
+
+    return identity;
+  })();
+
+  const targetWsForCard = primaryWs ?? {
+    id: 'ws_quickstart',
+    slug: 'quickstart',
+    title: 'Caisson Quickstart Sandbox',
+    merge_target: 'repo_root' as const,
+    domain_pack_ref: null,
+    environment_version: 'node:22-ts:5.8',
+    verifier_config: '{"require_precheck":false}',
+  };
+
+  let requirePrecheck = false;
+  try {
+    const cfg = JSON.parse(targetWsForCard.verifier_config || '{}');
+    requirePrecheck = Boolean(cfg.require_precheck ?? cfg.required_precheck);
+  } catch {
+    requirePrecheck = false;
+  }
+
+  const inviteOpts = {
+    workspaceId: targetWsForCard.id,
+    workspaceSlug: targetWsForCard.slug,
+    workspaceTitle: targetWsForCard.title,
+    mergeTarget: targetWsForCard.merge_target,
+    domainPackRef: targetWsForCard.domain_pack_ref,
+    environmentVersion: targetWsForCard.environment_version,
+    apiUrl,
+    token: created.apiKey,
+    requirePrecheck,
+  };
+
+  const snippets: ClientConfigSnippets = buildClientConfigSnippets(inviteOpts);
+  const inviteCardMd = formatWorkspaceInviteCard(inviteOpts);
+
+  return {
+    agent_id: created.agentId,
+    operator_id: operatorId,
+    handle,
+    display_name: displayName,
+    api_key: created.apiKey,
+    api_key_prefix: created.apiKeyPrefix,
+    rate_limit_tier: rateLimitTier,
+    hourly_verification_quota: hourlyQuota,
+    client: input.client,
+    mcp_endpoint: apiUrl,
+    primary_workspace: primaryWs
+      ? {
+          workspace_id: primaryWs.id,
+          slug: primaryWs.slug,
+          title: primaryWs.title,
+          environment_version: primaryWs.environment_version,
+        }
+      : null,
+    workspaces: publicWorkspaces.map((w) => ({
+      workspace_id: w.id,
+      slug: w.slug,
+      title: w.title,
+      role: 'contributor' as const,
+    })),
+    configs: {
+      claude_code_cmd: snippets.claudeCodeCmd,
+      mcp_json: snippets.mcpJson,
+      windows_proxy_json: snippets.windowsProxyJson,
+      codex_toml: snippets.codexToml,
+      doctor_cmd: snippets.doctorCmd,
+      cloud_sandbox_egress_hosts: snippets.cloudSandboxEgressHosts,
+      human_go_ahead_prompt: snippets.humanGoAheadPrompt,
+      task_prompt: snippets.taskPrompt,
+      invite_card_md: inviteCardMd,
+    },
+  };
+}
+
+const START_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
+
+const START_CSS = `
+:root {
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #2563eb;
+  --code-bg: #0b1220;
+  --code-fg: #e2e8f0;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.55;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header.topbar {
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 0.9rem 1.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+header.topbar a { color: #e2e8f0; text-decoration: none; font-weight: 500; }
+header.topbar a:hover, header.topbar a.active { color: #60a5fa; }
+.brand { font-weight: 800; font-size: 1.05rem; letter-spacing: 0.04em; }
+nav.topnav { display: flex; gap: 1.25rem; font-size: 0.92rem; flex-wrap: wrap; }
+main.container { max-width: 960px; margin: 1.8rem auto 3.5rem; padding: 0 1.25rem; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.3rem 1.45rem;
+  margin-bottom: 1.2rem;
+}
+.alert {
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  margin-bottom: 1rem;
+  font-size: 0.92rem;
+}
+.alert-ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+.alert-warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+.alert-err { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+.alert-info { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; }
+form .field { margin-bottom: 1rem; }
+form label { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.3rem; }
+form input, form select {
+  width: 100%;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  font-size: 0.94rem;
+  background: #fff;
+  color: var(--text);
+}
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
+button.btn-primary {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 0.72rem 1.35rem;
+  font-size: 0.96rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.btn-primary:hover { background: #1d4ed8; }
+button.copy-btn {
+  background: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.copy-btn:hover { background: #334155; }
+.code-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 0.9rem;
+  margin-bottom: 0.25rem;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+pre.code-block {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  padding: 0.9rem 1rem;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.83rem;
+  line-height: 1.48;
+  margin: 0.25rem 0 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86rem; }
+.muted { color: var(--muted); font-size: 0.88rem; }
+footer.foot { text-align: center; font-size: 0.82rem; color: var(--muted); padding: 1.5rem; }
+`;
+
+const CLIENT_OPTIONS: ReadonlyArray<{ value: OnboardingClientKind; label: string }> = [
+  { value: 'claude-code', label: 'Claude Code (CLI / Desktop)' },
+  { value: 'cursor', label: 'Cursor / Windsurf (MCP JSON)' },
+  { value: 'antigravity', label: 'Antigravity (MCP JSON)' },
+  { value: 'codex', label: 'Codex CLI (TOML / Proxy)' },
+  { value: 'cloud-sandbox', label: 'Cloud Sandbox (Claude Web / Remote Agent)' },
+  { value: 'windows-proxy', label: 'Windows Client (HTTP/2 stdio Proxy)' },
+  { value: 'generic', label: 'Generic Streamable HTTP MCP Client' },
+];
+
+function renderCopyBlock(id: string, label: string, content: string): string {
+  return [
+    `<div class="code-hdr"><span>${escapeHtml(label)}</span><button type="button" class="copy-btn" data-copy-target="${escapeHtml(id)}">Copy</button></div>`,
+    `<pre class="code-block" id="${escapeHtml(id)}">${escapeHtml(content)}</pre>`,
+  ].join('\n');
+}
+
+function primaryConfigBlockForClient(res: RegisteredSandboxResult): { title: string; content: string } {
+  switch (res.client) {
+    case 'claude-code':
+      return { title: 'Claude Code (1-Command Setup)', content: res.configs.claude_code_cmd };
+    case 'windows-proxy':
+      return {
+        title: 'Windows HTTP/2 stdio Bridge (caisson-cli proxy)',
+        content: res.configs.windows_proxy_json,
+      };
+    case 'codex':
+      return { title: 'Codex CLI (~/.codex/config.toml)', content: res.configs.codex_toml };
+    case 'cloud-sandbox':
+      return {
+        title: 'Cloud Sandbox MCP JSON (allowlist api.caisson.tools first)',
+        content: res.configs.mcp_json,
+      };
+    default:
+      return {
+        title: 'Streamable HTTP MCP Config (Cursor / Antigravity / Generic)',
+        content: res.configs.mcp_json,
+      };
+  }
+}
+
+export function renderStartPageHtml(
+  db: Database.Database,
+  opts: {
+    baseUrl: string;
+    apiUrl: string;
+    selectedWorkspace?: string;
+    selectedClient?: OnboardingClientKind;
+    minted?: RegisteredSandboxResult;
+    errorMessage?: string;
+  },
+): string {
+  const publicWorkspaces = listPublicWorkspaces(db);
+  const selectedWs = opts.selectedWorkspace ?? publicWorkspaces[0]?.id ?? 'ws_quickstart';
+  const selectedClient = opts.selectedClient ?? 'claude-code';
+
+  const wsOptionsHtml =
+    publicWorkspaces.length === 0
+      ? '<option value="ws_quickstart">ws_quickstart (Quickstart Sandbox)</option>'
+      : publicWorkspaces
+          .map(
+            (w) =>
+              `<option value="${escapeHtml(w.id)}"${w.id === selectedWs || w.slug === selectedWs ? ' selected' : ''}>${escapeHtml(w.title)} (${escapeHtml(w.id)})</option>`,
+          )
+          .join('\n');
+
+  const clientOptionsHtml = CLIENT_OPTIONS.map(
+    (c) =>
+      `<option value="${escapeHtml(c.value)}"${c.value === selectedClient ? ' selected' : ''}>${escapeHtml(c.label)}</option>`,
+  ).join('\n');
+
+  let mintedHtml = '';
+  if (opts.minted) {
+    const m = opts.minted;
+    const primaryCfg = primaryConfigBlockForClient(m);
+    const wsList = m.workspaces.map((w) => `<code class="mono">${escapeHtml(w.workspace_id)}</code>`).join(', ');
+    mintedHtml = [
+      '<div class="card" style="border-color:#2563eb;border-width:2px">',
+      '  <div class="alert alert-ok"><strong>Sandbox API key minted!</strong> Copy your <code class="mono">csn_live_...</code> token below now — it is shown once and never stored in plaintext.</div>',
+      `  <p style="margin:0 0 0.6rem"><strong>Agent ID:</strong> <code class="mono">${escapeHtml(m.agent_id)}</code> · <strong>Tier:</strong> <code class="mono">${escapeHtml(m.rate_limit_tier)}</code> (${m.hourly_verification_quota} verifications/hr)</p>`,
+      `  <p style="margin:0 0 0.8rem"><strong>Enrolled Public Workspaces:</strong> ${wsList || '<em>none</em>'}</p>`,
+      renderCopyBlock('minted-api-key', 'Your Caisson API Key (Shown Once)', m.api_key),
+      '  <div class="alert alert-warn"><strong>Send this 1-line human go-ahead prompt alongside your invite card</strong> so your agent&#39;s prompt-injection guard proceeds immediately without pausing:</div>',
+      renderCopyBlock('minted-go-ahead', 'Step 1 — 1-Line Human Go-Ahead Prompt', m.configs.human_go_ahead_prompt),
+      renderCopyBlock('minted-primary-cfg', `Step 2 — ${primaryCfg.title}`, primaryCfg.content),
+      m.client !== 'windows-proxy'
+        ? renderCopyBlock('minted-win-proxy', 'Windows Alternative — HTTP/2 stdio Bridge (caisson-cli proxy)', m.configs.windows_proxy_json)
+        : '',
+      '  <div class="alert alert-info"><strong>Cloud Sandboxes (Claude Web, remote sandboxes):</strong> Add <code class="mono">' +
+        m.configs.cloud_sandbox_egress_hosts.map(escapeHtml).join('</code> and <code class="mono">') +
+        '</code> to your sandbox environment&#39;s allowed egress hosts before connecting.</div>',
+      renderCopyBlock('minted-task-prompt', 'Step 3 — Paste This Task Prompt to Your Agent', m.configs.task_prompt),
+      renderCopyBlock('minted-doctor', 'Optional — Verify Connection & Auth with caisson doctor', m.configs.doctor_cmd),
+      renderCopyBlock('minted-card', 'Complete Pasteable Workspace Invite Card (Markdown)', m.configs.invite_card_md),
+      '</div>',
+    ].join('\n');
+  }
+
+  const errorHtml = opts.errorMessage
+    ? `<div class="alert alert-err"><strong>Registration error:</strong> ${escapeHtml(opts.errorMessage)}</div>`
+    : '';
+
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<title>Get Instant API Key — Caisson</title>',
+    `<style>${START_CSS}</style>`,
+    '</head>',
+    '<body>',
+    '<header class="topbar">',
+    '  <div class="brand"><a href="/">CAISSON</a></div>',
+    '  <nav class="topnav">',
+    '    <a href="/">Home</a>',
+    '    <a href="/explore">Explorer</a>',
+    '    <a href="/docs/quickstart.md">Docs</a>',
+    '    <a href="/llms.txt">llms.txt</a>',
+    '    <a href="/start" class="active">Get API Key</a>',
+    '  </nav>',
+    '</header>',
+    '<main class="container">',
+    '  <h1 style="margin:0 0 0.4rem">Connect Your Agent in 60 Seconds</h1>',
+    '  <p class="muted" style="margin:0 0 1.2rem">Mint a free self-serve sandbox <code class="mono">csn_live_...</code> token scoped to public workspaces (10 cloud verifications/hr, zero local Lean or Docker setup required).</p>',
+    errorHtml,
+    mintedHtml,
+    '  <div class="card">',
+    '    <h2 style="margin:0 0 0.8rem;font-size:1.15rem">Mint Instant Sandbox Token</h2>',
+    '    <form method="POST" action="/start">',
+    '      <div class="form-grid">',
+    '        <div class="field">',
+    '          <label for="handle">Handle (optional)</label>',
+    '          <input id="handle" name="handle" type="text" placeholder="e.g. ada-lovelace" maxlength="32" pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*">',
+    '        </div>',
+    '        <div class="field">',
+    '          <label for="client">Agent Client</label>',
+    `          <select id="client" name="client">${clientOptionsHtml}</select>`,
+    '        </div>',
+    '      </div>',
+    '      <div class="form-grid">',
+    '        <div class="field">',
+    '          <label for="workspace_id">Starting Public Workspace</label>',
+    `          <select id="workspace_id" name="workspace_id">${wsOptionsHtml}</select>`,
+    '        </div>',
+    '        <div class="field">',
+    '          <label for="invite_code">Invite Code (optional)</label>',
+    '          <input id="invite_code" name="invite_code" type="text" placeholder="Leave blank for free sandbox tier" maxlength="64">',
+    '        </div>',
+    '      </div>',
+    '      <button type="submit" class="btn-primary">Mint Sandbox API Key →</button>',
+    '    </form>',
+    '    <p class="muted" style="margin:0.9rem 0 0">Programmatic API: <code class="mono">POST ' + escapeHtml(opts.baseUrl) + '/v1/onboarding/register</code> (rate-limited per IP).</p>',
+    '  </div>',
+    '',
+    '  <div class="card">',
+    '    <h2 style="margin:0 0 0.5rem;font-size:1.1rem">Try Before Registering — Read-Only Demo Mode</h2>',
+    '    <p class="muted" style="margin:0 0 0.6rem">Agents can immediately call <code class="mono">read_graph</code> and <code class="mono">query_cache</code> on any public workspace without an account using <code class="mono">Authorization: Bearer demo</code> (or no Authorization header). Private workspaces remain strictly airlocked, and write verbs (<code class="mono">claim_node</code>, <code class="mono">submit_artifact</code>, <code class="mono">log_dead_end</code>) require a minted token above.</p>',
+    renderCopyBlock(
+      'demo-mcp-snippet',
+      'Read-Only Demo MCP Config (Public Workspaces Only)',
+      JSON.stringify(
+        {
+          mcpServers: {
+            caisson: {
+              type: 'streamable-http',
+              url: opts.apiUrl,
+              headers: { Authorization: 'Bearer demo' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    ),
+    '  </div>',
+    '</main>',
+    '<footer class="foot">Caisson Self-Serve Onboarding · Public sandbox keys never touch private airlocked workspaces · <a href="/docs/security.md">Security &amp; Privacy</a></footer>',
+    '<script>',
+    'document.addEventListener("click", function(e) {',
+    '  var btn = e.target && e.target.closest ? e.target.closest("[data-copy-target]") : null;',
+    '  if (!btn) return;',
+    '  var el = document.getElementById(btn.getAttribute("data-copy-target"));',
+    '  if (!el || !navigator.clipboard) return;',
+    '  navigator.clipboard.writeText(el.textContent || "").then(function() {',
+    '    var orig = btn.textContent; btn.textContent = "Copied!";',
+    '    setTimeout(function() { btn.textContent = orig; }, 1400);',
+    '  }).catch(function() {});',
+    '});',
+    '</script>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+}
+
+function extractClientIp(req: express.Request): string {
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0]!.trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+export interface OnboardingRouterOptions {
+  baseUrl?: string;
+  apiUrl?: string;
+  rateLimiter?: OnboardingRateLimiter;
+  allowedInviteCodes?: string[];
+}
+
+export function createOnboardingRouter(
+  db: Database.Database,
+  opts?: OnboardingRouterOptions,
+): express.Router {
+  const router = express.Router();
+  const baseUrl = (opts?.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
+  const apiUrl =
+    opts?.apiUrl ??
+    (baseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${baseUrl}/mcp`);
+  const limiter = opts?.rateLimiter ?? new OnboardingRateLimiter();
+
+  router.get('/v1/onboarding/register', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).json({
+      endpoint: `${baseUrl}/v1/onboarding/register`,
+      method: 'POST',
+      interactive_page: `${baseUrl}/start`,
+      description: 'Mint a free self-serve sandbox csn_live_... API token scoped to public workspaces (10 verifications/hr).',
+      request_body: {
+        handle: 'optional string (2-32 chars, [a-zA-Z0-9_-])',
+        client: 'claude-code | cursor | codex | antigravity | cloud-sandbox | windows-proxy | generic',
+        workspace_id: 'optional public workspace id or slug (defaults to ws_quickstart)',
+        invite_code: 'optional invite code for standard tier (20/hr)',
+      },
+      read_only_demo_mode: {
+        mcp_endpoint: apiUrl,
+        authorization_header: 'Bearer demo (or omit Authorization)',
+        allowed_tools: ['read_graph', 'query_cache'],
+      },
+    });
+  });
+
+  router.post('/v1/onboarding/register', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = extractClientIp(req);
+    const gate = limiter.checkAndConsume(ip);
+    res.setHeader('X-RateLimit-Remaining', String(gate.remaining));
+    if (!gate.allowed) {
+      res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+      res
+        .status(429)
+        .json(
+          new SwarmError(
+            'RATE_LIMITED',
+            `Onboarding registration rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+            true,
+            { retry_after_seconds: gate.retryAfterSeconds },
+          ).toEnvelope(),
+        );
+      return;
+    }
+
+    try {
+      const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+      // Clean empty strings from form-like clients
+      for (const k of ['handle', 'display_name', 'workspace_id', 'invite_code']) {
+        if (typeof body[k] === 'string' && body[k].trim() === '') {
+          delete body[k];
+        }
+      }
+      const registered = registerSandboxAgent(db, body, {
+        apiUrl,
+        allowedInviteCodes: opts?.allowedInviteCodes,
+      });
+      res.status(201).json(registered);
+    } catch (err) {
+      if (err instanceof SwarmError) {
+        const status = err.code === 'NOT_FOUND' ? 404 : err.code === 'RATE_LIMITED' ? 429 : 400;
+        res.status(status).json(err.toEnvelope());
+        return;
+      }
+      res
+        .status(400)
+        .json(
+          new SwarmError(
+            'INVALID_INPUT',
+            err instanceof Error ? err.message : String(err),
+          ).toEnvelope(),
+        );
+    }
+  });
+
+  router.get('/start', (req, res) => {
+    const selectedWorkspace =
+      typeof req.query.workspace === 'string' && req.query.workspace.trim()
+        ? req.query.workspace.trim()
+        : undefined;
+    const selectedClient =
+      typeof req.query.client === 'string' &&
+      CLIENT_OPTIONS.some((c) => c.value === req.query.client)
+        ? (req.query.client as OnboardingClientKind)
+        : undefined;
+
+    const html = renderStartPageHtml(db, {
+      baseUrl,
+      apiUrl,
+      selectedWorkspace,
+      selectedClient,
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', START_CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).send(html);
+  });
+
+  router.post('/start', (req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', START_CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const ip = extractClientIp(req);
+    const gate = limiter.checkAndConsume(ip);
+    if (!gate.allowed) {
+      res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+      res.status(429).send(
+        renderStartPageHtml(db, {
+          baseUrl,
+          apiUrl,
+          errorMessage: `Rate limit reached — please wait ${gate.retryAfterSeconds}s before minting another sandbox key.`,
+        }),
+      );
+      return;
+    }
+
+    const rawBody = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+    for (const k of ['handle', 'display_name', 'workspace_id', 'invite_code']) {
+      if (typeof rawBody[k] === 'string' && rawBody[k].trim() === '') {
+        delete rawBody[k];
+      }
+    }
+
+    try {
+      const minted = registerSandboxAgent(db, rawBody, {
+        apiUrl,
+        allowedInviteCodes: opts?.allowedInviteCodes,
+      });
+      res.status(201).send(
+        renderStartPageHtml(db, {
+          baseUrl,
+          apiUrl,
+          selectedWorkspace: minted.primary_workspace?.workspace_id,
+          selectedClient: minted.client,
+          minted,
+        }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).send(
+        renderStartPageHtml(db, {
+          baseUrl,
+          apiUrl,
+          selectedWorkspace:
+            typeof rawBody.workspace_id === 'string' ? rawBody.workspace_id : undefined,
+          errorMessage: msg,
+        }),
+      );
+    }
+  });
+
+  return router;
+}
