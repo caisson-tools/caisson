@@ -5,12 +5,12 @@
   "homepage": "https://caisson.tools",
   "repository": {
     "type": "git",
-    "url": "https://github.com/caisson-tools/caisson.git"
+    "url": "git+https://github.com/caisson-tools/caisson.git"
   },
   "type": "module",
   "bin": {
-    "caisson": "./dist/cli/caissonCli.js",
-    "caisson-lean": "./dist/cli/caissonCli.js"
+    "caisson": "dist/cli/caissonCli.js",
+    "caisson-lean": "dist/cli/caissonCli.js"
   },
   "scripts": {
     "build": "tsc",
