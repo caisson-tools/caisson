@@ -39,6 +39,10 @@ import { createDocsRouter } from '../web/docsRoutes.js';
 import { createExplorerRouter } from '../web/explorer/index.js';
 import { createLandingRouter } from '../web/landing.js';
 import {
+  createLeanWizardRouter,
+  type LeanWizardRateLimiter,
+} from '../web/leanWizardRoutes.js';
+import {
   createOnboardingRouter,
   type OnboardingRateLimiter,
 } from '../web/onboardingRoutes.js';
@@ -65,6 +69,8 @@ export interface HttpAppDeps {
   packRegistry?: DomainPackRegistry;
   onboardingRateLimiter?: OnboardingRateLimiter;
   onboardingInviteCodes?: string[];
+  leanWizardRateLimiter?: LeanWizardRateLimiter;
+  envDir?: string;
 }
 
 function verifyRunCallbackToken(run: any, token: string): boolean {
@@ -411,7 +417,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     process.env.CAISSON_API_URL ??
     (webBaseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${webBaseUrl.replace(/\/+$/, '')}/mcp`);
 
-  // Epic 7: Human + Agent Landing Page (GET /), Self-Serve Onboarding (/start + /v1/onboarding/register), and Live /docs/*.md
+  // Epic 7 & 8: Landing Page (GET /), Self-Serve Onboarding (/start + /v1/onboarding/register),
+  // Self-Serve Lean Theorem Wizard (/new/lean + /v1/onboarding/lean-workspace), and Live /docs/*.md
   app.use(createLandingRouter(db, { baseUrl: webBaseUrl, apiUrl, packRegistry }));
   app.use(
     createOnboardingRouter(db, {
@@ -421,12 +428,20 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       allowedInviteCodes: deps.onboardingInviteCodes,
     }),
   );
+  app.use(
+    createLeanWizardRouter(db, git, {
+      baseUrl: webBaseUrl,
+      apiUrl,
+      envDir: deps.envDir,
+      rateLimiter: deps.leanWizardRateLimiter,
+    }),
+  );
   app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));
 
-  // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, and Thin Read-Only Web Explorer (E3-5)
+  // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, and Thin Read-Only Web Explorer (E3-5, L2-3)
   app.use(createDiscoveryRouter(db, git, webBaseUrl));
   app.use(createRepoBrowserRouter(db, git, webBaseUrl));
-  app.use(createExplorerRouter(db, git));
+  app.use(createExplorerRouter(db, git, webBaseUrl));
 
   // Admin API for Workspace & DAG Management (E2-1) and Pilot Metrics (E2-3)
   app.use(

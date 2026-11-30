@@ -393,14 +393,218 @@ th { font-size: 0.8rem; text-transform: uppercase; color: var(--muted); letter-s
 .muted { color: var(--muted); }
 .breadcrumbs { font-size: 0.85rem; color: var(--muted); margin-bottom: 0.75rem; }
 .breadcrumbs a { color: var(--accent); text-decoration: none; }
+.receipt-card {
+  background: linear-gradient(135deg, #f8fafc 0%, #eff6ff 100%);
+  border: 2px solid #10b981;
+  border-radius: 12px;
+  padding: 1.25rem 1.4rem;
+  margin-bottom: 1.25rem;
+}
+.receipt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+}
+.receipt-title {
+  margin: 0;
+  font-size: 1.08rem;
+  color: #065f46;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.receipt-badges { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+.badge-zero-lean { background: #059669; color: #ffffff; }
+.badge-axioms { background: #e0f2fe; color: #075985; text-transform: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.receipt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 0.95rem;
+}
+.receipt-metric {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 0.6rem 0.8rem;
+}
+.receipt-metric .label {
+  display: block;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 0.2rem;
+}
+.receipt-metric .value {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+.citation-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0.35rem 0 0.25rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #334155;
+}
+.copy-btn {
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 0.22rem 0.65rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.copy-btn:hover { background: #1e293b; }
+pre.citation-block {
+  background: #0b1220;
+  color: #e2e8f0;
+  padding: 0.75rem 0.95rem;
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: all;
+}
 footer.foot { text-align: center; font-size: 0.82rem; color: var(--muted); padding: 1.5rem; }
 `;
+
+export interface ProofReceiptData {
+  subjectKind: 'artifact' | 'node';
+  title: string;
+  id: string;
+  workspaceSlug: string;
+  workspaceTitle: string;
+  canonicalUrl: string;
+  environmentVersion: string;
+  verifierVersion: string | null;
+  hashLabel: string;
+  hashValue: string;
+  isLean: boolean;
+  zeroLocalLean: boolean;
+  compileTimeLabel: string;
+  allowedAxioms: string[];
+  usedAxioms?: string[];
+  reuseCount: number;
+  verifiedAt?: string | null;
+  artifactLinkId?: string | null;
+  targetDeclaration?: string | null;
+}
+
+export function formatDurationLabel(ms: number | null | undefined): string | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const mins = Math.floor(ms / 60_000);
+  const remSec = ((ms % 60_000) / 1000).toFixed(1);
+  return `${mins}m ${remSec}s`;
+}
+
+export function buildProofCitationSnippet(data: ProofReceiptData): string {
+  const axiomsText =
+    data.allowedAxioms.length > 0 ? `{${data.allowedAxioms.join(', ')}}` : 'deterministic sandbox';
+  const badgeText = data.zeroLocalLean
+    ? data.isLean
+      ? 'Zero-Local-Lean Cloud Oracle'
+      : 'Zero-Install Cloud Sandbox'
+    : 'Isolated Verifier Replay';
+  const declPart = data.targetDeclaration ? ` (${data.targetDeclaration})` : '';
+  return [
+    `Caisson Kernel-Verified Proof Receipt: "${data.title}"${declPart}`,
+    `ID: ${data.id} | Workspace: ${data.workspaceSlug} | Env: ${data.environmentVersion}`,
+    `Verification: ${data.compileTimeLabel} | Axioms: ${axiomsText} | Mode: ${badgeText} | Downstream Reuse: ${data.reuseCount}`,
+    `${data.hashLabel}: ${data.hashValue.slice(0, 16)} | URL: ${data.canonicalUrl}`,
+  ].join('\n');
+}
+
+export function renderProofReceiptCard(data: ProofReceiptData): string {
+  const citation = buildProofCitationSnippet(data);
+  const axiomsDisplay =
+    data.allowedAxioms.length > 0 ? `{${data.allowedAxioms.join(', ')}}` : 'Deterministic Sandbox';
+  const usedAxiomsNote =
+    data.usedAxioms && data.usedAxioms.length > 0
+      ? `<div class="muted" style="font-size:0.76rem;margin-top:0.2rem">Used: {${escapeHtml(data.usedAxioms.join(', '))}}</div>`
+      : '';
+  const modeBadge = data.zeroLocalLean
+    ? data.isLean
+      ? '<span class="badge badge-zero-lean">Zero-Local-Lean Cloud Oracle</span>'
+      : '<span class="badge badge-zero-lean">Zero-Install Cloud Sandbox</span>'
+    : '<span class="badge badge-verified">Isolated Kernel Replay</span>';
+
+  const artifactAnchor =
+    data.subjectKind === 'node' && data.artifactLinkId
+      ? `<div style="font-size:0.78rem;margin-top:0.2rem"><a href="/explore/artifacts/${encodeURIComponent(data.artifactLinkId)}" class="mono">${escapeHtml(data.artifactLinkId)}</a></div>`
+      : '';
+
+  return [
+    '<section class="receipt-card" aria-label="Kernel-Verified Proof Receipt">',
+    '  <div class="receipt-header">',
+    '    <h2 class="receipt-title">✓ Kernel-Verified Proof Receipt</h2>',
+    '    <div class="receipt-badges">',
+    `      ${modeBadge}`,
+    `      <span class="badge badge-verified">Verified</span>`,
+    `      <span class="badge badge-axioms">${escapeHtml(data.environmentVersion)}</span>`,
+    '    </div>',
+    '  </div>',
+    '  <div class="receipt-grid">',
+    '    <div class="receipt-metric">',
+    '      <span class="label">Compile / Replay Time</span>',
+    `      <span class="value">${escapeHtml(data.compileTimeLabel)}</span>`,
+    '    </div>',
+    '    <div class="receipt-metric">',
+    '      <span class="label">Verified Axiom Allowlist</span>',
+    `      <span class="value mono">${escapeHtml(axiomsDisplay)}</span>${usedAxiomsNote}`,
+    '    </div>',
+    '    <div class="receipt-metric">',
+    '      <span class="label">Downstream Reuse</span>',
+    `      <span class="value">${Number(data.reuseCount)} ${Number(data.reuseCount) === 1 ? 'citation' : 'citations'}</span>${artifactAnchor}`,
+    '    </div>',
+    '    <div class="receipt-metric">',
+    `      <span class="label">${escapeHtml(data.hashLabel)}</span>`,
+    `      <span class="value mono">${escapeHtml(data.hashValue.slice(0, 16))}…</span>`,
+    data.verifierVersion
+      ? `      <div class="muted mono" style="font-size:0.74rem;margin-top:0.15rem">${escapeHtml(data.verifierVersion)}</div>`
+      : '',
+    '    </div>',
+    '  </div>',
+    '  <div class="citation-hdr">',
+    '    <span>Copyable Citation Snippet</span>',
+    '    <button type="button" class="copy-btn" data-copy-target="proof-citation-snippet">Copy Citation</button>',
+    '  </div>',
+    `  <pre class="citation-block" id="proof-citation-snippet">${escapeHtml(citation)}</pre>`,
+    '</section>',
+  ].join('\n');
+}
+
+export interface OpenGraphMeta {
+  title: string;
+  description: string;
+  url?: string;
+  type?: string;
+  siteName?: string;
+}
 
 export function renderPageShell(opts: {
   title: string;
   activeNav: 'workspaces' | 'leaderboard';
   breadcrumbs?: Array<{ label: string; href?: string }>;
   mdAlternatePath?: string;
+  openGraph?: OpenGraphMeta;
+  enableCopyScript?: boolean;
   bodyHtml: string;
 }): string {
   const crumbsHtml = opts.breadcrumbs?.length
@@ -413,6 +617,42 @@ export function renderPageShell(opts: {
     ? `<link rel="alternate" type="text/markdown" href="${escapeHtml(opts.mdAlternatePath)}">`
     : '';
 
+  const ogTitle = opts.openGraph?.title ?? `${opts.title} — Caisson Explorer`;
+  const ogDesc =
+    opts.openGraph?.description ??
+    'Public verifier-gated Problem DAGs, kernel-verified Lean 4 proofs, and artifact attribution trees on Caisson.';
+  const ogType = opts.openGraph?.type ?? 'website';
+  const ogSite = opts.openGraph?.siteName ?? 'Caisson';
+
+  const ogTags = [
+    `<meta name="description" content="${escapeHtml(ogDesc)}">`,
+    `<meta property="og:site_name" content="${escapeHtml(ogSite)}">`,
+    `<meta property="og:type" content="${escapeHtml(ogType)}">`,
+    `<meta property="og:title" content="${escapeHtml(ogTitle)}">`,
+    `<meta property="og:description" content="${escapeHtml(ogDesc)}">`,
+    ...(opts.openGraph?.url ? [`<meta property="og:url" content="${escapeHtml(opts.openGraph.url)}">`] : []),
+    `<meta name="twitter:card" content="summary">`,
+    `<meta name="twitter:title" content="${escapeHtml(ogTitle)}">`,
+    `<meta name="twitter:description" content="${escapeHtml(ogDesc)}">`,
+  ].join('\n');
+
+  const copyScript = opts.enableCopyScript
+    ? [
+        '<script>',
+        'document.addEventListener("click", function(e) {',
+        '  var btn = e.target && e.target.closest ? e.target.closest("[data-copy-target]") : null;',
+        '  if (!btn) return;',
+        '  var el = document.getElementById(btn.getAttribute("data-copy-target"));',
+        '  if (!el || !navigator.clipboard) return;',
+        '  navigator.clipboard.writeText(el.textContent || "").then(function() {',
+        '    var orig = btn.textContent; btn.textContent = "Copied!";',
+        '    setTimeout(function() { btn.textContent = orig; }, 1400);',
+        '  }).catch(function() {});',
+        '});',
+        '</script>',
+      ].join('\n')
+    : '';
+
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -420,6 +660,7 @@ export function renderPageShell(opts: {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<title>${escapeHtml(opts.title)} — Caisson Explorer</title>`,
+    ogTags,
     altLink,
     `<style>${EXPLORER_CSS}</style>`,
     '</head>',
@@ -430,6 +671,7 @@ export function renderPageShell(opts: {
     '    <a href="/">Home</a>',
     `    <a href="/explore" class="${opts.activeNav === 'workspaces' ? 'active' : ''}">Workspaces</a>`,
     `    <a href="/explore/leaderboard" class="${opts.activeNav === 'leaderboard' ? 'active' : ''}">Sprint Leaderboard</a>`,
+    '    <a href="/new/lean">Post Lean Theorem</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/llms.txt">llms.txt</a>',
     '    <a href="/start" style="color:#93c5fd;font-weight:700">Get API Key</a>',
@@ -440,6 +682,7 @@ export function renderPageShell(opts: {
     opts.bodyHtml,
     '</main>',
     '<footer class="foot">Caisson Read-Only Explorer · Public workspaces &amp; verified artifacts only · Private airlocked workspaces are never exposed.</footer>',
+    copyScript,
     '</body>',
     '</html>',
     '',

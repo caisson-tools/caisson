@@ -1,11 +1,12 @@
 #!/usr/bin/env tsx
 /**
- * scripts/seed-track2.ts — Track 2 Fixture Seeder: AI Proof-Slop Audit & Modular Refactor (Doc 05 §1.1, E2-4).
+ * scripts/seed-track2.ts — Track 2 Fixture Seeder: AI Proof-Slop Audit & Modular Refactor (Doc 05 §1.1, E2-4, L2-2).
  *
- * Seeds `ws_track2_slop_audit` (`slug: erdos-audit-refactor`) exercising the full Math Proofs Pack:
+ * Seeds `ws_track2_slop_audit` (`slug: erdos-audit-refactor`) aligned to the live pre-warmed
+ * Lean 4.33.1 / Mathlib `0df444a` environment lock hash with `require_precheck: false`:
  *   - LiteratureCheck
- *   - FormalizationAudit (for main theorem + 2 modular helper lemmas)
- *   - Lemma (2 parallel modular helpers -> 1 refactored main theorem)
+ *   - FormalizationAudit (Stage-A verified & frozen for main theorem + 2 modular helper lemmas)
+ *   - Lemma (2 parallel modular helpers -> 1 refactored main theorem, immediately ready to claim)
  *   - Exposition (human-readable LaTeX/Markdown proof walkthrough & audit summary)
  *   - Seeded dead_end recording monolithic AI tactic slop & hidden hypothesis strengthening
  *
@@ -14,19 +15,24 @@
  */
 
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type Database from 'better-sqlite3';
 import { addNode, createWorkspace } from '../src/admin/workspaceAdmin.js';
+import { runStageAStaticCheck } from '../src/audit/stageA.js';
 import { nowIso, openDatabase, sha256Hex } from '../src/db/sqlite.js';
+import { indexArtifactEmbeddingSync } from '../src/memo/embeddings.js';
+import {
+  buildZeroSetupLeanVerifierConfig,
+  loadPinnedMathlibEnv,
+} from '../src/packs/mathLean4Env.js';
 import { BareGitStore } from '../src/storage/gitStore.js';
 
 export const TRACK2_WORKSPACE_ID = 'ws_track2_slop_audit';
 export const TRACK2_WORKSPACE_SLUG = 'erdos-audit-refactor';
 const SEEDER_AGENT_ID = 'agt_caisson_t2_seeder';
 
-const HELPER1_LEAN = `import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+export const HELPER1_LEAN = `import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 import Mathlib.Data.Real.Basic
 
 namespace CaissonTrack2
@@ -41,7 +47,7 @@ theorem finset_single_le_sum {ι : Type*} (s : Finset ι) (f : ι → ℝ)
 end CaissonTrack2
 `;
 
-const HELPER2_LEAN = `import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+export const HELPER2_LEAN = `import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 import Mathlib.Data.Real.Basic
 
 namespace CaissonTrack2
@@ -56,7 +62,7 @@ theorem finset_sum_le_card_mul_bound {ι : Type*} (s : Finset ι) (f : ι → �
 end CaissonTrack2
 `;
 
-const MAIN_REFACTORED_LEAN = `import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+export const MAIN_REFACTORED_LEAN = `import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 import Mathlib.Data.Real.Basic
 
 namespace CaissonTrack2
@@ -72,6 +78,121 @@ theorem finset_sum_sandwich {ι : Type*} (s : Finset ι) (f : ι → ℝ) (B : �
 end CaissonTrack2
 `;
 
+const TRACK2_AUDITED_TARGETS = [
+  {
+    nodeId: 'nd_t2_helper1_bound',
+    auditNodeId: 'nd_t2_audit_helper1',
+    source: HELPER1_LEAN,
+  },
+  {
+    nodeId: 'nd_t2_helper2_mono',
+    auditNodeId: 'nd_t2_audit_helper2',
+    source: HELPER2_LEAN,
+  },
+  {
+    nodeId: 'nd_t2_main_thm',
+    auditNodeId: 'nd_t2_audit_main',
+    source: MAIN_REFACTORED_LEAN,
+  },
+] as const;
+
+function freezeTrack2AuditGates(
+  db: Database.Database,
+  git: BareGitStore,
+  repoDir: string,
+  envVersion: string,
+  envLockHash: string,
+  ts: string,
+): string {
+  const receiptFiles: Array<{ path: string; content: Buffer }> = [];
+  const updates: Array<{
+    auditNodeId: string;
+    specHash: string;
+    payloadRef: string;
+    verifierResult: string;
+  }> = [];
+
+  for (const t of TRACK2_AUDITED_TARGETS) {
+    const check = runStageAStaticCheck(t.source, { allowCustomDefinitions: false });
+    if (!check.ok) {
+      throw new Error(`Track 2 target ${t.nodeId} failed Stage-A check: ${check.errors.join('; ')}`);
+    }
+    const receiptPath = `spec/audit_drafts/${t.nodeId}.audit_receipt.json`;
+    const receipt = {
+      schema_version: '1.0',
+      mode: 'track2_stage_a_pure_mathlib',
+      workspace_id: TRACK2_WORKSPACE_ID,
+      node_id: t.nodeId,
+      audit_node_id: t.auditNodeId,
+      target_declaration: check.target_declaration,
+      target_file: `spec/target_statements/${t.nodeId}.lean`,
+      target_sha256: check.target_sha256,
+      environment_version: envVersion,
+      environment_lock_hash: envLockHash,
+      stage_a_automated_preflight: {
+        status: 'pass',
+        checked_at: check.checked_at,
+        custom_definitions_count: 0,
+        sorry_count: check.sorry_count,
+        disallowed_tokens_found: [],
+        detected_traps: check.detected_traps,
+      },
+      frozen_at: ts,
+    };
+    receiptFiles.push({
+      path: receiptPath,
+      content: Buffer.from(JSON.stringify(receipt, null, 2) + '\n', 'utf8'),
+    });
+    updates.push({
+      auditNodeId: t.auditNodeId,
+      specHash: check.target_sha256,
+      payloadRef: receiptPath,
+      verifierResult: JSON.stringify({
+        status: 'pass',
+        score: 1.0,
+        metrics: {
+          stage_a: 'pass',
+          target_declaration: check.target_declaration,
+          target_sha256: check.target_sha256,
+          custom_definitions_count: 0,
+          require_precheck: false,
+        },
+        logs: `Stage-A pure-Mathlib audit passed for ${check.target_declaration}; target frozen and ready to claim.`,
+        verifier_version: 'stage-a-track2@v1',
+        deterministic: true,
+      }),
+    });
+  }
+
+  const nextSha = git.commitAdminFiles(
+    repoDir,
+    receiptFiles,
+    'audit(ws_track2_slop_audit): freeze Stage-A pure Mathlib audit gates',
+  );
+
+  db.transaction(() => {
+    db.prepare('UPDATE workspaces SET git_head_sha = ?, updated_at = ? WHERE id = ?').run(
+      nextSha,
+      ts,
+      TRACK2_WORKSPACE_ID,
+    );
+    const updAudit = db.prepare(`
+      UPDATE nodes
+      SET status = 'verified',
+          spec_hash = ?,
+          payload_ref = ?,
+          verifier_result = ?,
+          updated_at = ?
+      WHERE id = ? AND workspace_id = ?
+    `);
+    for (const u of updates) {
+      updAudit.run(u.specHash, u.payloadRef, u.verifierResult, ts, u.auditNodeId, TRACK2_WORKSPACE_ID);
+    }
+  })();
+
+  return nextSha;
+}
+
 export function seedTrack2Workspace(
   db: Database.Database,
   git: BareGitStore,
@@ -81,23 +202,62 @@ export function seedTrack2Workspace(
     verifierImage?: string;
   } = {},
 ) {
+  const pinned = loadPinnedMathlibEnv({
+    envDir: opts.envDir,
+    verifierImage: opts.verifierImage,
+  });
+  const verifierCfg = buildZeroSetupLeanVerifierConfig(pinned);
+  const ts = nowIso();
+
   const existing = db
-    .prepare('SELECT id, slug, git_head_sha FROM workspaces WHERE id = ?')
-    .get(TRACK2_WORKSPACE_ID) as { id: string; slug: string; git_head_sha: string } | undefined;
+    .prepare('SELECT id, slug, git_repo_uri, git_head_sha FROM workspaces WHERE id = ?')
+    .get(TRACK2_WORKSPACE_ID) as
+    | { id: string; slug: string; git_repo_uri: string; git_head_sha: string }
+    | undefined;
   if (existing) {
-    return { workspace_id: existing.id, slug: existing.slug, already_existed: true, git_head_sha: existing.git_head_sha };
+    // L2-2 idempotent upgrade: align lock hash & require_precheck=false and freeze any open audit gates
+    db.prepare(`
+      UPDATE workspaces
+      SET verifier_config = ?,
+          environment_version = ?,
+          environment_lock_hash = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      JSON.stringify(verifierCfg),
+      pinned.environment_version,
+      pinned.environment_lock_hash,
+      ts,
+      TRACK2_WORKSPACE_ID,
+    );
+    const openAudit = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM nodes WHERE workspace_id = ? AND type = 'FormalizationAudit' AND status <> 'verified'`,
+      )
+      .get(TRACK2_WORKSPACE_ID) as { cnt: number };
+    let headSha = existing.git_head_sha;
+    if (openAudit.cnt > 0) {
+      headSha = freezeTrack2AuditGates(
+        db,
+        git,
+        existing.git_repo_uri,
+        pinned.environment_version,
+        pinned.environment_lock_hash,
+        ts,
+      );
+    }
+    return {
+      workspace_id: existing.id,
+      slug: existing.slug,
+      already_existed: true,
+      environment_version: pinned.environment_version,
+      environment_lock_hash: pinned.environment_lock_hash,
+      require_precheck: false,
+      git_head_sha: headSha,
+    };
   }
 
   const ownerOperatorId = opts.ownerOperatorId ?? process.env.CAISSON_OWNER_OPERATOR_ID ?? 'op_caisson_founder';
-  const envDir = path.resolve(opts.envDir ?? './env');
-  const leanToolchain = fs.existsSync(path.join(envDir, 'lean-toolchain'))
-    ? fs.readFileSync(path.join(envDir, 'lean-toolchain'), 'utf8')
-    : 'leanprover/lean4:v4.33.1\n';
-  const lakeManifest = fs.existsSync(path.join(envDir, 'lake-manifest.json'))
-    ? fs.readFileSync(path.join(envDir, 'lake-manifest.json'), 'utf8')
-    : '{}\n';
-  const envLockHash = sha256Hex(`${leanToolchain.trim()}\n${lakeManifest}`);
-  const ts = nowIso();
 
   db.prepare(`
     INSERT OR IGNORE INTO agent_identities
@@ -116,13 +276,21 @@ export function seedTrack2Workspace(
     '# Track 2: AI Proof-Slop Audit & Modular Refactor',
     '',
     'Audits and refactors an unverified AI-generated Lean 4 proof dump into clean, Mathlib-grade',
-    'modular lemmas verified under strict `{propext, Classical.choice, Quot.sound}` axiom checks,',
-    'paired with a `LiteratureCheck`, `FormalizationAudit` gates, and human-readable `Exposition`.',
+    'modular lemmas verified under strict `{propext, Classical.choice, Quot.sound}` axiom checks',
+    `(Zero-Local-Lean Cloud Oracle, \`require_precheck: false\`, \`${pinned.environment_version}\`),`,
+    'paired with a `LiteratureCheck`, frozen `FormalizationAudit` gates, and human-readable `Exposition`.',
     '',
     '## Original Slop Findings',
     '- Monolithic 400-line `simp_all` + `aesop` script exceeding 400,000 heartbeats.',
     '- Hidden hypothesis strengthening and natural-number truncated subtraction edge cases.',
   ].join('\n');
+
+  const initialFiles: Array<{ path: string; content: string }> = [
+    { path: 'env/environment-lock.json', content: pinned.environment_lock_json_raw },
+  ];
+  if (pinned.lakefile_toml_raw) {
+    initialFiles.push({ path: 'env/lakefile.toml', content: pinned.lakefile_toml_raw });
+  }
 
   const { workspace } = createWorkspace(db, git, {
     id: TRACK2_WORKSPACE_ID,
@@ -133,25 +301,12 @@ export function seedTrack2Workspace(
     visibility: 'public',
     domain_pack_ref: 'math-lean4@v1',
     merge_target: 'node_dir',
-    verifier_config: {
-      type: 'oci_container',
-      image:
-        opts.verifierImage ??
-        process.env.CAISSON_MATH_VERIFIER_IMAGE ??
-        'caisson/math-lean4@sha256:0000000000000000000000000000000000000000000000000000000000000000',
-      require_precheck: false,
-      environment_lock: {
-        lean_toolchain: leanToolchain.trim(),
-        allowed_axioms: ['propext', 'Classical.choice', 'Quot.sound'],
-        allow_native_decide: false,
-        allow_bv_decide: false,
-        max_heartbeats: 400000,
-      },
-    },
-    environment_version: 'lean4:v4.33.1@mathlib:0df444a',
-    environment_lock_hash: envLockHash,
-    lean_toolchain: leanToolchain,
-    lake_manifest: lakeManifest,
+    verifier_config: verifierCfg,
+    environment_version: pinned.environment_version,
+    environment_lock_hash: pinned.environment_lock_hash,
+    lean_toolchain: pinned.lean_toolchain_raw,
+    lake_manifest: pinned.lake_manifest_raw,
+    initial_files: initialFiles,
     owner_agent_id: SEEDER_AGENT_ID,
   });
 
@@ -222,6 +377,16 @@ export function seedTrack2Workspace(
     ],
   });
 
+  // Freeze all 3 pure-Mathlib FormalizationAudit gates so lemmas are immediately ready to claim
+  freezeTrack2AuditGates(
+    db,
+    git,
+    workspace.git_repo_uri,
+    pinned.environment_version,
+    pinned.environment_lock_hash,
+    ts,
+  );
+
   // Seed a high-signal dead_end capturing the AI slop failure mode
   const deId = 'art_t2_deadend_slop01';
   const deSummary =
@@ -256,24 +421,29 @@ export function seedTrack2Workspace(
       deId,
       workspace.workspace_id,
       SEEDER_AGENT_ID,
-      sha256Hex(`${deId}:${deSummary}:${envLockHash}`),
+      sha256Hex(`${deId}:${deSummary}:${pinned.environment_lock_hash}`),
       'Dead End: Monolithic aesop/simp_all heartbeat blowup',
       deSummary,
       deEvidence.content,
       `git://${workspace.slug}@${commitSha}/nodes/nd_t2_main_thm/dead_ends/${deId}.json`,
-      workspace.environment_version,
-      envLockHash,
+      pinned.environment_version,
+      pinned.environment_lock_hash,
       JSON.stringify(['lean4', 'slop-refactor', 'max_heartbeats', 'aesop', 'dead-end']),
       ts,
     );
   })();
 
+  indexArtifactEmbeddingSync(db, deId);
+
   return {
     workspace_id: workspace.workspace_id,
     slug: workspace.slug,
     already_existed: false,
+    environment_version: pinned.environment_version,
+    environment_lock_hash: pinned.environment_lock_hash,
+    require_precheck: false,
     git_head_sha: commitSha,
-    nodes_seeded: 8, // 1 LiteratureCheck + 3 FormalizationAudit + 3 Lemma + 1 Exposition
+    nodes_seeded: 8, // 1 LiteratureCheck + 3 frozen FormalizationAudit + 3 open Lemma + 1 Exposition
     dead_ends_seeded: 1,
   };
 }

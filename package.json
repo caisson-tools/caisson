@@ -22,6 +22,7 @@
     "seed:track1": "tsx scripts/seed-track1.ts",
     "seed:track2": "tsx scripts/seed-track2.ts",
     "seed:track3": "tsx scripts/seed-track3.ts",
+    "seed:lean-sprint": "tsx scripts/seed-lean-sprint.ts",
     "test": "node scripts/run-tests.mjs",
     "seed:self-assembly": "tsx scripts/seed-self-assembly.ts",
     "seed:quickstart": "tsx scripts/seed-quickstart.ts",

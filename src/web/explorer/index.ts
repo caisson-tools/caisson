@@ -20,20 +20,131 @@ import type { BareGitStore } from '../../storage/gitStore.js';
 import { computeDagLayout, renderDagSvg } from './dagLayout.js';
 import {
   escapeHtml,
+  formatDurationLabel,
   renderAttributionTreeSvg,
   renderLatexProse,
   renderPageShell,
+  renderProofReceiptCard,
   type AttributionNodeMeta,
+  type ProofReceiptData,
 } from './renderers.js';
 
 const EXPLORER_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
+
+const EXPLORER_RECEIPT_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
+
+const DEFAULT_LEAN_AXIOMS = ['propext', 'Classical.choice', 'Quot.sound'];
+
+function safeParseJson(raw: unknown): Record<string, any> {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function extractProofReceiptMeta(params: {
+  domainPackRef: string | null;
+  verifierConfigRaw: unknown;
+  verifierResultRaw: unknown;
+  runComputeMs?: number | null;
+  verifierHash?: string | null;
+}): {
+  isLean: boolean;
+  zeroLocalLean: boolean;
+  compileTimeLabel: string;
+  allowedAxioms: string[];
+  usedAxioms?: string[];
+  verifierVersion: string | null;
+  targetDeclaration: string | null;
+} {
+  const cfg = safeParseJson(params.verifierConfigRaw);
+  const vr = safeParseJson(params.verifierResultRaw);
+  const metrics = vr.metrics && typeof vr.metrics === 'object' ? (vr.metrics as Record<string, any>) : {};
+
+  const isLean = Boolean(
+    params.domainPackRef?.startsWith('math-lean4') ||
+      String(cfg.image ?? '').toLowerCase().includes('lean4') ||
+      String(vr.verifier_version ?? params.verifierHash ?? '').toLowerCase().includes('math-lean4'),
+  );
+  const requirePrecheck = Boolean(cfg.require_precheck ?? cfg.required_precheck);
+  const zeroLocalLean = !requirePrecheck;
+
+  const kernelMs =
+    typeof metrics.kernel_time_ms === 'number'
+      ? metrics.kernel_time_ms
+      : typeof metrics.compile_time_ms === 'number'
+        ? metrics.compile_time_ms
+        : typeof metrics.elapsed_ms === 'number'
+          ? metrics.elapsed_ms
+          : null;
+  const totalMs =
+    typeof params.runComputeMs === 'number' && Number.isFinite(params.runComputeMs)
+      ? params.runComputeMs
+      : null;
+
+  const kernelLabel = formatDurationLabel(kernelMs);
+  const totalLabel = formatDurationLabel(totalMs);
+  let compileTimeLabel = 'Kernel Verified';
+  if (kernelLabel && totalLabel && Math.abs((totalMs ?? 0) - (kernelMs ?? 0)) >= 1500) {
+    compileTimeLabel = `${kernelLabel} kernel (${totalLabel} total)`;
+  } else if (kernelLabel) {
+    compileTimeLabel = `${kernelLabel} kernel`;
+  } else if (totalLabel) {
+    compileTimeLabel = `${totalLabel} replay`;
+  }
+
+  const envLock = cfg.environment_lock && typeof cfg.environment_lock === 'object' ? cfg.environment_lock : {};
+  const allowedFromMetrics = Array.isArray(metrics.permitted_axioms)
+    ? metrics.permitted_axioms.map(String)
+    : Array.isArray(metrics.allowed_axioms)
+      ? metrics.allowed_axioms.map(String)
+      : null;
+  const allowedFromCfg = Array.isArray(cfg.allowed_axioms)
+    ? cfg.allowed_axioms.map(String)
+    : Array.isArray(envLock.allowed_axioms)
+      ? envLock.allowed_axioms.map(String)
+      : null;
+  const allowedAxioms =
+    allowedFromMetrics && allowedFromMetrics.length > 0
+      ? allowedFromMetrics
+      : allowedFromCfg && allowedFromCfg.length > 0
+        ? allowedFromCfg
+        : isLean
+          ? [...DEFAULT_LEAN_AXIOMS]
+          : [];
+
+  const usedAxioms = Array.isArray(metrics.axioms) ? metrics.axioms.map(String) : undefined;
+  const verifierVersion =
+    typeof vr.verifier_version === 'string' && vr.verifier_version.trim()
+      ? vr.verifier_version.trim()
+      : params.verifierHash ?? null;
+  const targetDeclaration =
+    typeof metrics.target_declaration === 'string' && metrics.target_declaration.trim()
+      ? metrics.target_declaration.trim()
+      : null;
+
+  return {
+    isLean,
+    zeroLocalLean,
+    compileTimeLabel,
+    allowedAxioms,
+    usedAxioms,
+    verifierVersion,
+    targetDeclaration,
+  };
+}
 
 function sendExplorerHtml(
   req: express.Request,
   res: express.Response,
   html: string | null,
   maxAgeSec = 60,
+  csp = EXPLORER_CSP,
 ): void {
   if (html === null) {
     res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
@@ -42,7 +153,7 @@ function sendExplorerHtml(
   const etag = `"${crypto.createHash('sha256').update(html, 'utf8').digest('hex').slice(0, 16)}"`;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', `public, max-age=${maxAgeSec}`);
-  res.setHeader('Content-Security-Policy', EXPLORER_CSP);
+  res.setHeader('Content-Security-Policy', csp);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('ETag', etag);
   if (req.headers['if-none-match'] === etag) {
@@ -192,10 +303,15 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
   };
 }
 
-export function renderWorkspaceDagHtml(db: Database.Database, slugOrId: string): string | null {
+export function renderWorkspaceDagHtml(
+  db: Database.Database,
+  slugOrId: string,
+  baseUrl = 'https://caisson.tools',
+): string | null {
   const payload = buildPublicDagPayload(db, slugOrId);
   if (!payload) return null;
 
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
   const { workspace: ws, nodes, edges, dead_ends: deadEnds, layout } = payload;
   const countStatus = (st: string) => nodes.filter((n) => n.status === st).length;
 
@@ -259,6 +375,12 @@ export function renderWorkspaceDagHtml(db: Database.Database, slugOrId: string):
       { label: ws.title },
     ],
     mdAlternatePath: `/w/${encodeURIComponent(ws.slug)}/llms.txt`,
+    openGraph: {
+      title: `${ws.title} — Problem DAG (${countStatus('open')} open, ${countStatus('verified')} verified) — Caisson`,
+      description: `${ws.environment_version} verifier-gated Problem DAG with ${nodes.length} nodes (${countStatus('open')} open, ${countStatus('verified')} verified) and ${deadEnds.length} cached dead ends.`,
+      url: `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}`,
+      type: 'website',
+    },
     bodyHtml,
   });
 }
@@ -268,6 +390,7 @@ export function renderNodeProofViewerHtml(
   git: BareGitStore,
   slugOrId: string,
   nodeId: string,
+  baseUrl = 'https://caisson.tools',
 ): string | null {
   const ws = getPublicWorkspace(db, slugOrId);
   if (!ws) return null;
@@ -276,6 +399,9 @@ export function renderNodeProofViewerHtml(
     .prepare('SELECT * FROM nodes WHERE id = ? AND workspace_id = ?')
     .get(nodeId, ws.id) as any;
   if (!node) return null;
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const canonicalUrl = `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(node.id)}`;
 
   const specContent =
     (node.spec_git_path ? git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, node.spec_git_path) : null) ??
@@ -308,12 +434,61 @@ export function renderNodeProofViewerHtml(
 
   const artifacts = db
     .prepare(
-      `SELECT id, artifact_type, title, summary, reuse_count, created_at
+      `SELECT id, artifact_type, title, summary, reuse_count, verifier_hash, created_at
        FROM artifacts
        WHERE workspace_id = ? AND source_node_id = ? AND visibility = 'public'
        ORDER BY created_at DESC`,
     )
     .all(ws.id, node.id) as any[];
+
+  const latestPassRun = db
+    .prepare(
+      `SELECT id, verifier_result, compute_ms, verifier_hash, completed_at
+       FROM verification_runs
+       WHERE workspace_id = ? AND node_id = ? AND status = 'pass'
+       ORDER BY completed_at DESC, created_at DESC
+       LIMIT 1`,
+    )
+    .get(ws.id, node.id) as any;
+
+  const verifiedArtifacts = artifacts.filter((a) => a.artifact_type !== 'dead_end');
+  const primaryArtifact = verifiedArtifacts[0] ?? null;
+  const totalReuseCount = verifiedArtifacts.reduce((acc, a) => acc + Number(a.reuse_count ?? 0), 0);
+
+  const receiptMeta = extractProofReceiptMeta({
+    domainPackRef: ws.domain_pack_ref,
+    verifierConfigRaw: ws.verifier_config,
+    verifierResultRaw: latestPassRun?.verifier_result ?? node.verifier_result,
+    runComputeMs: latestPassRun?.compute_ms ?? null,
+    verifierHash: latestPassRun?.verifier_hash ?? primaryArtifact?.verifier_hash ?? null,
+  });
+
+  let proofReceiptCardHtml = '';
+  const hasVerifiedReceipt = node.status === 'verified' || Boolean(latestPassRun);
+  if (hasVerifiedReceipt) {
+    const receiptData: ProofReceiptData = {
+      subjectKind: 'node',
+      title: node.title,
+      id: node.id,
+      workspaceSlug: ws.slug,
+      workspaceTitle: ws.title,
+      canonicalUrl,
+      environmentVersion: ws.environment_version,
+      verifierVersion: receiptMeta.verifierVersion,
+      hashLabel: 'Target Spec SHA-256',
+      hashValue: String(node.spec_hash ?? ''),
+      isLean: receiptMeta.isLean,
+      zeroLocalLean: receiptMeta.zeroLocalLean,
+      compileTimeLabel: receiptMeta.compileTimeLabel,
+      allowedAxioms: receiptMeta.allowedAxioms,
+      usedAxioms: receiptMeta.usedAxioms,
+      reuseCount: totalReuseCount,
+      verifiedAt: latestPassRun?.completed_at ?? node.updated_at ?? null,
+      artifactLinkId: primaryArtifact?.id ?? null,
+      targetDeclaration: receiptMeta.targetDeclaration,
+    };
+    proofReceiptCardHtml = renderProofReceiptCard(receiptData);
+  }
 
   let verifierReceiptHtml = '';
   if (node.verifier_result) {
@@ -359,6 +534,7 @@ export function renderNodeProofViewerHtml(
     `  <span class="badge badge-specialty">${escapeHtml(node.type)}</span>`,
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(node.id)} · spec_hash: ${escapeHtml(String(node.spec_hash).slice(0, 16))}… · <a href="/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(node.id)}.md">Raw Markdown</a></div>`,
+    proofReceiptCardHtml,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Problem Statement / Mathematical Summary</h2>`,
     `  <div>${renderLatexProse(String(node.spec_summary ?? ''))}</div>`,
@@ -379,6 +555,20 @@ export function renderNodeProofViewerHtml(
     artifactsHtml,
   ].join('\n');
 
+  const axiomsOg =
+    receiptMeta.allowedAxioms.length > 0 ? `{${receiptMeta.allowedAxioms.join(', ')}}` : 'deterministic sandbox';
+  const modeOg = receiptMeta.zeroLocalLean
+    ? receiptMeta.isLean
+      ? 'Zero-Local-Lean Cloud Oracle'
+      : 'Zero-Install Cloud Sandbox'
+    : 'Isolated Kernel Replay';
+  const ogTitle = hasVerifiedReceipt
+    ? `Kernel-Verified Proof: ${node.title} — ${ws.title} — Caisson`
+    : `${node.title} [${node.status}] — ${ws.title} — Caisson`;
+  const ogDescription = hasVerifiedReceipt
+    ? `Verified (${receiptMeta.compileTimeLabel}) under ${axiomsOg} · ${modeOg} · Reused ${totalReuseCount}x · ${ws.environment_version}`
+    : `${String(node.spec_summary ?? node.title).slice(0, 160)} · ${modeOg} · ${ws.environment_version}`;
+
   return renderPageShell({
     title: `${node.title} (${node.id})`,
     activeNav: 'workspaces',
@@ -388,6 +578,13 @@ export function renderNodeProofViewerHtml(
       { label: node.title },
     ],
     mdAlternatePath: `/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(node.id)}.md`,
+    openGraph: {
+      title: ogTitle,
+      description: ogDescription,
+      url: canonicalUrl,
+      type: 'article',
+    },
+    enableCopyScript: hasVerifiedReceipt,
     bodyHtml,
   });
 }
@@ -395,13 +592,19 @@ export function renderNodeProofViewerHtml(
 export function renderArtifactAttributionHtml(
   db: Database.Database,
   artifactId: string,
+  baseUrl = 'https://caisson.tools',
 ): string | null {
   // Enforce public-only airlock (agentId = undefined -> only public artifacts & public ancestors/descendants)
   const art = db
     .prepare(`
-      SELECT a.*, w.slug AS workspace_slug, w.title AS workspace_title
+      SELECT a.*,
+             w.slug AS workspace_slug,
+             w.title AS workspace_title,
+             w.verifier_config AS workspace_verifier_config,
+             n.verifier_result AS node_verifier_result
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
+      LEFT JOIN nodes n ON n.id = a.source_node_id AND n.workspace_id = a.workspace_id
       WHERE a.id = ? AND a.visibility = 'public' AND w.visibility = 'public'
     `)
     .get(artifactId) as any;
@@ -409,6 +612,9 @@ export function renderArtifactAttributionHtml(
 
   const lineage = getArtifactLineage(db, artifactId, undefined);
   if (!lineage) return null;
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const canonicalUrl = `${trimmedBase}/explore/artifacts/${encodeURIComponent(art.id)}`;
 
   const allIds = Array.from(
     new Set([lineage.artifact_id, ...lineage.ancestors, ...lineage.descendants]),
@@ -435,12 +641,73 @@ export function renderArtifactAttributionHtml(
     defaultDomainPackRegistry.get(art.domain_pack_ref) ??
     defaultDomainPackRegistry.resolveForFile(String(art.payload_uri ?? ''));
 
+  const isDeadEnd = art.artifact_type === 'dead_end';
+
+  // Look up exact verification run linked to this artifact (L1-1 artifact_id column, fallback to source_node_id)
+  let linkedRun: any = null;
+  if (!isDeadEnd) {
+    try {
+      linkedRun = db
+        .prepare(
+          `SELECT id, verifier_result, compute_ms, verifier_hash, completed_at
+           FROM verification_runs
+           WHERE artifact_id = ? AND status = 'pass'
+           ORDER BY completed_at DESC LIMIT 1`,
+        )
+        .get(art.id);
+    } catch {
+      linkedRun = null;
+    }
+    if (!linkedRun) {
+      linkedRun = db
+        .prepare(
+          `SELECT id, verifier_result, compute_ms, verifier_hash, completed_at
+           FROM verification_runs
+           WHERE workspace_id = ? AND node_id = ? AND status = 'pass'
+           ORDER BY completed_at DESC LIMIT 1`,
+        )
+        .get(art.workspace_id, art.source_node_id);
+    }
+  }
+
+  const receiptMeta = extractProofReceiptMeta({
+    domainPackRef: art.domain_pack_ref,
+    verifierConfigRaw: art.workspace_verifier_config,
+    verifierResultRaw: linkedRun?.verifier_result ?? art.node_verifier_result,
+    runComputeMs: linkedRun?.compute_ms ?? null,
+    verifierHash: linkedRun?.verifier_hash ?? art.verifier_hash ?? null,
+  });
+
+  const proofReceiptCardHtml = !isDeadEnd
+    ? renderProofReceiptCard({
+        subjectKind: 'artifact',
+        title: art.title,
+        id: art.id,
+        workspaceSlug: art.workspace_slug,
+        workspaceTitle: art.workspace_title,
+        canonicalUrl,
+        environmentVersion: art.environment_version,
+        verifierVersion: receiptMeta.verifierVersion,
+        hashLabel: 'Content SHA-256',
+        hashValue: String(art.content_hash ?? ''),
+        isLean: receiptMeta.isLean,
+        zeroLocalLean: receiptMeta.zeroLocalLean,
+        compileTimeLabel: receiptMeta.compileTimeLabel,
+        allowedAxioms: receiptMeta.allowedAxioms,
+        usedAxioms: receiptMeta.usedAxioms,
+        reuseCount: Number(art.reuse_count ?? 0),
+        verifiedAt: linkedRun?.completed_at ?? art.created_at ?? null,
+        targetDeclaration: receiptMeta.targetDeclaration,
+      })
+    : '';
+
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">${escapeHtml(art.title)}</h1>`,
-    `  <span class="badge badge-${art.artifact_type === 'dead_end' ? 'dead_end' : 'verified'}">${escapeHtml(art.artifact_type)}</span>`,
+    `  <span class="badge badge-${isDeadEnd ? 'dead_end' : 'verified'}">${escapeHtml(art.artifact_type)}</span>`,
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(art.id)} · content_hash: ${escapeHtml(String(art.content_hash).slice(0, 16))}… · <a href="/artifacts/${encodeURIComponent(art.id)}.md">Raw Markdown</a></div>`,
+    proofReceiptCardHtml,
     `<div class="stats-row">`,
     `  <div class="stat-pill"><span class="muted">Downstream Reuse</span><strong>${Number(art.reuse_count ?? 0)}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Lineage Depth</span><strong>${lineage.depth}</strong></div>`,
@@ -464,6 +731,21 @@ export function renderArtifactAttributionHtml(
     `</div>`,
   ].join('\n');
 
+  const axiomsOg =
+    receiptMeta.allowedAxioms.length > 0 ? `{${receiptMeta.allowedAxioms.join(', ')}}` : 'deterministic sandbox';
+  const modeOg = receiptMeta.zeroLocalLean
+    ? receiptMeta.isLean
+      ? 'Zero-Local-Lean Cloud Oracle'
+      : 'Zero-Install Cloud Sandbox'
+    : 'Isolated Kernel Replay';
+
+  const ogTitle = isDeadEnd
+    ? `Logged Dead End: ${art.title} — Caisson`
+    : `Kernel-Verified Proof Receipt: ${art.title} — Caisson`;
+  const ogDescription = isDeadEnd
+    ? `${String(art.summary ?? art.title).slice(0, 180)} · ${art.environment_version}`
+    : `Verified (${receiptMeta.compileTimeLabel}) under ${axiomsOg} · ${modeOg} · Reused ${Number(art.reuse_count ?? 0)}x · ${art.environment_version}`;
+
   return renderPageShell({
     title: `Artifact ${art.title}`,
     activeNav: 'workspaces',
@@ -473,6 +755,13 @@ export function renderArtifactAttributionHtml(
       { label: art.id },
     ],
     mdAlternatePath: `/artifacts/${encodeURIComponent(art.id)}.md`,
+    openGraph: {
+      title: ogTitle,
+      description: ogDescription,
+      url: canonicalUrl,
+      type: 'article',
+    },
+    enableCopyScript: !isDeadEnd,
     bodyHtml,
   });
 }
@@ -606,7 +895,11 @@ export function renderLeaderboardHtml(
   });
 }
 
-export function createExplorerRouter(db: Database.Database, git: BareGitStore): express.Router {
+export function createExplorerRouter(
+  db: Database.Database,
+  git: BareGitStore,
+  baseUrl = 'https://caisson.tools',
+): express.Router {
   const router = express.Router();
 
   router.get('/explore', (req, res) => {
@@ -614,20 +907,27 @@ export function createExplorerRouter(db: Database.Database, git: BareGitStore): 
   });
 
   router.get('/explore/w/:slug', (req, res) => {
-    sendExplorerHtml(req, res, renderWorkspaceDagHtml(db, req.params.slug), 60);
+    sendExplorerHtml(req, res, renderWorkspaceDagHtml(db, req.params.slug, baseUrl), 60);
   });
 
   router.get('/explore/w/:slug/nodes/:nodeId', (req, res) => {
     sendExplorerHtml(
       req,
       res,
-      renderNodeProofViewerHtml(db, git, req.params.slug, req.params.nodeId),
+      renderNodeProofViewerHtml(db, git, req.params.slug, req.params.nodeId, baseUrl),
       60,
+      EXPLORER_RECEIPT_CSP,
     );
   });
 
   router.get('/explore/artifacts/:artifactId', (req, res) => {
-    sendExplorerHtml(req, res, renderArtifactAttributionHtml(db, req.params.artifactId), 300);
+    sendExplorerHtml(
+      req,
+      res,
+      renderArtifactAttributionHtml(db, req.params.artifactId, baseUrl),
+      300,
+      EXPLORER_RECEIPT_CSP,
+    );
   });
 
   router.get('/explore/leaderboard', (req, res) => {
