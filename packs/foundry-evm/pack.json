@@ -1,0 +1,60 @@
+{
+  "sdk_version": "1.0",
+  "id": "foundry-evm@v1",
+  "name": "Foundry & Halmos EVM Security Verification Pack",
+  "version": "1.0.0",
+  "vertical": "smart_contracts",
+  "description": "Commercial Pack #2 for deterministic EVM smart-contract verification: Foundry invariant fuzzing, Halmos symbolic checks, exploit PoC reproduction, and gas-bounded patches.",
+  "file_extensions": [".sol", ".t.sol", ".s.sol"],
+  "node_types": [
+    {
+      "type": "AuditSpec",
+      "description": "Frozen protocol invariant specification and threat model signed off before bounty payout.",
+      "default_artifact_type": "literature_check",
+      "requires_verified_parent_types": [],
+      "badge_color": "#f59e0b"
+    },
+    {
+      "type": "Invariant",
+      "description": "Stateful Foundry / Halmos invariant property proved across all reachable contract transitions.",
+      "default_artifact_type": "lemma",
+      "requires_verified_parent_types": ["AuditSpec"],
+      "badge_color": "#10b981"
+    },
+    {
+      "type": "ExploitPoC",
+      "description": "Deterministic Foundry test demonstrating an invariant violation or economic exploit witness.",
+      "default_artifact_type": "script",
+      "requires_verified_parent_types": [],
+      "badge_color": "#ef4444"
+    },
+    {
+      "type": "Patch",
+      "description": "Minimal Solidity remediation passing all frozen invariants and regression tests without modifying protected specs.",
+      "default_artifact_type": "solution",
+      "requires_verified_parent_types": ["AuditSpec"],
+      "badge_color": "#3b82f6"
+    },
+    {
+      "type": "GasBenchmark",
+      "description": "Verified EVM gas optimization maintaining semantic equivalence under differential Foundry checks.",
+      "default_artifact_type": "solution",
+      "requires_verified_parent_types": [],
+      "badge_color": "#8b5cf6"
+    }
+  ],
+  "verifier": {
+    "type": "oci_container",
+    "default_image": "caisson/verifier-foundry-evm:v1",
+    "deterministic": true,
+    "default_timeout_seconds": 180,
+    "default_require_precheck": false,
+    "default_merge_target": "repo_root",
+    "default_environment_version": "foundry:v1.0.0@solc:0.8.28",
+    "protected_paths": ["test/frozen/", "spec/", "foundry.toml"],
+    "verifier_dir": "packs/foundry-evm/verifier"
+  },
+  "bounty_eligible": true,
+  "precheck_command": "forge test --offline --no-match-path \"test/live/*\"",
+  "tags": ["evm", "solidity", "foundry", "halmos", "smart-contracts", "security"]
+}

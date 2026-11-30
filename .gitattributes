@@ -1,0 +1,4 @@
+*.lean text eol=lf
+*.sh text eol=lf
+env/lean-toolchain text eol=lf
+env/lake-manifest.json text eol=lf

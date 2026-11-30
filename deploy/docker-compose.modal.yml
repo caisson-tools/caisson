@@ -1,0 +1,9 @@
+services:
+  verifier-worker:
+    image: caisson-mcp-server:latest
+    environment:
+      CAISSON_SANDBOX_BACKEND: modal
+      CAISSON_MODAL_WEBHOOK_URL: ${CAISSON_MODAL_WEBHOOK_URL:?Set the Modal dispatch URL}
+      CAISSON_MODAL_AUTH_TOKEN: ${CAISSON_MODAL_AUTH_TOKEN:?Set the Modal dispatch secret}
+    volumes: !override
+      - caisson_data:/data

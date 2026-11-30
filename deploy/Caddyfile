@@ -1,0 +1,67 @@
+# deploy/Caddyfile
+# Automatic HTTPS (Let's Encrypt / ZeroSSL) for Caisson Control Plane & Discovery Endpoints.
+{
+	email ops@caisson.tools
+}
+
+api.caisson.tools {
+	@compressible not path /mcp /mcp/*
+	encode @compressible zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	@mcp path /mcp /mcp/* /v1/* /healthz
+	handle @mcp {
+		reverse_proxy mcp-server:8787 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		respond "Caisson API — MCP endpoint is at https://api.caisson.tools/mcp (docs: https://caisson.tools/llms.txt)" 404
+	}
+}
+
+www.caisson.tools {
+	redir https://caisson.tools{uri} permanent
+}
+
+caisson.tools {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Dynamic root /llms.txt (llms.txt v2 — live public workspace index from control plane)
+	handle /llms.txt {
+		reverse_proxy mcp-server:8787
+	}
+
+	# Signed A2A v1.0 Agent Card, legacy alias & JWKS (proxied to control plane)
+	@well_known path /.well-known/agent-card.json /.well-known/agent.json /.well-known/jwks.json
+	handle @well_known {
+		header Access-Control-Allow-Origin "*"
+		reverse_proxy mcp-server:8787
+	}
+
+	# Dynamic workspace discovery, Stuck-State Markdown, Repo Browser, Web Explorer, and public read APIs
+	@dynamic_web path /w/* /artifacts/* /explore /explore/* /v1/packs /v1/packs/* /v1/bounties /v1/bounties/*
+	handle @dynamic_web {
+		reverse_proxy mcp-server:8787
+	}
+
+	handle {
+		root * /srv/caisson-public
+		try_files {path} /llms.txt
+		file_server
+	}
+}

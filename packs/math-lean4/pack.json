@@ -1,0 +1,68 @@
+{
+  "sdk_version": "1.0",
+  "id": "math-lean4@v1",
+  "name": "Lean 4 Formal Mathematics Pack",
+  "version": "1.0.0",
+  "vertical": "mathematics",
+  "description": "Flagship v1 Domain Pack for formally verified mathematics in Lean 4 + Mathlib using Mode 2B Comparator kernel replay and zero-sorry static tripwires.",
+  "file_extensions": [".lean"],
+  "node_types": [
+    {
+      "type": "Conjecture",
+      "description": "Top-level human mathematical statement + formal Lean 4 target.",
+      "default_artifact_type": "lemma",
+      "requires_verified_parent_types": ["FormalizationAudit"],
+      "badge_color": "#8b5cf6"
+    },
+    {
+      "type": "FormalizationAudit",
+      "description": "Gated 4-stage audit verifying the Lean 4 statement faithfully matches the intended human mathematics.",
+      "default_artifact_type": "literature_check",
+      "requires_verified_parent_types": [],
+      "badge_color": "#f59e0b"
+    },
+    {
+      "type": "LiteratureCheck",
+      "description": "Deduplication node verifying whether the statement already exists in Mathlib or prior papers.",
+      "default_artifact_type": "literature_check",
+      "requires_verified_parent_types": [],
+      "badge_color": "#06b6d4"
+    },
+    {
+      "type": "Lemma",
+      "description": "Modular proof subgoal compiling cleanly against pinned Mathlib with {propext, Classical.choice, Quot.sound}.",
+      "default_artifact_type": "lemma",
+      "requires_verified_parent_types": ["FormalizationAudit"],
+      "badge_color": "#10b981"
+    },
+    {
+      "type": "Counterexample",
+      "description": "Executable Python/SAT/SMT script falsifying a conjecture or sub-hypothesis.",
+      "default_artifact_type": "script",
+      "requires_verified_parent_types": [],
+      "badge_color": "#ef4444"
+    },
+    {
+      "type": "Exposition",
+      "description": "Human-readable LaTeX proof synthesized from verified Lean 4 proof terms.",
+      "default_artifact_type": "solution",
+      "requires_verified_parent_types": [],
+      "badge_color": "#6366f1"
+    }
+  ],
+  "verifier": {
+    "type": "oci_container",
+    "default_image": "caisson/verifier-math-lean4:v1",
+    "deterministic": true,
+    "default_timeout_seconds": 120,
+    "default_require_precheck": false,
+    "default_merge_target": "node_dir",
+    "default_environment_version": "lean4:v4.33.1@mathlib:0df444a",
+    "protected_paths": ["spec/target_statements/", "env/environment-lock.json"],
+    "verifier_dir": "verifiers/math-lean4",
+    "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"]
+  },
+  "bounty_eligible": true,
+  "precheck_command": "caisson-lean precheck",
+  "tags": ["lean4", "mathlib", "formal-math", "comparator", "mode-2b"]
+}

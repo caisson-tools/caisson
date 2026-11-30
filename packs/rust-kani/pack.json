@@ -1,0 +1,53 @@
+{
+  "sdk_version": "1.0",
+  "id": "rust-kani@v1",
+  "name": "Rust & Kani Bounded Model Checking Pack",
+  "version": "1.0.0",
+  "vertical": "systems_fv",
+  "description": "Commercial Pack #3 for deterministic Rust systems verification via Kani CBMC harnesses, safety specs, counterexample traces, and memory-safe patches.",
+  "file_extensions": [".rs"],
+  "node_types": [
+    {
+      "type": "SafetySpec",
+      "description": "Frozen Rust safety/functional contract signed off before automated bounty payout.",
+      "default_artifact_type": "literature_check",
+      "requires_verified_parent_types": [],
+      "badge_color": "#f59e0b"
+    },
+    {
+      "type": "KaniHarness",
+      "description": "Bounded model-checking proof harness (`#[kani::proof]`) verified with zero assertion or UB failures.",
+      "default_artifact_type": "lemma",
+      "requires_verified_parent_types": ["SafetySpec"],
+      "badge_color": "#10b981"
+    },
+    {
+      "type": "Counterexample",
+      "description": "Concrete input witness reproducing a panic, overflow, or safety invariant violation.",
+      "default_artifact_type": "script",
+      "requires_verified_parent_types": [],
+      "badge_color": "#ef4444"
+    },
+    {
+      "type": "Patch",
+      "description": "Memory-safe Rust implementation passing all frozen Kani proof harnesses and unit tests.",
+      "default_artifact_type": "solution",
+      "requires_verified_parent_types": ["SafetySpec"],
+      "badge_color": "#3b82f6"
+    }
+  ],
+  "verifier": {
+    "type": "oci_container",
+    "default_image": "caisson/verifier-rust-kani:v1",
+    "deterministic": true,
+    "default_timeout_seconds": 180,
+    "default_require_precheck": false,
+    "default_merge_target": "repo_root",
+    "default_environment_version": "rustc:1.85.0@kani:0.60.0",
+    "protected_paths": ["Cargo.lock", "specs/", "tests/frozen/"],
+    "verifier_dir": "packs/rust-kani/verifier"
+  },
+  "bounty_eligible": true,
+  "precheck_command": "cargo kani --offline",
+  "tags": ["rust", "kani", "cbmc", "formal-verification", "systems"]
+}

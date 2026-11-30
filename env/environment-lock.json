@@ -1,0 +1,20 @@
+{
+  "upstream_repo": "https://github.com/AlexKontorovich/PrimeNumberTheoremAnd",
+  "upstream_commit_sha": "f55e85551ac10e96d98262a354cfcaac2825f2da",
+  "upstream_snapshot_date": "2026-07-29",
+  "upstream_license": "Apache-2.0",
+  "lean_toolchain": "leanprover/lean4:v4.33.1",
+  "mathlib_rev": "0df444a360eaa60ab8c11dca51a86af692955474",
+  "environment_version": "lean4:v4.33.1@mathlib:0df444a",
+  "lake_manifest_sha256": "8fb3fc303bf0e8d29434698a7d29950c5e982a07dae0f5d8476f1300c67d4a2f",
+  "environment_lock_hash": "a3df8afd8af493dc4b6b99b210a2e9a1ff230272ab1580f7c2b524029c827cb8",
+  "allowed_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ],
+  "allow_native_decide": false,
+  "allow_bv_decide": false,
+  "max_heartbeats": 400000,
+  "mode_2b_timeout_seconds": 30
+}

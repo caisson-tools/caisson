@@ -1,0 +1,13 @@
+node_modules/
+dist/
+data/
+*.db
+*.db-wal
+*.db-shm
+precheck_proof.json
+.env
+.env.prod
+deploy/.env.prod
+**/__pycache__/
+*.pyc
+*.tgz

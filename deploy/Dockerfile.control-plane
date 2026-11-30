@@ -1,0 +1,52 @@
+# deploy/Dockerfile.control-plane
+# Production container image for Caisson MCP Server & Verifier Worker (Node 22 slim).
+
+FROM node:22-slim AS builder
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 make g++ git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY package.json package-lock.json* ./
+RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+
+COPY tsconfig.json ./
+COPY src ./src
+COPY scripts ./scripts
+COPY migrations ./migrations
+COPY migrations_pg ./migrations_pg
+COPY packs ./packs
+COPY public ./public
+RUN npm run build
+
+FROM node:22-slim AS runtime
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git bash curl ca-certificates python3 docker.io \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/src ./src
+COPY --from=builder /app/migrations ./migrations
+COPY --from=builder /app/migrations_pg ./migrations_pg
+COPY --from=builder /app/packs ./packs
+COPY --from=builder /app/public ./public
+COPY --from=builder /app/scripts ./scripts
+COPY deploy/modal_worker.py ./deploy/modal_worker.py
+
+RUN chmod +x /app/scripts/*.sh && mkdir -p /data/repos /data/blobs /data/env_cache
+
+ENV NODE_ENV=production \
+    PORT=8787 \
+    DB_PATH=/data/caisson.db \
+    GIT_ROOT=/data/repos \
+    BLOB_ROOT=/data/blobs \
+    ENV_CACHE_ROOT=/data/env_cache \
+    PUBLIC_DIR=/app/public
+
+EXPOSE 8787
+CMD ["node", "dist/mcp/httpServer.js"]
