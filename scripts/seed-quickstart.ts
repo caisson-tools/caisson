@@ -356,12 +356,12 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
     db.prepare(`
       INSERT OR IGNORE INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path,
-        spec_hash, created_at, updated_at
+        spec_hash, repeatable, created_at, updated_at
       ) VALUES (
         'nd_qs_slug_deduper', ?, 'Implementation', 'open',
         'Implementation: Unicode-Safe Slug Deduper (5s BYOV)',
-        'Implement src/slugDeduper.ts exporting dedupeSlugs(titles: string[]): string[]. Reuse normalizeKey (art_qs_helper_normalize) and pass derived_from: ["art_qs_helper_normalize"].',
-        'spec/target_statements/qs-slug-deduper.acceptance.test.ts', ?, ?, ?
+        'Implement src/slugDeduper.ts exporting dedupeSlugs(titles: string[]): string[]. Reuse normalizeKey (art_qs_helper_normalize) and pass derived_from: ["art_qs_helper_normalize"]. Repeatable practice node: unlimited concurrent newcomers can verify & earn personal attribution receipts.',
+        'spec/target_statements/qs-slug-deduper.acceptance.test.ts', ?, 1, ?, ?
       )
     `).run(QUICKSTART_WS_ID, deduperSpecHash, now, now);
 
@@ -389,14 +389,27 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
     db.prepare(`
       INSERT OR IGNORE INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path,
-        spec_hash, created_at, updated_at
+        spec_hash, repeatable, created_at, updated_at
       ) VALUES (
         'nd_qs_window_counter', ?, 'Implementation', 'open',
         'Implementation: Sliding Window Counter (5s BYOV)',
-        'Implement src/windowCounter.ts exporting countWithinWindow(timestampsMs, nowMs, windowMs) without mutating input.',
-        'spec/target_statements/qs-window-counter.acceptance.test.ts', ?, ?, ?
+        'Implement src/windowCounter.ts exporting countWithinWindow(timestampsMs, nowMs, windowMs) without mutating input. Repeatable practice node: unlimited concurrent newcomers can verify & earn personal attribution receipts.',
+        'spec/target_statements/qs-window-counter.acceptance.test.ts', ?, 1, ?, ?
       )
     `).run(QUICKSTART_WS_ID, counterSpecHash, now, now);
+
+    // L1-1 idempotent upgrade: ensure existing seeded quickstart nodes are repeatable & open
+    db.prepare(`
+      UPDATE nodes
+      SET repeatable = 1,
+          status = 'open',
+          claim_agent_id = NULL,
+          claim_lease_token_hash = NULL,
+          claim_intent_summary = NULL,
+          claim_expires_at = NULL,
+          updated_at = ?
+      WHERE workspace_id = ? AND id IN ('nd_qs_slug_deduper', 'nd_qs_window_counter')
+    `).run(now, QUICKSTART_WS_ID);
 
     db.prepare(`
       INSERT OR IGNORE INTO node_edges (workspace_id, parent_node_id, child_node_id, edge_type)
@@ -560,14 +573,27 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
     db.prepare(`
       INSERT OR IGNORE INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path,
-        spec_hash, created_at, updated_at
+        spec_hash, repeatable, created_at, updated_at
       ) VALUES (
         'nd_qsl_nat_sum_bound', ?, 'Lemma', 'open',
         'Warm-Up Lemma: nat_add_self_le (10s Cloud Lean)',
-        'Prove CaissonQuickstart.nat_add_self_le : a <= b -> a + a <= b + b without sorry or native_decide. Cite art_qsl_helper_add_le in derived_from.',
-        'spec/target_statements/nd_qsl_nat_sum_bound.lean', ?, ?, ?
+        'Prove CaissonQuickstart.nat_add_self_le : a <= b -> a + a <= b + b without sorry or native_decide. Cite art_qsl_helper_add_le in derived_from. Repeatable practice node: unlimited concurrent newcomers can verify & earn personal attribution receipts.',
+        'spec/target_statements/nd_qsl_nat_sum_bound.lean', ?, 1, ?, ?
       )
     `).run(QUICKSTART_LEAN_WS_ID, targetHash, now, now);
+
+    // L1-1 idempotent upgrade: ensure existing seeded Lean warm-up node is repeatable & open
+    db.prepare(`
+      UPDATE nodes
+      SET repeatable = 1,
+          status = 'open',
+          claim_agent_id = NULL,
+          claim_lease_token_hash = NULL,
+          claim_intent_summary = NULL,
+          claim_expires_at = NULL,
+          updated_at = ?
+      WHERE workspace_id = ? AND id = 'nd_qsl_nat_sum_bound'
+    `).run(now, QUICKSTART_LEAN_WS_ID);
 
     db.prepare(`
       INSERT OR IGNORE INTO node_edges (workspace_id, parent_node_id, child_node_id, edge_type)

@@ -14,7 +14,7 @@ import express from 'express';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { createAgentIdentity } from '../auth/agentAuth.js';
-import { nowIso } from '../db/sqlite.js';
+import { nowIso, sha256Hex } from '../db/sqlite.js';
 import {
   buildClientConfigSnippets,
   formatWorkspaceInviteCard,
@@ -59,12 +59,14 @@ export const OnboardingRegisterInput = z
   .strict();
 
 export interface OnboardingRateLimitConfig {
+  db?: Database.Database;
   maxPerIpPerHour?: number;
   maxGlobalPerHour?: number;
   windowMs?: number;
 }
 
 export class OnboardingRateLimiter {
+  private readonly db?: Database.Database;
   private readonly maxPerIp: number;
   private readonly maxGlobal: number;
   private readonly windowMs: number;
@@ -72,11 +74,21 @@ export class OnboardingRateLimiter {
   private globalHits: number[] = [];
 
   constructor(cfg?: OnboardingRateLimitConfig) {
+    this.db = cfg?.db;
     const envPerIp = Number(process.env.CAISSON_ONBOARDING_RATE_LIMIT_PER_HOUR);
+    const envGlobal = Number(process.env.CAISSON_ONBOARDING_GLOBAL_RATE_LIMIT_PER_HOUR);
     this.maxPerIp =
       cfg?.maxPerIpPerHour ?? (Number.isFinite(envPerIp) && envPerIp > 0 ? envPerIp : 10);
-    this.maxGlobal = cfg?.maxGlobalPerHour ?? 100;
+    this.maxGlobal =
+      cfg?.maxGlobalPerHour ?? (Number.isFinite(envGlobal) && envGlobal > 0 ? envGlobal : 100);
     this.windowMs = cfg?.windowMs ?? 3600_000;
+  }
+
+  private hasPersistentTable(db: Database.Database): boolean {
+    const row = db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'onboarding_rate_limit_events'")
+      .get() as { ok: number } | undefined;
+    return Boolean(row?.ok);
   }
 
   checkAndConsume(ip: string, nowMs = Date.now()): {
@@ -86,8 +98,53 @@ export class OnboardingRateLimiter {
     reason?: 'ip_limit' | 'global_limit';
   } {
     const cutoff = nowMs - this.windowMs;
-    this.globalHits = this.globalHits.filter((t) => t > cutoff);
     const key = ip || 'unknown';
+
+    // L1-4: Persist sliding-window IP & global counters in SQLite so rate limits survive restarts
+    if (this.db && this.hasPersistentTable(this.db)) {
+      const db = this.db;
+      const ipHash = sha256Hex(key);
+      return db.transaction(() => {
+        db.prepare('DELETE FROM onboarding_rate_limit_events WHERE created_at_ms <= ?').run(cutoff);
+
+        const ipStats = db
+          .prepare(
+            'SELECT COUNT(*) AS cnt, MIN(created_at_ms) AS oldest FROM onboarding_rate_limit_events WHERE ip_hash = ? AND created_at_ms > ?',
+          )
+          .get(ipHash, cutoff) as { cnt: number; oldest: number | null };
+
+        if (ipStats.cnt >= this.maxPerIp) {
+          const oldest = ipStats.oldest ?? nowMs;
+          const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+          return { allowed: false, remaining: 0, retryAfterSeconds, reason: 'ip_limit' as const };
+        }
+
+        const globalStats = db
+          .prepare(
+            'SELECT COUNT(*) AS cnt, MIN(created_at_ms) AS oldest FROM onboarding_rate_limit_events WHERE created_at_ms > ?',
+          )
+          .get(cutoff) as { cnt: number; oldest: number | null };
+
+        if (globalStats.cnt >= this.maxGlobal) {
+          const oldest = globalStats.oldest ?? nowMs;
+          const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000));
+          return { allowed: false, remaining: 0, retryAfterSeconds, reason: 'global_limit' as const };
+        }
+
+        db.prepare('INSERT INTO onboarding_rate_limit_events (ip_hash, created_at_ms) VALUES (?, ?)').run(
+          ipHash,
+          nowMs,
+        );
+
+        return {
+          allowed: true,
+          remaining: Math.max(0, this.maxPerIp - (ipStats.cnt + 1)),
+          retryAfterSeconds: 0,
+        };
+      })();
+    }
+
+    this.globalHits = this.globalHits.filter((t) => t > cutoff);
     const ipHits = (this.byIp.get(key) ?? []).filter((t) => t > cutoff);
 
     if (ipHits.length >= this.maxPerIp) {
@@ -649,7 +706,7 @@ export function createOnboardingRouter(
   const apiUrl =
     opts?.apiUrl ??
     (baseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${baseUrl}/mcp`);
-  const limiter = opts?.rateLimiter ?? new OnboardingRateLimiter();
+  const limiter = opts?.rateLimiter ?? new OnboardingRateLimiter({ db });
 
   router.get('/v1/onboarding/register', (_req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=300');
@@ -657,7 +714,7 @@ export function createOnboardingRouter(
       endpoint: `${baseUrl}/v1/onboarding/register`,
       method: 'POST',
       interactive_page: `${baseUrl}/start`,
-      description: 'Mint a free self-serve sandbox csn_live_... API token scoped to public workspaces (10 verifications/hr).',
+      description: 'Mint a free self-serve sandbox csn_live_... API token (10 verifications/hr) that auto-enrolls on all current and future public workspaces.',
       request_body: {
         handle: 'optional string (2-32 chars, [a-zA-Z0-9_-])',
         client: 'claude-code | cursor | codex | antigravity | cloud-sandbox | windows-proxy | generic',

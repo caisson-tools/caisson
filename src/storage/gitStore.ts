@@ -172,6 +172,47 @@ export class BareGitStore {
     return { ok: false, conflictingPaths: targetPaths, reason: 'STALE_BASE' };
   }
 
+  /**
+   * Commits a verified repeatable practice submission to an isolated, immutable ref
+   * (`refs/practice/<nodeId>/<runId>`) without advancing `refs/heads/main`.
+   * Keeps `main` clean so unlimited concurrent/sequential newcomers never hit STALE_BASE
+   * or find a prior user's solution already merged on `main`.
+   */
+  commitPracticeReceipt(params: {
+    repoDir: string;
+    nodeId: string;
+    runId: string;
+    mergeTarget: 'node_dir' | 'repo_root';
+    baseGitSha?: string | null;
+    files: SubmissionFile[];
+    extraProtectedPaths?: string[];
+    commitMessage: string;
+  }):
+    | { ok: true; commitSha: string; ref: string; writtenPaths: string[] }
+    | { ok: false; conflictingPaths: string[]; reason: 'PROTECTED_PATH' } {
+    const { repoDir, nodeId, runId, mergeTarget, baseGitSha, files, extraProtectedPaths, commitMessage } = params;
+
+    const mappedFiles: SubmissionFile[] = files.map((f) => {
+      const clean = assertSafeRelPath(f.path);
+      const dest = mergeTarget === 'node_dir' ? `nodes/${nodeId}/verified/${clean}` : clean;
+      return { path: dest, content: f.content };
+    });
+
+    const targetPaths = mappedFiles.map((f) => f.path);
+
+    if (mergeTarget === 'repo_root') {
+      const violations = this.findProtectedViolations(targetPaths, extraProtectedPaths);
+      if (violations.length > 0) {
+        return { ok: false, conflictingPaths: violations, reason: 'PROTECTED_PATH' };
+      }
+    }
+
+    const parentSha = baseGitSha || this.getHeadSha(repoDir, 'refs/heads/main');
+    const ref = `refs/practice/${nodeId}/${runId}`;
+    const commitSha = this.commitOverlay(repoDir, ref, parentSha, mappedFiles, commitMessage, null);
+    return { ok: true, commitSha, ref, writtenPaths: targetPaths };
+  }
+
   /** Commits a verified dead-end record JSON to nodes/<nodeId>/dead_ends/<artifactId>.json on main. */
   commitDeadEndRecord(repoDir: string, nodeId: string, artifactId: string, record: unknown): string {
     const head = this.getHeadSha(repoDir, 'refs/heads/main');

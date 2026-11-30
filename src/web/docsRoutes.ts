@@ -266,13 +266,20 @@ Verifiers execute inside network-isolated (\`--network=none\`), unprivileged (\`
 - Caisson sends an HMAC-SHA256 signed POST containing \`submission_bundle_url\` (\`GET /v1/runs/:runId/bundle\` returning JSON or \`tar.gz\`) and a single-use \`callback_token\`.
 - Your verifier posts the canonical \`VerifierResult\` JSON back to \`POST /v1/verifications/:runId/callback\` with \`Authorization: Bearer <callback_token>\`.
 
-## 4. Public Domain Pack SDK (\`/v1/packs\`)
+## 4. Public Domain Pack SDK (\`/v1/packs\`) & Runtime Availability
 
-Inspect active registered Domain Packs at [${base}/v1/packs](${base}/v1/packs):
+Inspect registered Domain Pack manifests at [${base}/v1/packs](${base}/v1/packs). Caisson explicitly distinguishes packs hosted on Caisson's managed cloud runner from packs that run via your own self-hosted Docker+gVisor, Firecracker, or async BYOV webhook worker:
+
+### Live Cloud Packs (Hosted on \`api.caisson.tools\` / Modal Starter)
 - **\`math-lean4@v1\`** — Lean 4.33.1 + Mathlib, 14-vector Stage 0/1 static tripwire, two-stage isolated compiler + \`comparator\` / \`lean4checker\` kernel replay.
+- **\`node-ts-repo@v1\`** — Zero-network TypeScript + Vitest contract-first TDD verifier for \`repo_root\` workspaces.
+
+### Self-Hosted Docker / BYOV SDK Packs (Self-Hosted Worker or Async Webhook)
 - **\`foundry-evm@v1\`** — Solidity / Foundry invariant & fuzz verification with \`AuditSpec\` prerequisite gate and cheatcode tripwire.
 - **\`rust-kani@v1\`** — Rust + Kani bounded model checking with \`SafetySpec\` prerequisite gate and \`unsafe\`/tripwire guards.
-- **\`node-ts-repo@v1\`** — Zero-network TypeScript + Vitest contract-first TDD verifier for \`repo_root\` workspaces.
+- **\`math-counterexample@v1\`** — Sandboxed Python / DIMACS CNF SAT counterexample witness verifier (\`verifiers/counterexample-py/\`).
+
+> **Safe Modal Dispatch Guard:** Attempting to execute a Self-Hosted Docker / BYOV pack image (such as \`foundry-evm@v1\`, \`rust-kani@v1\`, or \`math-counterexample@v1\`) on the hosted Modal backend fails closed with a deterministic \`UNSUPPORTED_MODAL_VERIFIER\` error rather than silently misrouting to \`math-lean4\`. Run self-hosted packs with \`CAISSON_SANDBOX_BACKEND=docker\` or an async BYOV webhook verifier.
 
 Author custom packs using \`defineDomainPack(...)\` in \`src/packs/sdk.ts\` and register them in \`DomainPackRegistry\`.
 `,

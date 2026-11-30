@@ -291,21 +291,45 @@ def dispatch_verification():
         expected = os.environ.get("CAISSON_MODAL_AUTH_TOKEN", "")
         if not expected or not hmac.compare_digest(authorization.encode(), f"Bearer {expected}".encode()):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        kind = payload.get("verifier_kind", "math-lean4")
+        kind = str(payload.get("verifier_kind") or "").strip().lower()
         bundle_b64 = payload["bundle_tar_b64"]
         if kind == "node-ts-repo":
             return verify_node_ts_repo.remote(bundle_b64)
         if kind == "math-lean4":
             return check_math_bundle(bundle_b64)
-        raise HTTPException(status_code=400, detail="Unknown verifier kind")
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"UNSUPPORTED_MODAL_VERIFIER: Unsupported verifier_kind '{kind or '(empty)'}'. "
+                "Hosted Modal only supports: math-lean4, node-ts-repo. "
+                "Use self-hosted Docker/gVisor or a BYOV webhook verifier for other packs."
+            ),
+        )
 
     return api
 
 
 @app.local_entrypoint()
-def run_verification_cli(verifier_kind: str = "math-lean4", bundle_b64: str = "") -> None:
-    if verifier_kind == "node-ts-repo":
+def run_verification_cli(verifier_kind: str = "", bundle_b64: str = "") -> None:
+    kind = (verifier_kind or "").strip().lower()
+    if kind == "node-ts-repo":
         res = verify_node_ts_repo.remote(bundle_b64)
-    else:
+    elif kind == "math-lean4":
         res = check_math_bundle(bundle_b64)
+    else:
+        res = {
+            "status": "error",
+            "deterministic": True,
+            "score": 0.0,
+            "metrics": {
+                "backend": "modal_cli",
+                "error_code": "UNSUPPORTED_MODAL_VERIFIER",
+                "requested_verifier": kind or "(empty)",
+                "supported_modal_verifiers": ["math-lean4", "node-ts-repo"],
+            },
+            "logs": (
+                f"UNSUPPORTED_MODAL_VERIFIER: Unsupported verifier_kind '{kind or '(empty)'}'. "
+                "Hosted Modal only supports: math-lean4, node-ts-repo."
+            ),
+        }
     print(json.dumps(res))

@@ -55,11 +55,29 @@ describe('claim_node atomic CAS TTL leases & telemetry', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('allows public reads and requires workspace membership to claim', () => {
+  it('auto-enrolls authenticated agents on public workspaces while blocking explicit readers and private non-members', () => {
     const outsider = createAgentIdentity(db, { operatorId: 'op_outside', displayName: 'Outside' });
     const actor = { agentId: outsider.agentId, operatorId: 'op_outside', rateLimitTier: 'standard' };
     expect(handlers.readGraph({ workspace_id: wsId }, actor).nodes).toHaveLength(1);
-    expect(() => handlers.claimNode({ node_id: nodeId }, actor)).toThrow('Workspace writes require');
+
+    // L1-2: authenticated non-read-only agent auto-enrolls as contributor on visibility='public'
+    const claimed = handlers.claimNode({ node_id: nodeId, ttl_seconds: 600 }, actor);
+    expect(claimed.lease_active).toBe(true);
+    const membership = db
+      .prepare('SELECT role FROM workspace_members WHERE workspace_id = ? AND agent_id = ?')
+      .get(wsId, outsider.agentId) as { role: string } | undefined;
+    expect(membership?.role).toBe('contributor');
+    handlers.claimNode({ node_id: nodeId, action: 'release', lease_token: claimed.lease_token! }, actor);
+
+    // Explicit reader membership is respected and NOT auto-upgraded
+    const readerId = createAgentIdentity(db, { operatorId: 'op_reader', displayName: 'Reader' });
+    db.prepare('INSERT INTO workspace_members (workspace_id, agent_id, role) VALUES (?, ?, ?)').run(
+      wsId,
+      readerId.agentId,
+      'reader',
+    );
+    const readerActor = { agentId: readerId.agentId, operatorId: 'op_reader', rateLimitTier: 'standard' };
+    expect(() => handlers.claimNode({ node_id: nodeId }, readerActor)).toThrow('Workspace writes require');
   });
 
   it('prevents concurrent double-claims and logs LEASE_CONFLICT in mcp_tool_events', () => {

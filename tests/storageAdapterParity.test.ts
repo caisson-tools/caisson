@@ -82,7 +82,9 @@ class InProcessPgHarness implements PgPoolLike {
       /CREATE EXTENSION IF NOT EXISTS vector/i.test(trimmed) ||
       /CREATE OR REPLACE FUNCTION caisson_/i.test(trimmed) ||
       /sc_ledger_lines/i.test(trimmed) ||
-      /usd_ledger_lines/i.test(trimmed)
+      /usd_ledger_lines/i.test(trimmed) ||
+      /node_practice_leases/i.test(trimmed) ||
+      /onboarding_rate_limit_events/i.test(trimmed)
     ) {
       // Schema already initialized via SQLite parity tables; accept PG DDL cleanly
       return { rows: [], rowCount: 0 };
@@ -475,6 +477,7 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
         '002_multitenant_rls.sql',
         '003_swarm_credits.sql',
         '004_usd_bounties.sql',
+        '005_launch_readiness.sql',
       ]);
       await runParitySuite(pgAdapter, pgHarness);
     } finally {

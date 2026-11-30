@@ -55,11 +55,15 @@ describe('Workstream C router-optimized MCP tool metadata', () => {
     expect(MCP_TOOL_METADATA.claim_node.description).toContain('LEASE_CONFLICT');
     expect(MCP_TOOL_METADATA.submit_artifact.description).toContain('STALE_BASE');
     expect(MCP_TOOL_METADATA.submit_artifact.description).toContain('caisson-lean precheck');
+    expect(MCP_TOOL_METADATA.submit_artifact.description).toContain('require_precheck=true');
+    expect(MCP_TOOL_METADATA.query_cache.description).toContain('lean4:v4.33.1');
+    expect(MCP_TOOL_METADATA.query_cache.description).not.toContain('lean4:v4.29.0');
     expect(MCP_TOOL_METADATA.log_dead_end.description).toContain('release_lease=true');
   });
 
   it('attaches .describe() guidance to key Zod schema parameters', () => {
     expect(QueryCacheInput.shape.query.description).toContain('Nat.Prime');
+    expect(QueryCacheInput.shape.environment_version.description).toContain('lean4:v4.33.1');
     expect(QueryCacheInput.shape.include_dead_ends.description).toContain('failed approaches');
     expect(ReadGraphInput.shape.filter.unwrap().shape.include_payloads.description).toContain('context bloat');
     expect(ClaimNodeInput.shape.intent_summary.description).toContain('planned approach');

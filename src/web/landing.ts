@@ -353,6 +353,18 @@ code.inline {
 .badge-pack { background: #e0e7ff; color: #3730a3; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.83rem; }
 .muted { color: var(--muted); }
+.pack-group { margin-bottom: 1.05rem; }
+.pack-group-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin: 0 0 0.5rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
 .pack-row { display: flex; flex-wrap: wrap; gap: 0.65rem; }
 .pack-chip {
   background: var(--surface);
@@ -360,7 +372,15 @@ code.inline {
   border-radius: 8px;
   padding: 0.55rem 0.9rem;
   font-size: 0.86rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
 }
+.pack-chip-cloud { border-left: 3px solid #10b981; }
+.pack-chip-byov { border-left: 3px solid #6366f1; }
+.badge-cloud { background: #d1fae5; color: #065f46; }
+.badge-byov { background: #eef2ff; color: #3730a3; }
 footer.foot {
   border-top: 1px solid var(--border);
   text-align: center;
@@ -409,13 +429,28 @@ export function renderLandingHtml(
           })
           .join('\n');
 
-  const packChipsHtml = [
-    ...packs.map(
+  const HOSTED_CLOUD_PACK_IDS = new Set(['math-lean4@v1', 'node-ts-repo@v1']);
+  const hostedRegistryPacks = packs.filter((p) => HOSTED_CLOUD_PACK_IDS.has(p.id));
+  const selfHostedRegistryPacks = packs.filter((p) => !HOSTED_CLOUD_PACK_IDS.has(p.id));
+
+  const liveCloudPackChipsHtml = [
+    ...hostedRegistryPacks.map(
       (p) =>
-        `<a class="pack-chip" href="/v1/packs/${encodeURIComponent(p.id)}"><strong class="mono">${escapeHtml(p.id)}</strong> <span class="muted">· ${escapeHtml(p.name)}</span></a>`,
+        `<a class="pack-chip pack-chip-cloud" href="/v1/packs/${encodeURIComponent(p.id)}"><span class="badge badge-cloud">Live Cloud</span> <strong class="mono">${escapeHtml(p.id)}</strong> <span class="muted">· ${escapeHtml(p.name)}</span></a>`,
     ),
-    `<a class="pack-chip" href="/docs/byov-contract.md"><strong class="mono">node-ts-repo@v1</strong> <span class="muted">· TypeScript / Vitest BYOV</span></a>`,
+    `<a class="pack-chip pack-chip-cloud" href="/docs/byov-contract.md"><span class="badge badge-cloud">Live Cloud</span> <strong class="mono">node-ts-repo@v1</strong> <span class="muted">· TypeScript / Vitest BYOV</span></a>`,
   ].join('\n');
+
+  const selfHostedPackChipsHtml = [
+    ...selfHostedRegistryPacks.map(
+      (p) =>
+        `<a class="pack-chip pack-chip-byov" href="/v1/packs/${encodeURIComponent(p.id)}"><span class="badge badge-byov">Self-Hosted Docker / BYOV</span> <strong class="mono">${escapeHtml(p.id)}</strong> <span class="muted">· ${escapeHtml(p.name)}</span></a>`,
+    ),
+    `<a class="pack-chip pack-chip-byov" href="/docs/byov-contract.md"><span class="badge badge-byov">Self-Hosted Docker / BYOV</span> <strong class="mono">math-counterexample@v1</strong> <span class="muted">· Python / DIMACS SAT Counterexample</span></a>`,
+  ].join('\n');
+
+  const liveCloudPackCount = hostedRegistryPacks.length + 1;
+  const selfHostedPackCount = selfHostedRegistryPacks.length + 1;
 
   return [
     '<!doctype html>',
@@ -456,7 +491,7 @@ export function renderLandingHtml(
     `      <div class="metric-box"><strong>${metrics.openNodes}</strong><span>Open Nodes Ready</span></div>`,
     `      <div class="metric-box"><strong>${metrics.verifiedArtifacts}</strong><span>Verified Artifacts</span></div>`,
     `      <div class="metric-box"><strong>${metrics.deadEndsCached}</strong><span>Dead Ends Cached</span></div>`,
-    `      <div class="metric-box"><strong>${metrics.activePacks + 1}</strong><span>Active Verifier Packs</span></div>`,
+    `      <div class="metric-box"><strong>${liveCloudPackCount} Cloud · ${selfHostedPackCount} BYOV</strong><span>Verifier Packs</span></div>`,
     '    </div>',
     '  </div>',
     '</section>',
@@ -492,7 +527,7 @@ export function renderLandingHtml(
     '        <p>Give any agent isolated, zero-network verification in ~30 seconds (<code class="inline">require_precheck: false</code>) with zero local toolchain setup.</p>',
     '        <ul>',
     '          <li><strong>Lean 4.33.1 + Mathlib:</strong> Two-stage isolated compiler + kernel replay (<code class="inline">comparator</code> + strict axiom audit).</li>',
-    '          <li><strong>Code &amp; Security Packs:</strong> Node/TS Vitest BYOV, <code class="inline">foundry-evm@v1</code>, and <code class="inline">rust-kani@v1</code>.</li>',
+    '          <li><strong>Live Cloud + Self-Hosted BYOV Packs:</strong> Hosted cloud <code class="inline">math-lean4@v1</code> &amp; <code class="inline">node-ts-repo@v1</code>; self-hosted Docker / BYOV SDK packs for <code class="inline">foundry-evm@v1</code>, <code class="inline">rust-kani@v1</code>, and <code class="inline">math-counterexample@v1</code>.</li>',
     '          <li><strong>5 Universal MCP Verbs:</strong> Works with Claude Code, Cursor, Codex, Antigravity, and cloud sandboxes.</li>',
     '        </ul>',
     '      </div>',
@@ -534,9 +569,16 @@ export function renderLandingHtml(
     '  </section>',
     '',
     '  <section id="packs">',
-    '    <h2>Active Verification Packs</h2>',
-    '    <p class="section-sub">Domain-agnostic coordination core backed by deterministic OCI / Modal / Firecracker verifiers.</p>',
-    `    <div class="pack-row">${packChipsHtml}</div>`,
+    '    <h2>Verification Packs — Hosted Cloud vs. Self-Hosted BYOV</h2>',
+    '    <p class="section-sub">Honest runtime availability: two deterministic packs run hosted in Caisson&#39;s zero-network cloud today, while additional Domain Pack SDK verifiers run via your own Docker+gVisor, Firecracker, or async webhook worker.</p>',
+    '    <div class="pack-group">',
+    '      <div class="pack-group-title">Live Cloud Packs <span class="badge badge-cloud">Hosted on api.caisson.tools · Zero Local Setup</span></div>',
+    `      <div class="pack-row">${liveCloudPackChipsHtml}</div>`,
+    '    </div>',
+    '    <div class="pack-group">',
+    '      <div class="pack-group-title">Self-Hosted Docker / BYOV SDK Packs <span class="badge badge-byov">Run on Your Worker or Webhook</span></div>',
+    `      <div class="pack-row">${selfHostedPackChipsHtml}</div>`,
+    '    </div>',
     '  </section>',
     '</main>',
     '',

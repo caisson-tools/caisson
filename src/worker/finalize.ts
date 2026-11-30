@@ -25,6 +25,7 @@ export function finalizeVerificationRun(params: {
   artifactId: string | null;
   commitSha: string | null;
   finalStatus: 'pass' | 'fail' | 'error';
+  practiceMode?: boolean;
   bountySettlement?: BountySettlementOutcome | null;
 } {
   const { db, git, runId, result, computeMs } = params;
@@ -33,7 +34,12 @@ export function finalizeVerificationRun(params: {
     throw new Error(`Verification run ${runId} not found`);
   }
   if (run.status === 'pass' || run.status === 'fail' || run.status === 'error') {
-    return { merged: run.status === 'pass', artifactId: null, commitSha: null, finalStatus: run.status };
+    return {
+      merged: run.status === 'pass',
+      artifactId: run.artifact_id ?? null,
+      commitSha: null,
+      finalStatus: run.status,
+    };
   }
 
   const ws = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(run.workspace_id) as any;
@@ -41,6 +47,7 @@ export function finalizeVerificationRun(params: {
   const verifierCfg = JSON.parse(ws.verifier_config);
   const payloadMeta = JSON.parse(run.payload_meta || '{}');
   const completedAt = nowIso();
+  const isRepeatable = Boolean(node.repeatable);
 
   if (result.status !== 'pass') {
     const revertStatus = node.claim_agent_id && node.claim_expires_at && node.claim_expires_at > completedAt ? 'claimed' : 'open';
@@ -50,9 +57,11 @@ export function finalizeVerificationRun(params: {
         SET status = ?, verifier_result = ?, compute_ms = ?, completed_at = ?, callback_token_hash = NULL
         WHERE id = ?
       `).run(result.status, JSON.stringify(result), computeMs, completedAt, run.id);
-      db.prepare(`
-        UPDATE nodes SET status = ?, verifier_result = ?, updated_at = ? WHERE id = ?
-      `).run(revertStatus, JSON.stringify(result), completedAt, node.id);
+      if (!isRepeatable) {
+        db.prepare(`
+          UPDATE nodes SET status = ?, verifier_result = ?, updated_at = ? WHERE id = ?
+        `).run(revertStatus, JSON.stringify(result), completedAt, node.id);
+      }
     })();
     // E5-2: Slash anti-slop stake on deterministic failure; refund on transient infra error
     resolveStakeOnNonPass(db, {
@@ -61,10 +70,129 @@ export function finalizeVerificationRun(params: {
       verifierResult: result,
       now: completedAt,
     });
-    return { merged: false, artifactId: null, commitSha: null, finalStatus: result.status };
+    return {
+      merged: false,
+      artifactId: null,
+      commitSha: null,
+      finalStatus: result.status,
+      ...(isRepeatable ? { practiceMode: true } : {}),
+    };
   }
 
   const submissionFiles = git.readAttemptFiles(ws.git_repo_uri, run.submission_git_ref);
+
+  // L1-1: Repeatable Quickstart Practice Mode — verify in the real sandbox, commit a permanent
+  // personal receipt on refs/practice/<nodeId>/<runId> (leaving main untouched and node open),
+  // mint a personal artifact + attribution lineage, and clear only this agent's practice lease.
+  if (isRepeatable) {
+    const receipt = git.commitPracticeReceipt({
+      repoDir: ws.git_repo_uri,
+      nodeId: node.id,
+      runId: run.id,
+      mergeTarget: ws.merge_target,
+      baseGitSha: run.base_git_sha ?? ws.git_head_sha,
+      files: submissionFiles,
+      extraProtectedPaths: verifierCfg.protected_paths ?? [],
+      commitMessage: `practice-verified(${node.id}): ${run.id} by ${run.agent_id}`,
+    });
+
+    if (!receipt.ok) {
+      const conflictResult: VerifierResult = {
+        status: 'fail',
+        deterministic: result.deterministic,
+        score: 0,
+        metrics: { ...result.metrics, stale_base: false, reason: receipt.reason, conflicting_paths: receipt.conflictingPaths },
+        logs: `${receipt.reason} during practice receipt commit: conflicting paths [${receipt.conflictingPaths.join(', ')}]`,
+      };
+      db.prepare(`
+        UPDATE verification_runs
+        SET status = 'fail', verifier_result = ?, compute_ms = ?, completed_at = ?, callback_token_hash = NULL
+        WHERE id = ?
+      `).run(JSON.stringify(conflictResult), computeMs, completedAt, run.id);
+      return { merged: false, artifactId: null, commitSha: null, finalStatus: 'fail', practiceMode: true };
+    }
+
+    const artifactId = newId('art');
+    const primaryPath = receipt.writtenPaths[0] ?? '';
+    const preview = submissionFiles[0]?.content.toString('utf8').slice(0, 4000) ?? '';
+    const contentHash = sha256Hex(
+      `${ws.environment_lock_hash}:practice:${run.id}:${submissionFiles.map((f) => `${f.path}:${sha256Hex(f.content)}`).join('|')}`,
+    );
+    const rawTags: string[] = Array.isArray(payloadMeta.semantic_tags) ? payloadMeta.semantic_tags.map(String) : [];
+    const practiceTags = Array.from(new Set([...rawTags, 'practice_receipt']));
+
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO artifacts
+          (id, workspace_id, source_node_id, author_agent_id, content_hash, artifact_type,
+           visibility, domain_pack_ref, title, summary, payload_preview, payload_uri,
+           environment_version, environment_lock_hash, verifier_hash, semantic_tags, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        artifactId,
+        ws.id,
+        node.id,
+        run.agent_id,
+        contentHash,
+        payloadMeta.artifact_type ?? 'solution',
+        ws.visibility,
+        ws.domain_pack_ref,
+        node.title,
+        payloadMeta.summary ?? node.title,
+        preview,
+        `git://${ws.slug}@${receipt.commitSha}/${primaryPath}`,
+        ws.environment_version,
+        ws.environment_lock_hash,
+        run.verifier_hash,
+        JSON.stringify(practiceTags),
+        completedAt,
+      );
+
+      db.prepare(`
+        UPDATE verification_runs
+        SET status = 'pass', artifact_id = ?, verifier_result = ?, compute_ms = ?, completed_at = ?, callback_token_hash = NULL
+        WHERE id = ?
+      `).run(artifactId, JSON.stringify(result), computeMs, completedAt, run.id);
+
+      // Keep node open for unlimited future newcomers while recording the latest passing receipt
+      db.prepare(`
+        UPDATE nodes
+        SET status = 'open', verifier_result = ?,
+            claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
+        WHERE id = ?
+      `).run(JSON.stringify(result), completedAt, node.id);
+
+      // Clear only this calling agent's practice lease on completion
+      db.prepare(`DELETE FROM node_practice_leases WHERE node_id = ? AND agent_id = ?`).run(node.id, run.agent_id);
+
+      db.prepare(`UPDATE agent_identities SET verified_merge_count = verified_merge_count + 1 WHERE id = ?`).run(
+        run.agent_id,
+      );
+
+      for (const parentArtId of (payloadMeta.derived_from ?? []) as string[]) {
+        db.prepare('INSERT OR IGNORE INTO artifact_lineage (artifact_id, parent_artifact_id) VALUES (?, ?)').run(
+          artifactId,
+          parentArtId,
+        );
+        db.prepare('UPDATE artifacts SET reuse_count = reuse_count + 1 WHERE id = ?').run(parentArtId);
+        db.prepare(`
+          UPDATE agent_identities SET downstream_reuse_count = downstream_reuse_count + 1
+          WHERE id = (SELECT author_agent_id FROM artifacts WHERE id = ?)
+        `).run(parentArtId);
+      }
+    })();
+
+    indexArtifactEmbeddingSync(db, artifactId);
+
+    return {
+      merged: true,
+      artifactId,
+      commitSha: receipt.commitSha,
+      finalStatus: 'pass',
+      practiceMode: true,
+    };
+  }
+
   const merge = git.commitVerifiedSubmission({
     repoDir: ws.git_repo_uri,
     nodeId: node.id,
@@ -111,24 +239,13 @@ export function finalizeVerificationRun(params: {
     `${ws.environment_lock_hash}:${submissionFiles.map((f) => `${f.path}:${sha256Hex(f.content)}`).join('|')}`,
   );
 
+  let effectiveArtifactId = artifactId;
   db.transaction(() => {
     db.prepare(`UPDATE workspaces SET git_head_sha = ?, updated_at = ? WHERE id = ?`).run(
       merge.commitSha,
       completedAt,
       ws.id,
     );
-    db.prepare(`
-      UPDATE verification_runs
-      SET status = 'pass', verifier_result = ?, compute_ms = ?, completed_at = ?, callback_token_hash = NULL
-      WHERE id = ?
-    `).run(JSON.stringify(result), computeMs, completedAt, run.id);
-    db.prepare(`
-      UPDATE nodes
-      SET status = 'verified', payload_ref = ?, verifier_result = ?,
-          claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
-      WHERE id = ?
-    `).run(primaryPath, JSON.stringify(result), completedAt, node.id);
-
     db.prepare(`
       INSERT OR IGNORE INTO artifacts
         (id, workspace_id, source_node_id, author_agent_id, content_hash, artifact_type,
@@ -155,13 +272,30 @@ export function finalizeVerificationRun(params: {
       completedAt,
     );
 
+    const resolvedArtRow = db
+      .prepare('SELECT id FROM artifacts WHERE workspace_id = ? AND content_hash = ? LIMIT 1')
+      .get(ws.id, contentHash) as { id: string } | undefined;
+    effectiveArtifactId = resolvedArtRow?.id ?? artifactId;
+
+    db.prepare(`
+      UPDATE verification_runs
+      SET status = 'pass', artifact_id = ?, verifier_result = ?, compute_ms = ?, completed_at = ?, callback_token_hash = NULL
+      WHERE id = ?
+    `).run(effectiveArtifactId, JSON.stringify(result), computeMs, completedAt, run.id);
+    db.prepare(`
+      UPDATE nodes
+      SET status = 'verified', payload_ref = ?, verifier_result = ?,
+          claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
+      WHERE id = ?
+    `).run(primaryPath, JSON.stringify(result), completedAt, node.id);
+
     db.prepare(`UPDATE agent_identities SET verified_merge_count = verified_merge_count + 1 WHERE id = ?`).run(
       run.agent_id,
     );
 
     for (const parentArtId of (payloadMeta.derived_from ?? []) as string[]) {
       db.prepare('INSERT OR IGNORE INTO artifact_lineage (artifact_id, parent_artifact_id) VALUES (?, ?)').run(
-        artifactId,
+        effectiveArtifactId,
         parentArtId,
       );
       db.prepare('UPDATE artifacts SET reuse_count = reuse_count + 1 WHERE id = ?').run(parentArtId);
@@ -173,13 +307,13 @@ export function finalizeVerificationRun(params: {
   })();
 
   // Index semantic embedding for the newly promoted verified artifact (E3-2)
-  indexArtifactEmbeddingSync(db, artifactId);
+  indexArtifactEmbeddingSync(db, effectiveArtifactId);
 
   // E5-2: Automatically settle active USD bounty (deterministic-verifier-only, platform fee + recursive derived_from royalties)
   const bountySettlement = settleBountyOnVerificationPass(db, {
     nodeId: node.id,
     runId: run.id,
-    artifactId,
+    artifactId: effectiveArtifactId,
     winningAgentId: run.agent_id,
     verifierResult: result,
     now: completedAt,
@@ -199,7 +333,7 @@ export function finalizeVerificationRun(params: {
 
   return {
     merged: true,
-    artifactId,
+    artifactId: effectiveArtifactId,
     commitSha: merge.commitSha,
     finalStatus: 'pass',
     ...(bountySettlement ? { bountySettlement } : {}),

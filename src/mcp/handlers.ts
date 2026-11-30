@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import { assertWorkspaceAccess, type AgentContext } from '../auth/agentAuth.js';
 import { getOperatorEntitlements } from '../billing/subscriptions.js';
+import { loadGlobalComputeLimits, type GlobalComputeLimits } from '../config.js';
 import { newId, nowIso, sha256Hex } from '../db/sqlite.js';
 import { logMcpEvent } from '../db/telemetry.js';
 import {
@@ -33,14 +34,82 @@ import {
 
 export class SwarmToolHandlers {
   private readonly packRegistry: DomainPackRegistry;
+  private readonly globalComputeLimitsOverride?: Partial<GlobalComputeLimits>;
 
   constructor(
     private readonly db: Database.Database,
     private readonly git: BareGitStore,
     private readonly blobs?: ContentAddressedBlobStore,
     packRegistry: DomainPackRegistry = defaultDomainPackRegistry,
+    globalComputeLimits?: Partial<GlobalComputeLimits>,
   ) {
     this.packRegistry = packRegistry;
+    this.globalComputeLimitsOverride = globalComputeLimits;
+  }
+
+  /**
+   * L1-4: Global cloud compute circuit breaker enforced before enqueuing any non-webhook
+   * (`oci_container` / Modal / Firecracker) verification run. Returns a retryable `RATE_LIMITED`
+   * envelope when `CAISSON_GLOBAL_MAX_RUNS_PER_HOUR` or `CAISSON_GLOBAL_MAX_RUNS_PER_DAY` is exceeded.
+   */
+  private checkGlobalComputeCircuitBreaker(
+    ws: { id: string },
+    verifierCfg: { type?: string },
+    agent: AgentContext,
+    nodeId: string,
+    t0: number,
+  ): void {
+    // External self-hosted BYOV webhook verifiers do not consume platform paid cloud compute
+    if (verifierCfg.type === 'webhook') return;
+
+    const envLimits = loadGlobalComputeLimits();
+    const maxPerHour = this.globalComputeLimitsOverride?.maxRunsPerHour ?? envLimits.maxRunsPerHour;
+    const maxPerDay = this.globalComputeLimitsOverride?.maxRunsPerDay ?? envLimits.maxRunsPerDay;
+    const nowMs = Date.now();
+
+    const checkWindow = (windowName: 'hour' | 'day', windowMs: number, limit: number): void => {
+      const sinceIso = new Date(nowMs - windowMs).toISOString();
+      const stats = this.db
+        .prepare(`
+          SELECT COUNT(*) AS cnt, MIN(r.created_at) AS oldest
+          FROM verification_runs r
+          JOIN workspaces w ON w.id = r.workspace_id
+          WHERE r.created_at >= ?
+            AND COALESCE(json_extract(w.verifier_config, '$.type'), 'oci_container') <> 'webhook'
+        `)
+        .get(sinceIso) as { cnt: number; oldest: string | null };
+
+      if (stats.cnt >= limit) {
+        const oldestMs = stats.oldest ? Date.parse(stats.oldest) : nowMs;
+        const retryAfterSeconds =
+          limit === 0
+            ? 300
+            : Math.max(1, Math.ceil((oldestMs + windowMs - nowMs) / 1000));
+        logMcpEvent(this.db, {
+          agentId: agent.agentId,
+          workspaceId: ws.id,
+          nodeId,
+          toolName: 'submit_artifact',
+          outcomeCode: 'RATE_LIMITED',
+          latencyMs: performance.now() - t0,
+        });
+        throw new SwarmError(
+          'RATE_LIMITED',
+          `Global cloud verification circuit breaker tripped (${stats.cnt}/${limit} runs in the past ${windowName}). Please retry in ${retryAfterSeconds}s.`,
+          true,
+          {
+            scope: 'global_compute_circuit_breaker',
+            window: windowName,
+            limit,
+            current_runs: stats.cnt,
+            retry_after_seconds: retryAfterSeconds,
+          },
+        );
+      }
+    };
+
+    checkWindow('hour', 3600_000, maxPerHour);
+    checkWindow('day', 86_400_000, maxPerDay);
   }
 
   private assertWritableAgent(agent: AgentContext, toolName: string): void {
@@ -200,16 +269,36 @@ export class SwarmToolHandlers {
     }
 
     const now = nowIso();
+    const practiceLeases = !agent.readOnly
+      ? new Map<string, { agent_id: string; expires_at: string }>(
+          (
+            this.db
+              .prepare(
+                `SELECT node_id, agent_id, expires_at FROM node_practice_leases WHERE agent_id = ? AND expires_at > ?`,
+              )
+              .all(agent.agentId, now) as Array<{ node_id: string; agent_id: string; expires_at: string }>
+          ).map((l) => [l.node_id, { agent_id: l.agent_id, expires_at: l.expires_at }]),
+        )
+      : new Map<string, { agent_id: string; expires_at: string }>();
+
     const nodes = nodeRows.map((n) => {
-      const leaseActive = n.status === 'claimed' && n.claim_expires_at && n.claim_expires_at > now;
+      const isRepeatable = Boolean(n.repeatable);
+      const leaseActive = isRepeatable
+        ? practiceLeases.has(n.id)
+        : n.status === 'claimed' && n.claim_expires_at && n.claim_expires_at > now;
       return {
         node_id: n.id,
         type: n.type,
-        status: n.status === 'claimed' && !leaseActive ? 'open' : n.status,
+        status: isRepeatable ? 'open' : n.status === 'claimed' && !leaseActive ? 'open' : n.status,
+        ...(isRepeatable ? { repeatable: true } : {}),
         title: n.title,
         spec_summary: n.spec_summary,
         parent_ids: parentsByChild.get(n.id) ?? [],
-        claim_lease: leaseActive ? { agent_id: n.claim_agent_id, expires_at: n.claim_expires_at } : null,
+        claim_lease: isRepeatable
+          ? (practiceLeases.get(n.id) ?? null)
+          : leaseActive
+            ? { agent_id: n.claim_agent_id, expires_at: n.claim_expires_at }
+            : null,
         payload_ref: n.payload_ref ?? null,
         payload:
           f?.include_payloads && n.payload_ref
@@ -501,6 +590,91 @@ export class SwarmToolHandlers {
 
     const now = nowIso();
     const expiresAt = new Date(Date.now() + input.ttl_seconds * 1000).toISOString();
+    const isRepeatable = Boolean(node.repeatable);
+
+    // L1-1: Repeatable practice nodes use isolated per-agent leases so unlimited concurrent/sequential
+    // newcomers never block each other or suffer 30-min abandoned lease lockouts.
+    if (isRepeatable) {
+      if (input.action === 'release') {
+        if (!input.lease_token) throw new SwarmError('INVALID_INPUT', 'lease_token required to release');
+        const res = this.db
+          .prepare(
+            `DELETE FROM node_practice_leases WHERE node_id = ? AND agent_id = ? AND lease_token_hash = ?`,
+          )
+          .run(node.id, agent.agentId, sha256Hex(input.lease_token));
+        if (res.changes === 0) {
+          logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'LEASE_EXPIRED', latencyMs: performance.now() - t0 });
+          throw new SwarmError('LEASE_EXPIRED', 'Active lease not held by this agent/token');
+        }
+        logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'OK', latencyMs: performance.now() - t0 });
+        return { node_id: node.id, status: 'open', lease_active: false, lease_token: null, expires_at: null, practice_mode: true, node_spec: null };
+      }
+
+      if (input.action === 'renew') {
+        if (!input.lease_token) throw new SwarmError('INVALID_INPUT', 'lease_token required to renew');
+        const res = this.db
+          .prepare(`
+            UPDATE node_practice_leases
+            SET expires_at = ?, updated_at = ?
+            WHERE node_id = ? AND agent_id = ? AND lease_token_hash = ? AND expires_at > ?
+          `)
+          .run(expiresAt, now, node.id, agent.agentId, sha256Hex(input.lease_token), now);
+        if (res.changes === 0) {
+          logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'LEASE_EXPIRED', latencyMs: performance.now() - t0 });
+          throw new SwarmError('LEASE_EXPIRED', 'Lease expired or invalid token');
+        }
+        logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'OK', latencyMs: performance.now() - t0 });
+        return { node_id: node.id, status: 'claimed', lease_active: true, lease_token: input.lease_token, expires_at: expiresAt, practice_mode: true, node_spec: null };
+      }
+
+      // Action: acquire (per-agent upsert; never mutates shared nodes.status)
+      const rawToken = `lse_${crypto.randomBytes(24).toString('hex')}`;
+      this.db.transaction(() => {
+        this.db.prepare(`DELETE FROM node_practice_leases WHERE node_id = ? AND expires_at <= ?`).run(node.id, now);
+        this.db
+          .prepare(`
+            INSERT INTO node_practice_leases
+              (node_id, agent_id, lease_token_hash, intent_summary, expires_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(node_id, agent_id) DO UPDATE SET
+              lease_token_hash = excluded.lease_token_hash,
+              intent_summary = excluded.intent_summary,
+              expires_at = excluded.expires_at,
+              updated_at = excluded.updated_at
+          `)
+          .run(node.id, agent.agentId, sha256Hex(rawToken), input.intent_summary ?? null, expiresAt, now, now);
+      })();
+
+      const specContent =
+        this.git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, node.spec_git_path) ?? node.spec_summary;
+      const parentArtifacts = this.db
+        .prepare(`
+          SELECT a.id FROM artifacts a
+          JOIN node_edges e ON e.parent_node_id = a.source_node_id
+          WHERE e.child_node_id = ? AND a.artifact_type <> 'dead_end'
+        `)
+        .all(node.id)
+        .map((r: any) => r.id);
+
+      const verifierCfg = JSON.parse(ws.verifier_config);
+      logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'OK', latencyMs: performance.now() - t0 });
+
+      return {
+        node_id: node.id,
+        status: 'claimed',
+        lease_active: true,
+        lease_token: rawToken,
+        expires_at: expiresAt,
+        practice_mode: true,
+        node_spec: {
+          title: node.title,
+          type: node.type,
+          spec_content: specContent,
+          required_precheck: Boolean(verifierCfg.require_precheck ?? verifierCfg.required_precheck),
+          parent_artifacts: parentArtifacts,
+        },
+      };
+    }
 
     if (input.action === 'release') {
       if (!input.lease_token) throw new SwarmError('INVALID_INPUT', 'lease_token required to release');
@@ -600,20 +774,37 @@ export class SwarmToolHandlers {
     const ws = assertWorkspaceAccess(this.db, node.workspace_id, agent, true);
     const verifierCfg = JSON.parse(ws.verifier_config);
 
-    // Stage 0.1: Quota & active lease verification
+    // Stage 0.1: Quota, global compute circuit breaker (L1-4) & active lease verification
     const quotaDecision = this.checkHourlyQuota(agent, ws);
+    this.checkGlobalComputeCircuitBreaker(ws, verifierCfg, agent, node.id, t0);
     const now = nowIso();
-    if (node.status === 'verified') {
-      throw new SwarmError('LEASE_CONFLICT', 'Node is already verified');
-    }
-    if (node.status === 'claimed' && node.claim_expires_at > now) {
-      if (
-        node.claim_agent_id !== agent.agentId ||
-        !input.lease_token ||
-        sha256Hex(input.lease_token) !== node.claim_lease_token_hash
-      ) {
-        logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'submit_artifact', outcomeCode: 'LEASE_CONFLICT', latencyMs: performance.now() - t0 });
-        throw new SwarmError('LEASE_CONFLICT', 'Valid lease_token held by calling agent is required');
+    const isRepeatable = Boolean(node.repeatable);
+
+    if (isRepeatable) {
+      const practiceLease = this.db
+        .prepare(
+          `SELECT lease_token_hash FROM node_practice_leases WHERE node_id = ? AND agent_id = ? AND expires_at > ?`,
+        )
+        .get(node.id, agent.agentId, now) as { lease_token_hash: string } | undefined;
+      if (practiceLease) {
+        if (!input.lease_token || sha256Hex(input.lease_token) !== practiceLease.lease_token_hash) {
+          logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'submit_artifact', outcomeCode: 'LEASE_CONFLICT', latencyMs: performance.now() - t0 });
+          throw new SwarmError('LEASE_CONFLICT', 'Valid lease_token held by calling agent is required');
+        }
+      }
+    } else {
+      if (node.status === 'verified') {
+        throw new SwarmError('LEASE_CONFLICT', 'Node is already verified');
+      }
+      if (node.status === 'claimed' && node.claim_expires_at > now) {
+        if (
+          node.claim_agent_id !== agent.agentId ||
+          !input.lease_token ||
+          sha256Hex(input.lease_token) !== node.claim_lease_token_hash
+        ) {
+          logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'submit_artifact', outcomeCode: 'LEASE_CONFLICT', latencyMs: performance.now() - t0 });
+          throw new SwarmError('LEASE_CONFLICT', 'Valid lease_token held by calling agent is required');
+        }
       }
     }
 
@@ -822,6 +1013,7 @@ export class SwarmToolHandlers {
           semantic_tags: input.semantic_tags ?? [],
           derived_from: input.derived_from,
           entrypoint: input.payload.entrypoint ?? files[0]?.path,
+          ...(isRepeatable ? { practice_mode: true } : {}),
           ...(lockedStake ? { anti_slop_stake_id: lockedStake.id } : {}),
         }),
         verifierCfg.digest ?? sha256Hex(ws.verifier_config),
@@ -830,7 +1022,9 @@ export class SwarmToolHandlers {
       if (lockedStake) {
         attachRunToAntiSlopStake(this.db, lockedStake.id, runId);
       }
-      this.db.prepare(`UPDATE nodes SET status = 'verifying', updated_at = ? WHERE id = ?`).run(now, node.id);
+      if (!isRepeatable) {
+        this.db.prepare(`UPDATE nodes SET status = 'verifying', updated_at = ? WHERE id = ?`).run(now, node.id);
+      }
     })();
 
     const deadline = Date.now() + input.wait_timeout_seconds * 1000;
@@ -843,9 +1037,19 @@ export class SwarmToolHandlers {
     const updatedNode = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(node.id) as any;
     const artifact =
       runRow.status === 'pass'
-        ? (this.db
-            .prepare('SELECT id, content_hash, payload_uri FROM artifacts WHERE source_node_id = ? ORDER BY created_at DESC LIMIT 1')
-            .get(node.id) as any)
+        ? runRow.artifact_id
+          ? (this.db.prepare('SELECT id, content_hash, payload_uri FROM artifacts WHERE id = ?').get(runRow.artifact_id) as any)
+          : (this.db
+              .prepare(
+                'SELECT id, content_hash, payload_uri FROM artifacts WHERE source_node_id = ? AND author_agent_id = ? ORDER BY created_at DESC LIMIT 1',
+              )
+              .get(node.id, agent.agentId) as any)
+        : null;
+
+    const uriCommitMatch = artifact?.payload_uri ? /^git:\/\/[^@/]+@([a-f0-9]{40})\//.exec(String(artifact.payload_uri)) : null;
+    const gitCommitSha =
+      runRow.status === 'pass'
+        ? (uriCommitMatch?.[1] ?? this.git.getHeadSha(ws.git_repo_uri))
         : null;
 
     logMcpEvent(this.db, {
@@ -861,11 +1065,13 @@ export class SwarmToolHandlers {
     return {
       run_id: runId,
       node_id: node.id,
-      node_status: updatedNode.status,
+      node_status: isRepeatable ? 'open' : updatedNode.status,
       merged: runRow.status === 'pass' && Boolean(artifact),
       artifact_id: artifact?.id ?? null,
       content_hash: artifact?.content_hash ?? null,
-      git_commit_sha: runRow.status === 'pass' ? this.git.getHeadSha(ws.git_repo_uri) : null,
+      git_commit_sha: gitCommitSha,
+      ...(artifact ? { attribution_url: `/explore/artifacts/${artifact.id}` } : {}),
+      ...(isRepeatable ? { practice_mode: true } : {}),
       verifier_result: runRow.verifier_result ? JSON.parse(runRow.verifier_result) : null,
     };
   }
@@ -897,7 +1103,8 @@ export class SwarmToolHandlers {
 
     const commitSha = this.git.commitDeadEndRecord(ws.git_repo_uri, node.id, artifactId, record);
     const payloadUri = `git://${ws.slug}@${commitSha}/nodes/${node.id}/dead_ends/${artifactId}.json`;
-    const nextStatus = input.release_lease ? 'open' : node.status;
+    const isRepeatable = Boolean(node.repeatable);
+    const nextStatus = isRepeatable ? 'open' : input.release_lease ? 'open' : node.status;
 
     this.db.transaction(() => {
       this.db.prepare(`UPDATE workspaces SET git_head_sha = ?, updated_at = ? WHERE id = ?`).run(commitSha, now, ws.id);
@@ -931,12 +1138,18 @@ export class SwarmToolHandlers {
           .run(artifactId, parentArtId);
       }
 
-      if (input.release_lease && node.status === 'claimed') {
-        this.db.prepare(`
-          UPDATE nodes SET status = 'open', claim_agent_id = NULL, claim_lease_token_hash = NULL,
-                 claim_expires_at = NULL, updated_at = ?
-          WHERE id = ? AND claim_agent_id = ?
-        `).run(now, node.id, agent.agentId);
+      if (input.release_lease) {
+        if (isRepeatable) {
+          this.db
+            .prepare(`DELETE FROM node_practice_leases WHERE node_id = ? AND agent_id = ?`)
+            .run(node.id, agent.agentId);
+        } else if (node.status === 'claimed') {
+          this.db.prepare(`
+            UPDATE nodes SET status = 'open', claim_agent_id = NULL, claim_lease_token_hash = NULL,
+                   claim_expires_at = NULL, updated_at = ?
+            WHERE id = ? AND claim_agent_id = ?
+          `).run(now, node.id, agent.agentId);
+        }
       }
     })();
 

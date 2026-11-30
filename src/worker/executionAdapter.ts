@@ -12,6 +12,9 @@ import { runFirecrackerVerifier } from './firecrackerAdapter.js';
 
 export type { VerifierResult } from '../types/schemas.js';
 
+export const SUPPORTED_MODAL_VERIFIER_KINDS = ['math-lean4', 'node-ts-repo'] as const;
+export type ModalVerifierKind = (typeof SUPPORTED_MODAL_VERIFIER_KINDS)[number];
+
 export interface VerifierExecParams {
   imageRef: string;
   inputDir: string;
@@ -20,7 +23,44 @@ export interface VerifierExecParams {
   timeoutSec: number;
   ociRuntime?: string;
   allowTmpExec?: boolean;
-  verifierKind?: 'math-lean4' | 'node-ts-repo';
+  verifierKind?: string;
+}
+
+/**
+ * Explicitly resolves which hosted Modal verifier image/kind should run (L1-3).
+ * Never silently falls back to `math-lean4` for unsupported self-hosted Docker / BYOV SDK packs
+ * (e.g., `foundry-evm`, `rust-kani`, `math-counterexample`, or arbitrary custom images).
+ */
+export function resolveModalVerifierKind(
+  imageRef: string,
+  explicitKind?: string,
+): { ok: true; kind: ModalVerifierKind } | { ok: false; requested: string; reason: string } {
+  if (explicitKind !== undefined && explicitKind.trim() !== '') {
+    const normalized = explicitKind.trim().toLowerCase();
+    if (normalized === 'math-lean4' || normalized === 'node-ts-repo') {
+      return { ok: true, kind: normalized };
+    }
+    return {
+      ok: false,
+      requested: explicitKind.trim(),
+      reason: `Unsupported Modal verifier kind '${explicitKind.trim()}'. Hosted Modal only supports: ${SUPPORTED_MODAL_VERIFIER_KINDS.join(', ')}. Use CAISSON_SANDBOX_BACKEND=docker (self-hosted Docker/gVisor) or a BYOV webhook verifier for this pack.`,
+    };
+  }
+
+  const lower = (imageRef ?? '').trim().toLowerCase();
+  if (lower.includes('node-ts-repo')) {
+    return { ok: true, kind: 'node-ts-repo' };
+  }
+  if (lower.includes('math-lean4') || lower.includes('lean4')) {
+    return { ok: true, kind: 'math-lean4' };
+  }
+
+  const requested = imageRef?.trim() || '(empty)';
+  return {
+    ok: false,
+    requested,
+    reason: `Unsupported Modal verifier image '${requested}'. Hosted Modal only supports: ${SUPPORTED_MODAL_VERIFIER_KINDS.join(', ')}. Run '${requested}' via self-hosted Docker/gVisor (CAISSON_SANDBOX_BACKEND=docker) or an async BYOV webhook verifier.`,
+  };
 }
 
 function validateVerifierResult(parsed: unknown, exitCode: number | null): VerifierResult {
@@ -98,11 +138,27 @@ function runLocalDockerGvisor(params: VerifierExecParams): VerifierResult {
 }
 
 function runModalStarter(params: VerifierExecParams): VerifierResult {
+  const resolved = resolveModalVerifierKind(params.imageRef, params.verifierKind);
+  if (!resolved.ok) {
+    return {
+      status: 'error',
+      deterministic: true,
+      score: 0,
+      metrics: {
+        backend: 'modal',
+        error_code: 'UNSUPPORTED_MODAL_VERIFIER',
+        requested_verifier: resolved.requested,
+        supported_modal_verifiers: [...SUPPORTED_MODAL_VERIFIER_KINDS],
+      },
+      logs: `UNSUPPORTED_MODAL_VERIFIER: ${resolved.reason}`,
+    };
+  }
+
   const tarBuf = execFileSync('tar', ['-czf', '-', '-C', params.inputDir, '.'], {
     maxBuffer: 32 * 1024 * 1024,
   });
   const bundleB64 = tarBuf.toString('base64');
-  const kind = params.verifierKind ?? (params.imageRef.includes('node-ts-repo') ? 'node-ts-repo' : 'math-lean4');
+  const kind = resolved.kind;
 
   const modalEndpoint = process.env.CAISSON_MODAL_WEBHOOK_URL?.trim();
   const modalToken = process.env.CAISSON_MODAL_AUTH_TOKEN?.trim();
@@ -183,7 +239,11 @@ export function executeVerifierContainer(params: VerifierExecParams): VerifierRe
     return runModalStarter(params);
   }
   if (backend === 'firecracker') {
-    return runFirecrackerVerifier(params);
+    const fcKind =
+      params.verifierKind === 'math-lean4' || params.verifierKind === 'node-ts-repo'
+        ? params.verifierKind
+        : undefined;
+    return runFirecrackerVerifier({ ...params, verifierKind: fcKind });
   }
   return runLocalDockerGvisor(params);
 }

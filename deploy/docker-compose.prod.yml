@@ -37,6 +37,8 @@ services:
       BLOB_ROOT: "/data/blobs"
       ENV_CACHE_ROOT: "/data/env_cache"
       PUBLIC_DIR: "/app/public"
+      CAISSON_GLOBAL_MAX_RUNS_PER_HOUR: "${CAISSON_GLOBAL_MAX_RUNS_PER_HOUR:-200}"
+      CAISSON_GLOBAL_MAX_RUNS_PER_DAY: "${CAISSON_GLOBAL_MAX_RUNS_PER_DAY:-1500}"
     volumes:
       - caisson_data:/data
     healthcheck:

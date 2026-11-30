@@ -3,6 +3,27 @@ import path from 'node:path';
 export type DbDriver = 'sqlite' | 'postgres';
 export type SandboxBackend = 'docker' | 'modal' | 'firecracker';
 
+export interface GlobalComputeLimits {
+  maxRunsPerHour: number;
+  maxRunsPerDay: number;
+}
+
+export const DEFAULT_GLOBAL_MAX_RUNS_PER_HOUR = 200;
+export const DEFAULT_GLOBAL_MAX_RUNS_PER_DAY = 1500;
+
+export function loadGlobalComputeLimits(env: NodeJS.ProcessEnv = process.env): GlobalComputeLimits {
+  const parseLimit = (raw: string | undefined, fallback: number): number => {
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.floor(n);
+  };
+  return {
+    maxRunsPerHour: parseLimit(env.CAISSON_GLOBAL_MAX_RUNS_PER_HOUR, DEFAULT_GLOBAL_MAX_RUNS_PER_HOUR),
+    maxRunsPerDay: parseLimit(env.CAISSON_GLOBAL_MAX_RUNS_PER_DAY, DEFAULT_GLOBAL_MAX_RUNS_PER_DAY),
+  };
+}
+
 export interface SwarmConfig {
   port: number;
   dbDriver: DbDriver;
@@ -18,6 +39,8 @@ export interface SwarmConfig {
   sandboxBackend: SandboxBackend;
   workerConcurrency: number;
   allowInsecureWebhooks: boolean;
+  globalMaxRunsPerHour?: number;
+  globalMaxRunsPerDay?: number;
 }
 
 export function loadConfig(): SwarmConfig {
@@ -32,6 +55,7 @@ export function loadConfig(): SwarmConfig {
 
   const parsedConc = Number(process.env.CAISSON_WORKER_CONCURRENCY ?? 2);
   const workerConcurrency = Number.isFinite(parsedConc) && parsedConc >= 1 ? Math.floor(parsedConc) : 2;
+  const globalLimits = loadGlobalComputeLimits(process.env);
 
   return {
     port: Number(process.env.PORT ?? 8787),
@@ -48,5 +72,7 @@ export function loadConfig(): SwarmConfig {
     sandboxBackend,
     workerConcurrency,
     allowInsecureWebhooks: process.env.ALLOW_INSECURE_WEBHOOKS === '1',
+    globalMaxRunsPerHour: globalLimits.maxRunsPerHour,
+    globalMaxRunsPerDay: globalLimits.maxRunsPerDay,
   };
 }

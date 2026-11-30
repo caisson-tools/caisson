@@ -119,13 +119,29 @@ export function assertWorkspaceAccess(
   const ws = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(workspaceId) as any;
   if (!ws) throw new SwarmError('NOT_FOUND', `Workspace ${workspaceId} not found`);
 
-  const member = db
+  let member = db
     .prepare('SELECT role FROM workspace_members WHERE workspace_id = ? AND agent_id = ?')
     .get(workspaceId, agent.agentId) as any;
 
   if (ws.visibility === 'private' && !member) {
     throw new SwarmError('UNAUTHORIZED', 'Access denied to private workspace');
   }
+
+  // L1-2: Auto-enroll any authenticated non-read-only agent as `contributor` on any `visibility='public'`
+  // workspace (created before or after signup), while respecting explicit `reader` memberships and revocations.
+  if (writeRequired && !member && ws.visibility === 'public' && !agent.readOnly) {
+    const identity = db
+      .prepare('SELECT id, revoked_at FROM agent_identities WHERE id = ?')
+      .get(agent.agentId) as { id: string; revoked_at: string | null } | undefined;
+    if (identity && !identity.revoked_at) {
+      db.prepare(`
+        INSERT OR IGNORE INTO workspace_members (workspace_id, agent_id, role, created_at)
+        VALUES (?, ?, 'contributor', ?)
+      `).run(workspaceId, agent.agentId, nowIso());
+      member = { role: 'contributor' };
+    }
+  }
+
   if (writeRequired && (!member || member.role === 'reader')) {
     throw new SwarmError('UNAUTHORIZED', 'Workspace writes require contributor, auditor, or owner membership');
   }

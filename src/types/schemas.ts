@@ -63,7 +63,7 @@ export const QueryCacheInput = z.object({
   environment_version: z
     .string()
     .optional()
-    .describe('Exact or prefix match on pinned toolchain version (e.g., "lean4:v4.29.0") for compatibility.'),
+    .describe('Exact or prefix match on pinned toolchain version (e.g., "lean4:v4.33.1") for compatibility.'),
   environment_lock_hash: sha256
     .optional()
     .describe('Optional exact SHA-256 environment_lock_hash filter for strict toolchain compatibility.'),
@@ -149,7 +149,7 @@ export const SubmitArtifactInput = z.object({
       dead_ends_consulted: z.array(z.string()).optional(),
     }).passthrough().optional(),
   }).passthrough().optional().describe(
-    "Required when workspace.required_precheck is true. Paste exact JSON emitted by 'caisson-lean precheck' (includes environment_lock_hash, file_hashes, and optional opt-in client_telemetry).",
+    "Required only when workspace.require_precheck is true (optional when require_precheck is false). Paste exact JSON emitted by 'caisson-lean precheck' (includes environment_lock_hash, file_hashes, and optional opt-in client_telemetry).",
   ),
   artifact_type: z
     .enum(['solution', 'script', 'lemma', 'literature_check'])

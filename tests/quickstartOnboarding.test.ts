@@ -516,7 +516,10 @@ describe('Epic 7 — Frictionless Onboarding & Front Door (OB-1 through OB-4)', 
         mcpBridgeFetch,
       );
       expect(queued.isError).toBe(false);
-      expect(queued.data.node_status).toBe('verifying');
+      // L1-1 repeatable quickstart node stays 'open' for concurrent newcomers while this run queues
+      expect(queued.data.node_status).toBe('open');
+      expect(queued.data.practice_mode).toBe(true);
+      expect(queued.data.run_id).toMatch(/^run_/);
 
       // Execute the real verifiers/node-ts-repo/verify.mjs BYOV verifier via worker loop
       const processed = await processNextRun({
@@ -542,16 +545,23 @@ describe('Epic 7 — Frictionless Onboarding & Front Door (OB-1 through OB-4)', 
       });
       expect(processed).toBe(true);
 
-      // Verify promotion, reuse_count increment on helper, and live SVG Attribution Tree!
-      const verifiedNode = db
-        .prepare('SELECT status, verifier_result FROM nodes WHERE id = ?')
-        .get('nd_qs_slug_deduper') as { status: string; verifier_result: string };
-      expect(verifiedNode.status).toBe('verified');
-      expect(JSON.parse(verifiedNode.verifier_result).status).toBe('pass');
+      // Verify practice receipt promotion, reuse_count increment on helper, and live SVG Attribution Tree!
+      const practiceNode = db
+        .prepare('SELECT status, repeatable, verifier_result FROM nodes WHERE id = ?')
+        .get('nd_qs_slug_deduper') as { status: string; repeatable: number; verifier_result: string };
+      expect(practiceNode.repeatable).toBe(1);
+      expect(practiceNode.status).toBe('open'); // remains open for Users #2..#1,000!
+      expect(JSON.parse(practiceNode.verifier_result).status).toBe('pass');
+
+      const completedRun = db
+        .prepare('SELECT status, artifact_id FROM verification_runs WHERE id = ?')
+        .get(queued.data.run_id) as { status: string; artifact_id: string | null };
+      expect(completedRun.status).toBe('pass');
+      expect(completedRun.artifact_id).toMatch(/^art_/);
 
       const newArtifact = db
-        .prepare("SELECT id FROM artifacts WHERE source_node_id = 'nd_qs_slug_deduper' AND artifact_type = 'solution'")
-        .get() as { id: string } | undefined;
+        .prepare("SELECT id FROM artifacts WHERE id = ? AND source_node_id = 'nd_qs_slug_deduper' AND artifact_type = 'solution'")
+        .get(completedRun.artifact_id) as { id: string } | undefined;
       expect(newArtifact?.id).toBeTruthy();
 
       const helperRow = db
