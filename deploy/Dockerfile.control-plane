@@ -24,7 +24,7 @@ FROM node:22-slim AS runtime
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git bash curl ca-certificates python3 docker.io \
+    git bash curl ca-certificates openssh-client python3 docker.io \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/package.json ./
