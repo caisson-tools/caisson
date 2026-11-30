@@ -590,8 +590,18 @@ export async function runCliAsync(args: string[], io: CliIo = DEFAULT_IO): Promi
   return runCli(args, io);
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isMain) {
+function isMainEntrypoint(): boolean {
+  if (!process.argv[1]) return false;
+  const resolved = path.resolve(process.argv[1]);
+  if (import.meta.url === pathToFileURL(resolved).href) return true;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(resolved)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntrypoint()) {
   runCliAsync(process.argv.slice(2))
     .then((code) => {
       if (code !== null) {

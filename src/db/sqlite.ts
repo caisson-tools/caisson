@@ -1,14 +1,18 @@
-import Database from 'better-sqlite3';
+import type Database from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ulid } from 'ulid';
 
+const require = createRequire(import.meta.url);
+
 export function openDatabase(dbPath: string, migrationsDir: string): Database.Database {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
-  const db = new Database(dbPath);
+  const BetterSqlite3 = require('better-sqlite3') as typeof Database;
+  const db = new BetterSqlite3(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
