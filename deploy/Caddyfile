@@ -61,7 +61,7 @@ caisson.tools {
 		reverse_proxy mcp-server:8787
 	}
 
-	# Self-serve onboarding, Lean theorem wizard, live /docs/*.md, workspace discovery, Stuck-State Markdown, Repo Browser, Web Explorer, and public APIs
+	# Self-serve onboarding, unified /new (Lean 4 + GitHub Actions BYOV) wizard, live /docs/*.md, workspace discovery, Stuck-State Markdown, Repo Browser, Web Explorer, and public APIs
 	@dynamic_web path /start /start/* /new /new/* /docs /docs/* /v1/onboarding /v1/onboarding/* /w /w/* /artifacts/* /explore /explore/* /v1/packs /v1/packs/* /v1/bounties /v1/bounties/*
 	handle @dynamic_web {
 		reverse_proxy mcp-server:8787 {

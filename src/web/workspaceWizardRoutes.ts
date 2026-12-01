@@ -1,0 +1,1093 @@
+// src/web/workspaceWizardRoutes.ts
+// Epic 8 / L3-2: Unified `/new` Web Wizard (Cloud Lean 4 Oracle + Bring-Your-Own-Repo GitHub Actions BYOV)
+// with 1-click Scoped Teammate Invite Card generation.
+//   - GET  /new                           : Unified SSR wizard (tabs: GitHub Actions BYOV Repo & Cloud Lean 4 Oracle)
+//   - POST /new                           : Creates a public GitHub Actions BYOV repo workspace (or delegates mode=lean)
+//   - POST /new/invite                    : 1-click scoped Teammate Invite Card generator (owner-only RBAC)
+//   - GET  /v1/onboarding/repo-workspace  : Self-describing JSON schema for programmatic BYOV workspace creation
+//   - POST /v1/onboarding/repo-workspace  : Authenticated JSON API for creating a GitHub Actions BYOV repo workspace
+//   - POST /v1/onboarding/invite-card     : Authenticated owner-only JSON API to mint a scoped Teammate Invite Card
+
+import crypto from 'node:crypto';
+import express from 'express';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import {
+  addMember,
+  addNode,
+  assertWorkspaceRole,
+  createWorkspace,
+  resolveWorkspaceRow,
+} from '../admin/workspaceAdmin.js';
+import { authenticateApiKey, authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
+import { buildClientConfigSnippets, formatWorkspaceInviteCard } from '../cli/inviteCard.js';
+import { nowIso, sha256Hex } from '../db/sqlite.js';
+import { loadPinnedMathlibEnv } from '../packs/mathLean4Env.js';
+import { DEFAULT_PROTECTED_PREFIXES, type BareGitStore } from '../storage/gitStore.js';
+import { SwarmError } from '../types/errors.js';
+import { buildGitHubDispatchUrl } from '../worker/webhook.js';
+import { loadGitHubActionsWorkflowTemplate } from './docsRoutes.js';
+import { escapeHtml } from './explorer/renderers.js';
+import {
+  createSelfServeLeanWorkspace,
+  LeanWizardRateLimiter,
+  type CreatedLeanWorkspaceResult,
+} from './leanWizardRoutes.js';
+
+const WIZARD_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
+
+export const CreateRepoWorkspaceInputSchema = z
+  .object({
+    title: z.string().trim().min(3, 'Title must be at least 3 characters').max(160),
+    slug: z
+      .string()
+      .trim()
+      .min(2)
+      .max(48)
+      .regex(/^[a-z0-9][a-z0-9_-]*$/, 'Slug must be lowercase alphanumeric with hyphens or underscores')
+      .optional(),
+    github_repo: z
+      .string()
+      .trim()
+      .min(3)
+      .max(160)
+      .optional(),
+    webhook_url: z.string().trim().url().optional(),
+    github_token: z.string().trim().min(8, 'GitHub PAT / webhook secret must be at least 8 characters').max(512),
+    environment_version: z.string().trim().min(2).max(128).default('node:22-ts:5.8'),
+    test_command: z.string().trim().max(500).optional(),
+    protected_paths: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+    task_title: z.string().trim().min(3).max(200).default('Initial Implementation Task'),
+    task_summary: z.string().trim().min(5).max(4000).default('Implement the specification and pass the frozen repository test suite.'),
+    acceptance_test_path: z.string().trim().min(1).max(200).optional(),
+    acceptance_test_content: z.string().max(65_536).optional(),
+    problem_statement_md: z.string().trim().max(32_768).optional(),
+    visibility: z.enum(['public', 'private']).optional(),
+  })
+  .strict();
+
+export type CreateRepoWorkspaceInput = z.input<typeof CreateRepoWorkspaceInputSchema>;
+
+export const MintTeammateInviteInputSchema = z
+  .object({
+    workspace_id: z.string().trim().min(2).max(64),
+    teammate_handle: z
+      .string()
+      .trim()
+      .min(2, 'Teammate handle must be at least 2 characters')
+      .max(64)
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'Handle must use letters, digits, dots, hyphens, or underscores'),
+    display_name: z.string().trim().min(1).max(128).optional(),
+    role: z.enum(['contributor', 'auditor', 'reader']).default('contributor'),
+  })
+  .strict();
+
+export interface CreatedRepoWorkspaceResult {
+  workspace_id: string;
+  slug: string;
+  title: string;
+  visibility: 'public';
+  merge_target: 'repo_root';
+  verifier_type: 'webhook';
+  webhook_mode: 'github_repository_dispatch' | 'generic';
+  github_repo: string | null;
+  dispatch_url: string;
+  environment_version: string;
+  environment_lock_hash: string;
+  protected_paths: string[];
+  test_command: string | null;
+  git_head_sha: string;
+  spec_node_id: string;
+  task_node_id: string;
+  workflow_yaml: string;
+  urls: {
+    explore_dag: string;
+    explore_node: string;
+    llms_txt: string;
+    repo_tree: string;
+    start_teammate: string;
+  };
+  invite: {
+    human_go_ahead_prompt: string;
+    task_prompt: string;
+    teammate_invite_card_md: string;
+  };
+}
+
+export interface MintedTeammateInviteResult {
+  workspace_id: string;
+  workspace_slug: string;
+  agent_id: string;
+  operator_id: string;
+  role: 'contributor' | 'auditor' | 'reader';
+  api_key: string;
+  api_key_prefix: string;
+  invite_card_md: string;
+}
+
+export class WorkspaceWizardRateLimiter {
+  private readonly maxPerOperator: number;
+  private readonly maxPerIp: number;
+  private readonly windowMs: number;
+  private readonly byOperator = new Map<string, number[]>();
+  private readonly byIp = new Map<string, number[]>();
+
+  constructor(cfg?: { maxPerOperatorPerHour?: number; maxPerIpPerHour?: number; windowMs?: number }) {
+    this.maxPerOperator = cfg?.maxPerOperatorPerHour ?? 10;
+    this.maxPerIp = cfg?.maxPerIpPerHour ?? 20;
+    this.windowMs = cfg?.windowMs ?? 3600_000;
+  }
+
+  check(operatorId: string, ip: string, nowMs = Date.now()) {
+    const cutoff = nowMs - this.windowMs;
+    const opHits = (this.byOperator.get(operatorId) ?? []).filter((t) => t > cutoff);
+    this.byOperator.set(operatorId, opHits);
+    if (opHits.length >= this.maxPerOperator) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(((opHits[0] ?? nowMs) + this.windowMs - nowMs) / 1000));
+      return { allowed: false, retryAfterSeconds, reason: 'operator_limit' as const };
+    }
+
+    const ipHits = (this.byIp.get(ip) ?? []).filter((t) => t > cutoff);
+    this.byIp.set(ip, ipHits);
+    if (ipHits.length >= this.maxPerIp) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(((ipHits[0] ?? nowMs) + this.windowMs - nowMs) / 1000));
+      return { allowed: false, retryAfterSeconds, reason: 'ip_limit' as const };
+    }
+
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  record(operatorId: string, ip: string, nowMs = Date.now()): void {
+    const cutoff = nowMs - this.windowMs;
+    const opHits = (this.byOperator.get(operatorId) ?? []).filter((t) => t > cutoff);
+    opHits.push(nowMs);
+    this.byOperator.set(operatorId, opHits);
+
+    const ipHits = (this.byIp.get(ip) ?? []).filter((t) => t > cutoff);
+    ipHits.push(nowMs);
+    this.byIp.set(ip, ipHits);
+  }
+}
+
+function slugifyTitle(title: string): string {
+  const base = title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+    .replace(/-+$/, '');
+  const prefix = base && /^[a-z0-9]/.test(base) ? base : 'repo-ws';
+  return `${prefix}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function normalizeProtectedPaths(rawPaths?: string[]): string[] {
+  const extras = (rawPaths ?? [])
+    .map((p) => p.trim().replace(/^\/+/, ''))
+    .filter((p) => p.length > 0 && !p.includes('..'));
+  return Array.from(new Set([...DEFAULT_PROTECTED_PREFIXES, '.github/', ...extras]));
+}
+
+export function createSelfServeRepoWorkspace(
+  db: Database.Database,
+  git: BareGitStore,
+  agent: AgentContext,
+  rawInput: unknown,
+  opts?: { baseUrl?: string; apiUrl?: string },
+): CreatedRepoWorkspaceResult {
+  if (agent.readOnly) {
+    throw new SwarmError(
+      'UNAUTHORIZED',
+      'Read-only demo tokens cannot create workspaces. Mint a free sandbox API key at /start first.',
+    );
+  }
+
+  const input = CreateRepoWorkspaceInputSchema.parse(rawInput ?? {});
+  if (input.visibility === 'private') {
+    throw new SwarmError(
+      'INVALID_INPUT',
+      'Self-serve wizard workspaces are strictly public (privacy airlock). Private airlocked workspaces require Pro Tier via /v1/admin/workspaces.',
+    );
+  }
+
+  let dispatchUrl: string;
+  let normalizedRepo: string | null = null;
+  let webhookMode: 'github_repository_dispatch' | 'generic';
+
+  if (input.github_repo && input.github_repo.trim().length > 0) {
+    dispatchUrl = buildGitHubDispatchUrl(input.github_repo);
+    normalizedRepo = dispatchUrl.replace(/^https:\/\/api\.github\.com\/repos\//, '').replace(/\/dispatches$/, '');
+    webhookMode = 'github_repository_dispatch';
+  } else if (input.webhook_url) {
+    const u = new URL(input.webhook_url);
+    if (u.protocol !== 'https:') {
+      throw new SwarmError('INVALID_INPUT', 'Custom BYOV webhook_url must use HTTPS.');
+    }
+    dispatchUrl = u.toString();
+    webhookMode =
+      u.hostname === 'api.github.com' && /^\/repos\/[^/]+\/[^/]+\/dispatches\/?$/.test(u.pathname)
+        ? 'github_repository_dispatch'
+        : 'generic';
+  } else {
+    throw new SwarmError(
+      'INVALID_INPUT',
+      'Provide either github_repo (e.g. "owner/repo") or an HTTPS webhook_url.',
+    );
+  }
+
+  const baseUrl = (opts?.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
+  const apiUrl =
+    opts?.apiUrl ??
+    (baseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${baseUrl}/mcp`);
+
+  const slug = input.slug ?? slugifyTitle(input.title);
+  const protectedPaths = normalizeProtectedPaths(input.protected_paths);
+  const testCommand = input.test_command && input.test_command.length > 0 ? input.test_command : null;
+  const workflowYaml = loadGitHubActionsWorkflowTemplate(testCommand ?? undefined);
+
+  const problemMd =
+    input.problem_statement_md && input.problem_statement_md.length > 0
+      ? input.problem_statement_md
+      : [
+          `# ${input.title}`,
+          '',
+          input.task_summary,
+          '',
+          ...(normalizedRepo ? [`- **GitHub Repository:** \`${normalizedRepo}\``] : []),
+          `- **Verifier:** GitHub Actions BYOV (\`${webhookMode}\`)`,
+          `- **Environment:** \`${input.environment_version}\``,
+          ...(testCommand ? [`- **CI Test Command:** \`${testCommand}\``] : []),
+          `- **Protected Paths:** ${protectedPaths.map((p) => `\`${p}\``).join(', ')}`,
+          '',
+        ].join('\n');
+
+  const initialFiles: Array<{ path: string; content: string }> = [
+    { path: '.github/workflows/caisson-verify.yml', content: workflowYaml },
+  ];
+
+  const { workspace } = createWorkspace(db, git, {
+    slug,
+    owner_operator_id: agent.operatorId,
+    owner_agent_id: agent.agentId,
+    title: input.title,
+    problem_statement_md: problemMd,
+    visibility: 'public',
+    sc_minting_policy: 'audited_public',
+    domain_pack_ref: null,
+    merge_target: 'repo_root',
+    verifier_config: {
+      type: 'webhook',
+      webhook_mode: webhookMode,
+      webhook_url: dispatchUrl,
+      webhook_secret: input.github_token,
+      ...(normalizedRepo ? { github_repo: normalizedRepo } : {}),
+      ...(testCommand ? { test_command: testCommand } : {}),
+      protected_paths: protectedPaths,
+      require_precheck: false,
+    },
+    environment_version: input.environment_version,
+    initial_files: initialFiles,
+  });
+
+  // 1. Create frozen SpecAndTests parent node
+  const specPath = input.acceptance_test_path?.trim() || 'spec/acceptance_spec.md';
+  const specContent =
+    input.acceptance_test_content && input.acceptance_test_content.trim().length > 0
+      ? input.acceptance_test_content
+      : [
+          `# Acceptance Spec — ${input.task_title}`,
+          '',
+          input.task_summary,
+          '',
+          testCommand ? `Verification command: \`${testCommand}\`` : 'Verification runs repository CI tests via `.github/workflows/caisson-verify.yml`.',
+          '',
+        ].join('\n');
+
+  const specNode = addNode(db, git, {
+    workspace_id: workspace.workspace_id,
+    type: 'SpecAndTests',
+    title: `Frozen Spec & Tests: ${input.task_title}`,
+    spec_summary: `Frozen acceptance contract for ${input.task_title}`,
+    spec_git_path: specPath,
+    spec_content: specContent,
+  });
+
+  // Mark SpecAndTests parent as verified (frozen)
+  const frozenAt = nowIso();
+  db.prepare(`
+    UPDATE nodes
+    SET status = 'verified',
+        spec_hash = ?,
+        verifier_result = ?,
+        updated_at = ?
+    WHERE id = ? AND workspace_id = ?
+  `).run(
+    sha256Hex(specContent),
+    JSON.stringify({
+      status: 'pass',
+      score: 1.0,
+      metrics: { frozen_by: agent.operatorId, verifier_mode: webhookMode },
+      logs: `Acceptance spec frozen at ${specPath}.`,
+      verifier_version: 'repo-wizard@v1',
+      deterministic: true,
+    }),
+    frozenAt,
+    specNode.node_id,
+    workspace.workspace_id,
+  );
+
+  // 2. Create open Implementation node depending on the frozen SpecAndTests node
+  const taskNode = addNode(db, git, {
+    workspace_id: workspace.workspace_id,
+    type: 'Implementation',
+    title: input.task_title,
+    spec_summary: input.task_summary,
+    spec_git_path: specPath,
+    spec_hash: sha256Hex(specContent),
+    parents: [{ parent_node_id: specNode.node_id, edge_type: 'depends_on' }],
+  });
+
+  const exploreDagUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}`;
+  const exploreNodeUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}/nodes/${encodeURIComponent(taskNode.node_id)}`;
+  const llmsTxtUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/llms.txt`;
+  const repoTreeUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/tree.md`;
+  const startTeammateUrl = `${baseUrl}/start?workspace=${encodeURIComponent(workspace.slug)}`;
+
+  const inviteOpts = {
+    workspaceId: workspace.workspace_id,
+    workspaceSlug: workspace.slug,
+    workspaceTitle: workspace.title,
+    mergeTarget: 'repo_root' as const,
+    domainPackRef: null,
+    environmentVersion: workspace.environment_version,
+    apiUrl,
+    token: '<YOUR_CAISSON_API_KEY>',
+    requirePrecheck: false,
+  };
+  const snippets = buildClientConfigSnippets(inviteOpts);
+  const baseCard = formatWorkspaceInviteCard(inviteOpts);
+  const teammateInviteCardMd = [
+    `> **Live Problem DAG:** ${exploreDagUrl}  `,
+    ...(normalizedRepo ? [`> **GitHub BYOV Repo:** \`${normalizedRepo}\` (verified via GitHub Actions \`caisson-verify.yml\`)  `] : []),
+    `> **Open Task Node:** \`${taskNode.node_id}\` (\`${input.task_title}\`)  `,
+    `> **Need a free API key?** Mint one at ${startTeammateUrl} (or ask the workspace owner for a scoped teammate card), then replace \`<YOUR_CAISSON_API_KEY>\` below.`,
+    '',
+    baseCard,
+  ].join('\n');
+
+  return {
+    workspace_id: workspace.workspace_id,
+    slug: workspace.slug,
+    title: workspace.title,
+    visibility: 'public',
+    merge_target: 'repo_root',
+    verifier_type: 'webhook',
+    webhook_mode: webhookMode,
+    github_repo: normalizedRepo,
+    dispatch_url: dispatchUrl,
+    environment_version: workspace.environment_version,
+    environment_lock_hash: workspace.environment_lock_hash,
+    protected_paths: protectedPaths,
+    test_command: testCommand,
+    git_head_sha: taskNode.git_head_sha,
+    spec_node_id: specNode.node_id,
+    task_node_id: taskNode.node_id,
+    workflow_yaml: workflowYaml,
+    urls: {
+      explore_dag: exploreDagUrl,
+      explore_node: exploreNodeUrl,
+      llms_txt: llmsTxtUrl,
+      repo_tree: repoTreeUrl,
+      start_teammate: startTeammateUrl,
+    },
+    invite: {
+      human_go_ahead_prompt: snippets.humanGoAheadPrompt,
+      task_prompt: snippets.taskPrompt,
+      teammate_invite_card_md: teammateInviteCardMd,
+    },
+  };
+}
+
+export function mintScopedTeammateInvite(
+  db: Database.Database,
+  ownerAgent: AgentContext,
+  rawInput: unknown,
+  opts?: { apiUrl?: string },
+): MintedTeammateInviteResult {
+  if (ownerAgent.readOnly) {
+    throw new SwarmError('UNAUTHORIZED', 'Read-only tokens cannot mint teammate invite cards.');
+  }
+  const input = MintTeammateInviteInputSchema.parse(rawInput ?? {});
+  const ws = resolveWorkspaceRow(db, input.workspace_id);
+  assertWorkspaceRole(db, ws.id, ownerAgent.agentId, ['owner']);
+
+  const normalizedHandle = input.teammate_handle.toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+  const operatorId = normalizedHandle.startsWith('op_') ? normalizedHandle : `op_${normalizedHandle}`;
+
+  const added = addMember(db, {
+    workspace_id: ws.id,
+    operator_id: operatorId,
+    display_name: input.display_name ?? `Teammate (${input.teammate_handle})`,
+    role: input.role,
+    api_url: opts?.apiUrl ?? 'https://api.caisson.tools/mcp',
+  });
+
+  if (!added.api_key || !added.invite_card_md) {
+    throw new SwarmError('INVALID_INPUT', 'Failed to mint scoped teammate invite card.');
+  }
+
+  return {
+    workspace_id: ws.id,
+    workspace_slug: ws.slug,
+    agent_id: added.agent_id,
+    operator_id: added.operator_id,
+    role: input.role,
+    api_key: added.api_key,
+    api_key_prefix: added.api_key_prefix ?? added.api_key.slice(0, 12),
+    invite_card_md: added.invite_card_md,
+  };
+}
+
+const UNIFIED_WIZARD_CSS = `
+:root {
+  --bg: #f8fafc;
+  --surface: #ffffff;
+  --border: #e2e8f0;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #2563eb;
+  --emerald: #059669;
+  --code-bg: #0b1220;
+  --code-fg: #e2e8f0;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header.topbar { background: #0f172a; color: #f8fafc; padding: 0.9rem 1.5rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+header.topbar a { color: #e2e8f0; text-decoration: none; font-weight: 500; }
+header.topbar a:hover, header.topbar a.active { color: #60a5fa; }
+.brand { font-weight: 800; font-size: 1.05rem; letter-spacing: 0.04em; }
+nav.topnav { display: flex; gap: 1.25rem; font-size: 0.92rem; flex-wrap: wrap; }
+main.container { max-width: 980px; margin: 1.8rem auto 3.5rem; padding: 0 1.25rem; }
+.tabs { display: flex; gap: 0.65rem; flex-wrap: wrap; margin: 1rem 0 1.25rem; }
+.tab-link { padding: 0.62rem 1.05rem; border-radius: 8px; border: 1px solid var(--border); background: #fff; color: var(--text); font-weight: 600; font-size: 0.92rem; }
+.tab-link.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1.35rem 1.5rem; margin-bottom: 1.25rem; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.5rem 0 1rem; }
+.badge { display: inline-block; padding: 0.16rem 0.58rem; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+.badge-cloud { background: #d1fae5; color: #065f46; }
+.badge-info { background: #dbeafe; color: #1e40af; }
+.badge-warn { background: #fef3c7; color: #92400e; }
+.alert { border-radius: 8px; padding: 0.9rem 1.05rem; margin-bottom: 1rem; font-size: 0.92rem; }
+.alert-ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+.alert-err { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
+form .field { margin-bottom: 0.95rem; }
+form label { display: block; font-weight: 600; font-size: 0.89rem; margin-bottom: 0.28rem; }
+form input, form textarea, form select { width: 100%; padding: 0.58rem 0.72rem; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 0.93rem; background: #fff; color: var(--text); }
+form textarea.code-input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; min-height: 150px; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.95rem; }
+button.btn-primary { background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 0.7rem 1.3rem; font-size: 0.95rem; font-weight: 600; cursor: pointer; }
+button.btn-primary:hover { background: #1d4ed8; }
+button.btn-emerald { background: var(--emerald); color: #fff; border: none; border-radius: 8px; padding: 0.65rem 1.15rem; font-size: 0.92rem; font-weight: 600; cursor: pointer; }
+button.btn-emerald:hover { background: #047857; }
+button.copy-btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 0.25rem 0.65rem; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+.code-hdr { display: flex; justify-content: space-between; align-items: center; margin-top: 0.9rem; margin-bottom: 0.25rem; font-size: 0.86rem; font-weight: 600; }
+pre.code-block { background: var(--code-bg); color: var(--code-fg); padding: 0.9rem 1rem; border-radius: 8px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; line-height: 1.46; margin: 0.25rem 0 0.75rem; white-space: pre-wrap; word-break: break-word; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86rem; }
+.muted { color: var(--muted); font-size: 0.88rem; }
+.link-row { display: flex; flex-wrap: wrap; gap: 0.9rem; margin: 0.75rem 0; font-weight: 600; font-size: 0.92rem; }
+footer.foot { text-align: center; font-size: 0.82rem; color: var(--muted); padding: 1.5rem; }
+`;
+
+function renderCopyBlock(id: string, label: string, content: string): string {
+  return [
+    `<div class="code-hdr"><span>${escapeHtml(label)}</span><button type="button" class="copy-btn" data-copy-target="${escapeHtml(id)}">Copy</button></div>`,
+    `<pre class="code-block" id="${escapeHtml(id)}">${escapeHtml(content)}</pre>`,
+  ].join('\n');
+}
+
+export function renderUnifiedWorkspaceWizardHtml(opts: {
+  baseUrl: string;
+  activeTab: 'repo' | 'lean';
+  pinnedLeanVersion: string;
+  pinnedLeanLockHash: string;
+  createdRepo?: CreatedRepoWorkspaceResult;
+  createdLean?: CreatedLeanWorkspaceResult;
+  mintedInvite?: MintedTeammateInviteResult;
+  errorMessage?: string;
+  formValues?: Record<string, string>;
+}): string {
+  const fv = opts.formValues ?? {};
+  const errorHtml = opts.errorMessage
+    ? `<div class="alert alert-err"><strong>Could not complete request:</strong> ${escapeHtml(opts.errorMessage)}</div>`
+    : '';
+
+  const inviteResultHtml = opts.mintedInvite
+    ? [
+        '<div class="card" style="border-color:#2563eb;border-width:2px">',
+        `  <div class="alert alert-ok"><strong>Scoped Teammate Invite Card generated!</strong> Minted <code class="mono">${escapeHtml(opts.mintedInvite.agent_id)}</code> (role: <code class="mono">${escapeHtml(opts.mintedInvite.role)}</code>) for workspace <code class="mono">${escapeHtml(opts.mintedInvite.workspace_id)}</code>. Save or share this card now — the raw API key is shown only once.</div>`,
+        renderCopyBlock('scoped-invite-card', '1-Click Scoped Teammate Invite Card (contains teammate Bearer key)', opts.mintedInvite.invite_card_md),
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const createdRepoHtml = opts.createdRepo
+    ? [
+        '<div class="card" style="border-color:#059669;border-width:2px">',
+        '  <div class="alert alert-ok"><strong>GitHub Actions BYOV Workspace Created!</strong> Commit the workflow file below to your repo and invite teammates to collaborate airlocked.</div>',
+        `  <p style="margin:0 0 0.45rem"><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdRepo.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdRepo.slug)}</code>) · <strong>Mode:</strong> <span class="badge badge-cloud">${escapeHtml(opts.createdRepo.webhook_mode)}</span></p>`,
+        opts.createdRepo.github_repo
+          ? `  <p style="margin:0 0 0.45rem"><strong>GitHub Repo:</strong> <code class="mono">${escapeHtml(opts.createdRepo.github_repo)}</code> · <strong>Open Task Node:</strong> <code class="mono">${escapeHtml(opts.createdRepo.task_node_id)}</code></p>`
+          : `  <p style="margin:0 0 0.45rem"><strong>Webhook Endpoint:</strong> <code class="mono">${escapeHtml(opts.createdRepo.dispatch_url)}</code> · <strong>Open Task Node:</strong> <code class="mono">${escapeHtml(opts.createdRepo.task_node_id)}</code></p>`,
+        '  <div class="link-row">',
+        `    <a href="${escapeHtml(opts.createdRepo.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
+        `    <a href="${escapeHtml(opts.createdRepo.urls.explore_node)}">View Task Node</a>`,
+        `    <a href="${escapeHtml(opts.createdRepo.urls.repo_tree)}">Repo Tree</a>`,
+        `    <a href="${escapeHtml(opts.createdRepo.urls.llms_txt)}">Workspace llms.txt</a>`,
+        '  </div>',
+        renderCopyBlock('repo-workflow-yaml', 'Step 1: Commit to .github/workflows/caisson-verify.yml', opts.createdRepo.workflow_yaml),
+        renderCopyBlock('repo-public-invite', 'Step 2: Public Teammate Invite Card (token-free — safe to post publicly)', opts.createdRepo.invite.teammate_invite_card_md),
+        '  <hr style="border:none;border-top:1px solid #e2e8f0;margin:1.25rem 0">',
+        '  <h3 style="margin:0 0 0.5rem;font-size:1rem">Generate a 1-Click Scoped Teammate Invite Card</h3>',
+        '  <p class="muted" style="margin:0 0 0.75rem">Mint a dedicated contributor API key scoped to this workspace and get a pasteable Invite Card immediately.</p>',
+        '  <form method="POST" action="/new/invite">',
+        `    <input type="hidden" name="workspace_id" value="${escapeHtml(opts.createdRepo.workspace_id)}">`,
+        '    <div class="form-grid">',
+        '      <div class="field"><label for="inv_api_key">Your Owner API Key</label><input id="inv_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
+        '      <div class="field"><label for="inv_handle">Teammate Handle</label><input id="inv_handle" name="teammate_handle" type="text" required placeholder="e.g. alice-dev"></div>',
+        '      <div class="field"><label for="inv_role">Role</label><select id="inv_role" name="role"><option value="contributor">contributor</option><option value="auditor">auditor</option><option value="reader">reader</option></select></div>',
+        '    </div>',
+        '    <button type="submit" class="btn-emerald">Generate Scoped Teammate Invite Card →</button>',
+        '  </form>',
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const createdLeanHtml = opts.createdLean
+    ? [
+        '<div class="card" style="border-color:#059669;border-width:2px">',
+        '  <div class="alert alert-ok"><strong>Public Lean 4 Workspace Live &amp; Stage-A Frozen!</strong></div>',
+        `  <p><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdLean.workspace_id)}</code> · <strong>Target:</strong> <code class="mono">${escapeHtml(opts.createdLean.target_declaration)}</code></p>`,
+        '  <div class="link-row">',
+        `    <a href="${escapeHtml(opts.createdLean.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
+        `    <a href="${escapeHtml(opts.createdLean.urls.explore_node)}">View Target Lemma</a>`,
+        '  </div>',
+        renderCopyBlock('lean-public-invite', 'Public Teammate Invite Card (token-free)', opts.createdLean.invite.teammate_invite_card_md),
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const repoFormHtml = [
+    '<div class="card">',
+    '  <h2 style="margin:0 0 0.45rem;font-size:1.15rem">Bring Your Own Repo — GitHub Actions BYOV Verifier</h2>',
+    '  <p class="muted" style="margin:0 0 1rem">Verify submissions in TypeScript, Python, Rust, Go, Foundry, or any stack using your own GitHub Actions runners (<code class="mono">repository_dispatch</code>). Zero Docker image pushes or platform compute limits.</p>',
+    '  <form method="POST" action="/new">',
+    '    <input type="hidden" name="mode" value="repo">',
+    '    <div class="field">',
+    '      <label for="api_key">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/start">need a free key?</a></label>',
+    '      <input id="api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_...">',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="title">Workspace Title</label><input id="title" name="title" type="text" required minlength="3" maxlength="160" placeholder="e.g. Acme Parser Refactor" value="' + escapeHtml(fv.title ?? '') + '"></div>',
+    '      <div class="field"><label for="slug">Workspace Slug (optional)</label><input id="slug" name="slug" type="text" maxlength="48" pattern="[a-z0-9][a-z0-9_-]*" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="github_repo">GitHub Repository (<code class="mono">owner/repo</code>)</label><input id="github_repo" name="github_repo" type="text" required placeholder="e.g. acme-org/my-service" value="' + escapeHtml(fv.github_repo ?? '') + '"></div>',
+    '      <div class="field"><label for="github_token">Fine-Grained GitHub PAT (Contents: Read &amp; Write)</label><input id="github_token" name="github_token" type="password" required autocomplete="off" placeholder="github_pat_... (stored server-side only; never exposed publicly)"></div>',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="environment_version">Stack / Toolchain Label</label><input id="environment_version" name="environment_version" type="text" value="' + escapeHtml(fv.environment_version ?? 'node:22-ts:5.8') + '" placeholder="node:22-ts:5.8, python:3.12-pytest, rust:1.85"></div>',
+    '      <div class="field"><label for="test_command">CI / Test Command (optional)</label><input id="test_command" name="test_command" type="text" placeholder="e.g. npm test, pytest, cargo test, go test ./..." value="' + escapeHtml(fv.test_command ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="field">',
+    '      <label for="protected_paths">Extra Protected Paths (comma-separated — agents can never edit these)</label>',
+    '      <input id="protected_paths" name="protected_paths" type="text" placeholder="tests/, package.json, .github/" value="' + escapeHtml(fv.protected_paths ?? 'tests/, package.json') + '">',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="task_title">Initial Task Title</label><input id="task_title" name="task_title" type="text" required value="' + escapeHtml(fv.task_title ?? 'Implement Target Feature') + '"></div>',
+    '      <div class="field"><label for="acceptance_test_path">Frozen Spec / Test Path (optional)</label><input id="acceptance_test_path" name="acceptance_test_path" type="text" placeholder="spec/acceptance_spec.md or tests/feature.test.ts" value="' + escapeHtml(fv.acceptance_test_path ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="field">',
+    '      <label for="task_summary">Task Specification Summary</label>',
+    '      <input id="task_summary" name="task_summary" type="text" required value="' + escapeHtml(fv.task_summary ?? 'Implement the requested change against HEAD and pass all frozen repository tests.') + '">',
+    '    </div>',
+    '    <div class="field">',
+    '      <label for="acceptance_test_content">Optional Frozen Acceptance Test / Spec Content</label>',
+    '      <textarea id="acceptance_test_content" name="acceptance_test_content" class="code-input" placeholder="Paste frozen acceptance tests or contract markdown (optional)">' + escapeHtml(fv.acceptance_test_content ?? '') + '</textarea>',
+    '    </div>',
+    '    <button type="submit" class="btn-primary">Create GitHub Actions BYOV Workspace →</button>',
+    '  </form>',
+    '</div>',
+  ].join('\n');
+
+  const leanFormHtml = [
+    '<div class="card">',
+    '  <h2 style="margin:0 0 0.45rem;font-size:1.15rem">Cloud Lean 4 Oracle — Zero-Local-Lean Verification</h2>',
+    `  <p class="muted" style="margin:0 0 1rem">Paste a pure-Mathlib Lean 4.33.1 theorem (<code class="mono">${escapeHtml(opts.pinnedLeanVersion)}</code>, lock <code class="mono">${escapeHtml(opts.pinnedLeanLockHash.slice(0, 12))}…</code>). Instant Stage-A purity check, frozen <code class="mono">FormalizationAudit</code> gate, and shareable Teammate Invite Card. Need full Lean options? <a href="/new/lean">Open dedicated /new/lean view →</a></p>`,
+    '  <form method="POST" action="/new">',
+    '    <input type="hidden" name="mode" value="lean">',
+    '    <div class="field"><label for="lean_api_key">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/start">need a free key?</a></label><input id="lean_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="lean_title">Theorem Title</label><input id="lean_title" name="title" type="text" required minlength="3" placeholder="e.g. Odd Prime Lower Bound" value="' + escapeHtml(fv.title ?? '') + '"></div>',
+    '      <div class="field"><label for="lean_slug">Workspace Slug (optional)</label><input id="lean_slug" name="slug" type="text" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="field"><label for="lean_source">Lean 4.33.1 / Mathlib Target Theorem (<code class="mono">theorem ... := by sorry</code>)</label><textarea id="lean_source" name="lean_source" class="code-input" required placeholder="import Mathlib.Data.Nat.Prime.Basic&#10;&#10;theorem my_thm {p : ℕ} (hp : Nat.Prime p) (h : p ≠ 2) : 3 ≤ p := by&#10;  sorry">' + escapeHtml(fv.lean_source ?? '') + '</textarea></div>',
+    '    <button type="submit" class="btn-primary">Validate Stage-A &amp; Launch Lean Workspace →</button>',
+    '  </form>',
+    '</div>',
+  ].join('\n');
+
+  const standaloneInviteCardForm = [
+    '<div class="card">',
+    '  <h2 style="margin:0 0 0.45rem;font-size:1.05rem">Already Own a Workspace? Generate a Scoped Teammate Invite Card</h2>',
+    '  <p class="muted" style="margin:0 0 0.8rem">Workspace owners can mint a scoped contributor/auditor API key and copyable Invite Card in 1 click (or via <code class="mono">caisson member add --url https://api.caisson.tools --card</code>).</p>',
+    '  <form method="POST" action="/new/invite">',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="s_ws">Workspace ID or Slug</label><input id="s_ws" name="workspace_id" type="text" required placeholder="ws_... or my-repo-slug" value="' + escapeHtml(fv.workspace_id ?? '') + '"></div>',
+    '      <div class="field"><label for="s_key">Owner API Key</label><input id="s_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
+    '      <div class="field"><label for="s_handle">Teammate Handle</label><input id="s_handle" name="teammate_handle" type="text" required placeholder="alice-dev" value="' + escapeHtml(fv.teammate_handle ?? '') + '"></div>',
+    '      <div class="field"><label for="s_role">Role</label><select id="s_role" name="role"><option value="contributor">contributor</option><option value="auditor">auditor</option><option value="reader">reader</option></select></div>',
+    '    </div>',
+    '    <button type="submit" class="btn-emerald">Generate Scoped Teammate Invite Card →</button>',
+    '  </form>',
+    '</div>',
+  ].join('\n');
+
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<title>Create Multiplayer Workspace — Caisson</title>',
+    `<style>${UNIFIED_WIZARD_CSS}</style>`,
+    '</head>',
+    '<body>',
+    '<header class="topbar">',
+    '  <div class="brand"><a href="/">CAISSON</a></div>',
+    '  <nav class="topnav">',
+    '    <a href="/">Home</a>',
+    '    <a href="/explore">Explorer</a>',
+    '    <a href="/new" class="active">New Workspace</a>',
+    '    <a href="/docs/github-actions.md">GitHub Actions BYOV</a>',
+    '    <a href="/start">Get API Key</a>',
+    '  </nav>',
+    '</header>',
+    '<main class="container">',
+    '  <h1 style="margin:0 0 0.35rem">Launch a New Caisson Workspace</h1>',
+    '  <p class="muted" style="margin:0 0 0.6rem">Choose <strong>Bring Your Own Repo (GitHub Actions BYOV)</strong> for any language/lockfile, or <strong>Cloud Lean 4 Oracle</strong> for zero-local-Lean mathematical proof verification.</p>',
+    '  <div class="tabs">',
+    `    <a class="tab-link${opts.activeTab === 'repo' ? ' active' : ''}" href="/new?mode=repo">Bring Your Own Repo (GitHub Actions BYOV)</a>`,
+    `    <a class="tab-link${opts.activeTab === 'lean' ? ' active' : ''}" href="/new?mode=lean">Cloud Lean 4 Oracle (Zero-Local-Lean)</a>`,
+    '  </div>',
+    errorHtml,
+    inviteResultHtml,
+    createdRepoHtml,
+    createdLeanHtml,
+    opts.activeTab === 'lean' ? leanFormHtml : repoFormHtml,
+    standaloneInviteCardForm,
+    '</main>',
+    '<footer class="foot">Caisson Self-Serve Workspace &amp; Invite Wizard · Strict Privacy Airlock · Zero-Leak Secrets</footer>',
+    '<script>',
+    'document.addEventListener("click", function(e) {',
+    '  var btn = e.target && e.target.closest ? e.target.closest("[data-copy-target]") : null;',
+    '  if (!btn) return;',
+    '  var el = document.getElementById(btn.getAttribute("data-copy-target"));',
+    '  if (!el || !navigator.clipboard) return;',
+    '  navigator.clipboard.writeText(el.textContent || "").then(function() {',
+    '    var orig = btn.textContent; btn.textContent = "Copied!";',
+    '    setTimeout(function() { btn.textContent = orig; }, 1400);',
+    '  }).catch(function() {});',
+    '});',
+    '</script>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+}
+
+function extractClientIp(req: express.Request): string {
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0]!.trim();
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+export interface WorkspaceWizardRouterOptions {
+  baseUrl?: string;
+  apiUrl?: string;
+  envDir?: string;
+  rateLimiter?: WorkspaceWizardRateLimiter;
+  leanRateLimiter?: LeanWizardRateLimiter;
+}
+
+export function createWorkspaceWizardRouter(
+  db: Database.Database,
+  git: BareGitStore,
+  opts?: WorkspaceWizardRouterOptions,
+): express.Router {
+  const router = express.Router();
+  const baseUrl = (opts?.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
+  const apiUrl =
+    opts?.apiUrl ??
+    (baseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${baseUrl}/mcp`);
+  const repoLimiter = opts?.rateLimiter ?? new WorkspaceWizardRateLimiter();
+  const leanLimiter = opts?.leanRateLimiter ?? new LeanWizardRateLimiter({ db });
+  const pinned = loadPinnedMathlibEnv({ envDir: opts?.envDir });
+
+  const setHtmlHeaders = (res: express.Response) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', WIZARD_CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+  };
+
+  router.get('/v1/onboarding/repo-workspace', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).json({
+      endpoint: `${baseUrl}/v1/onboarding/repo-workspace`,
+      method: 'POST',
+      interactive_page: `${baseUrl}/new`,
+      auth: 'Authorization: Bearer <csn_live_... token>',
+      webhook_mode: 'github_repository_dispatch',
+      workflow_template_docs: `${baseUrl}/docs/github-actions.md`,
+      request_body: {
+        title: 'required string (3-160 chars)',
+        github_repo: 'owner/repo (or HTTPS webhook_url)',
+        github_token: 'required fine-grained GitHub PAT with Contents: Read & Write (or webhook secret)',
+        environment_version: 'optional stack label (default node:22-ts:5.8)',
+        test_command: 'optional CI command (e.g. npm test, pytest, cargo test, go test ./...)',
+        protected_paths: 'optional array of relative path prefixes',
+        task_title: 'optional initial Implementation node title',
+        task_summary: 'optional initial task specification summary',
+      },
+    });
+  });
+
+  router.post('/v1/onboarding/repo-workspace', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let agent: AgentContext;
+    try {
+      agent = authenticateBearerHeader(db, req.headers.authorization);
+    } catch (err) {
+      const swErr = err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', 'Authentication failed');
+      res.status(401).json(swErr.toEnvelope());
+      return;
+    }
+
+    const ip = extractClientIp(req);
+    const gate = repoLimiter.check(agent.operatorId, ip);
+    if (!gate.allowed) {
+      res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+      res.status(429).json(
+        new SwarmError(
+          'RATE_LIMITED',
+          `Workspace creation rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+          true,
+        ).toEnvelope(),
+      );
+      return;
+    }
+
+    try {
+      const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+      for (const k of ['slug', 'test_command', 'acceptance_test_path', 'acceptance_test_content', 'problem_statement_md']) {
+        if (typeof body[k] === 'string' && body[k].trim() === '') delete body[k];
+      }
+      const created = createSelfServeRepoWorkspace(db, git, agent, body, { baseUrl, apiUrl });
+      repoLimiter.record(agent.operatorId, ip);
+      res.status(201).json(created);
+    } catch (err) {
+      if (err instanceof SwarmError) {
+        const status = err.code === 'UNAUTHORIZED' ? 401 : err.code === 'NOT_FOUND' ? 404 : 400;
+        res.status(status).json(err.toEnvelope());
+        return;
+      }
+      res.status(400).json(
+        new SwarmError('INVALID_INPUT', err instanceof Error ? err.message : String(err)).toEnvelope(),
+      );
+    }
+  });
+
+  router.post('/v1/onboarding/invite-card', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let agent: AgentContext;
+    try {
+      agent = authenticateBearerHeader(db, req.headers.authorization);
+    } catch (err) {
+      const swErr = err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', 'Authentication failed');
+      res.status(401).json(swErr.toEnvelope());
+      return;
+    }
+
+    try {
+      const minted = mintScopedTeammateInvite(db, agent, req.body, { apiUrl });
+      res.status(201).json(minted);
+    } catch (err) {
+      if (err instanceof SwarmError) {
+        const status = err.code === 'UNAUTHORIZED' ? 401 : err.code === 'NOT_FOUND' ? 404 : 400;
+        res.status(status).json(err.toEnvelope());
+        return;
+      }
+      res.status(400).json(
+        new SwarmError('INVALID_INPUT', err instanceof Error ? err.message : String(err)).toEnvelope(),
+      );
+    }
+  });
+
+  router.get('/new', (req, res) => {
+    setHtmlHeaders(res);
+    const activeTab: 'repo' | 'lean' = req.query.mode === 'lean' ? 'lean' : 'repo';
+    res.status(200).send(
+      renderUnifiedWorkspaceWizardHtml({
+        baseUrl,
+        activeTab,
+        pinnedLeanVersion: pinned.environment_version,
+        pinnedLeanLockHash: pinned.environment_lock_hash,
+      }),
+    );
+  });
+
+  router.post('/new', (req, res) => {
+    setHtmlHeaders(res);
+    const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+    const mode: 'repo' | 'lean' = rawBody.mode === 'lean' ? 'lean' : 'repo';
+    const formValues: Record<string, string> = {};
+    for (const key of [
+      'title',
+      'slug',
+      'github_repo',
+      'environment_version',
+      'test_command',
+      'protected_paths',
+      'task_title',
+      'task_summary',
+      'acceptance_test_path',
+      'acceptance_test_content',
+      'lean_source',
+    ]) {
+      if (typeof rawBody[key] === 'string') formValues[key] = rawBody[key];
+    }
+
+    let agent: AgentContext;
+    try {
+      if (req.headers.authorization?.startsWith('Bearer ')) {
+        agent = authenticateBearerHeader(db, req.headers.authorization);
+      } else if (typeof rawBody.api_key === 'string' && rawBody.api_key.trim()) {
+        agent = authenticateApiKey(db, rawBody.api_key.trim());
+      } else {
+        throw new SwarmError('UNAUTHORIZED', 'Missing API key. Mint a free sandbox token at /start first.');
+      }
+    } catch (err) {
+      res.status(401).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: mode,
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          errorMessage: err instanceof Error ? err.message : 'Authentication failed',
+          formValues,
+        }),
+      );
+      return;
+    }
+
+    const ip = extractClientIp(req);
+
+    if (mode === 'lean') {
+      const gate = leanLimiter.check(agent.operatorId, ip);
+      if (!gate.allowed) {
+        res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+        res.status(429).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'lean',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+            formValues,
+          }),
+        );
+        return;
+      }
+      try {
+        const createdLean = createSelfServeLeanWorkspace(
+          db,
+          git,
+          agent,
+          {
+            title: formValues.title ?? '',
+            lean_source: formValues.lean_source ?? '',
+            ...(formValues.slug?.trim() ? { slug: formValues.slug.trim() } : {}),
+          },
+          { baseUrl, apiUrl, envDir: opts?.envDir },
+        );
+        leanLimiter.record(agent.operatorId, ip);
+        res.status(201).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'lean',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            createdLean,
+          }),
+        );
+      } catch (err) {
+        const isStageA = Boolean(err instanceof SwarmError && (err.details as any)?.stage_a);
+        res.status(isStageA ? 422 : 400).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'lean',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            errorMessage: err instanceof Error ? err.message : String(err),
+            formValues,
+          }),
+        );
+      }
+      return;
+    }
+
+    const gate = repoLimiter.check(agent.operatorId, ip);
+    if (!gate.allowed) {
+      res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+      res.status(429).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: 'repo',
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+          formValues,
+        }),
+      );
+      return;
+    }
+
+    try {
+      const protectedPaths = (formValues.protected_paths ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const createdRepo = createSelfServeRepoWorkspace(
+        db,
+        git,
+        agent,
+        {
+          title: formValues.title ?? '',
+          ...(formValues.slug?.trim() ? { slug: formValues.slug.trim() } : {}),
+          github_repo: formValues.github_repo ?? '',
+          github_token: typeof rawBody.github_token === 'string' ? rawBody.github_token : '',
+          environment_version: formValues.environment_version?.trim() || 'node:22-ts:5.8',
+          ...(formValues.test_command?.trim() ? { test_command: formValues.test_command.trim() } : {}),
+          protected_paths: protectedPaths,
+          task_title: formValues.task_title?.trim() || 'Initial Implementation Task',
+          task_summary:
+            formValues.task_summary?.trim() ||
+            'Implement the specification and pass all frozen repository tests.',
+          ...(formValues.acceptance_test_path?.trim()
+            ? { acceptance_test_path: formValues.acceptance_test_path.trim() }
+            : {}),
+          ...(formValues.acceptance_test_content?.trim()
+            ? { acceptance_test_content: formValues.acceptance_test_content }
+            : {}),
+        },
+        { baseUrl, apiUrl },
+      );
+      repoLimiter.record(agent.operatorId, ip);
+      res.status(201).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: 'repo',
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          createdRepo,
+        }),
+      );
+    } catch (err) {
+      res.status(400).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: 'repo',
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          formValues,
+        }),
+      );
+    }
+  });
+
+  router.post('/new/invite', (req, res) => {
+    setHtmlHeaders(res);
+    const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+    const formValues = {
+      workspace_id: typeof rawBody.workspace_id === 'string' ? rawBody.workspace_id : '',
+      teammate_handle: typeof rawBody.teammate_handle === 'string' ? rawBody.teammate_handle : '',
+    };
+
+    let agent: AgentContext;
+    try {
+      if (req.headers.authorization?.startsWith('Bearer ')) {
+        agent = authenticateBearerHeader(db, req.headers.authorization);
+      } else if (typeof rawBody.api_key === 'string' && rawBody.api_key.trim()) {
+        agent = authenticateApiKey(db, rawBody.api_key.trim());
+      } else {
+        throw new SwarmError('UNAUTHORIZED', 'Missing owner API key.');
+      }
+    } catch (err) {
+      res.status(401).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: 'repo',
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          errorMessage: err instanceof Error ? err.message : 'Authentication failed',
+          formValues,
+        }),
+      );
+      return;
+    }
+
+    try {
+      const mintedInvite = mintScopedTeammateInvite(
+        db,
+        agent,
+        {
+          workspace_id: formValues.workspace_id,
+          teammate_handle: formValues.teammate_handle,
+          role: typeof rawBody.role === 'string' ? rawBody.role : 'contributor',
+        },
+        { apiUrl },
+      );
+      res.status(201).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: 'repo',
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          mintedInvite,
+        }),
+      );
+    } catch (err) {
+      const status = err instanceof SwarmError && err.code === 'UNAUTHORIZED' ? 401 : 400;
+      res.status(status).send(
+        renderUnifiedWorkspaceWizardHtml({
+          baseUrl,
+          activeTab: 'repo',
+          pinnedLeanVersion: pinned.environment_version,
+          pinnedLeanLockHash: pinned.environment_lock_hash,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          formValues,
+        }),
+      );
+    }
+  });
+
+  return router;
+}

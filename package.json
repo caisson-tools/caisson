@@ -55,6 +55,7 @@
     "migrations_pg/",
     "packs/",
     "public/",
+    "templates/",
     "README.md"
   ]
 }

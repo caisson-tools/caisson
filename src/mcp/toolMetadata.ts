@@ -36,7 +36,7 @@ export const MCP_TOOL_METADATA: Record<SwarmToolDefinitionMeta['name'], SwarmToo
     name: 'read_graph',
     title: 'Read Workspace Problem DAG',
     description:
-      'Fetch a compact, context-window-optimized slice of a Workspace Problem DAG: open subgoals, dependency edges, active claim leases, pinned environment_lock_hash, git_head_sha, merge_target, and recent dead-end summaries. CALL THIS BEFORE claim_node to see which nodes are open, whether upstream FormalizationAudit nodes are verified, and which files/commits exist on main. Keep include_payloads=false (default) for orientation; fetch single node specs via claim_node or targeted filters to save context tokens. Do NOT use this for cross-workspace keyword search (use query_cache instead).',
+      'Fetch a compact, context-window-optimized slice of a Workspace Problem DAG: open subgoals, dependency edges, active claim leases, pinned environment_lock_hash, git_head_sha, merge_target, and recent dead-end summaries. CALL THIS BEFORE claim_node to see which nodes are open, whether upstream FormalizationAudit nodes are verified, and which files/commits exist on main. Supports lightweight verification polling via filter.run_id and zero-clone repo inspection via filter.include_files / filter.file_paths (or MCP Resources caisson://workspaces, caisson://w/{slug}/files/{+path}, caisson://runs/{runId}). Keep include_payloads=false (default) for orientation; fetch single node specs via claim_node or targeted filters to save context tokens. Do NOT use this for cross-workspace keyword search (use query_cache instead).',
     annotations: {
       title: 'Read Workspace Problem DAG',
       readOnlyHint: true,

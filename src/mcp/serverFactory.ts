@@ -2,7 +2,7 @@
 // Shared MCP tool registration for Streamable HTTP and stdio transports.
 // Uses router-optimized descriptions and ToolAnnotations from Workstream C (Doc 07).
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ZodRawShape } from 'zod';
 import type { AgentContext } from '../auth/agentAuth.js';
 import type { SwarmToolHandlers } from './handlers.js';
@@ -120,6 +120,80 @@ export function createScopedMcpServer(handlers: SwarmToolHandlers, agent: AgentC
     MCP_TOOL_METADATA.log_dead_end,
     LogDeadEndInput.shape,
     wrapTool((a) => handlers.logDeadEnd(a, agent)),
+  );
+
+  // L3-3: Read-only MCP Resources (zero tool bloat beyond the 5 universal verbs)
+  // 1. Static resource: caisson://workspaces (public + caller-authorized private workspaces)
+  server.registerResource(
+    'workspaces',
+    'caisson://workspaces',
+    {
+      title: 'Accessible Caisson Workspaces',
+      description:
+        'Read-only JSON index of public Caisson workspaces (plus private workspaces you belong to) with node counts, git_head_sha, and environment locks.',
+      mimeType: 'application/json',
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(handlers.listAccessibleWorkspaces(agent), null, 2),
+        },
+      ],
+    }),
+  );
+
+  // 2. Template resource: caisson://w/{slug}/files/{+path} (zero-clone file reads at git_head_sha)
+  //    Uses RFC 6570 `{+path}` so nested paths like `src/slugDeduper.ts` match cleanly.
+  server.registerResource(
+    'workspace-file',
+    new ResourceTemplate('caisson://w/{slug}/files/{+path}', { list: undefined }),
+    {
+      title: 'Workspace Repository File at HEAD',
+      description:
+        'Read-only file contents at workspace git_head_sha for zero-clone contributors (strict privacy airlock and path-traversal protection).',
+      mimeType: 'text/plain',
+    },
+    async (uri, variables) => {
+      const slug = Array.isArray(variables.slug) ? variables.slug[0] : String(variables.slug ?? '');
+      const relPath = Array.isArray(variables.path) ? variables.path.join('/') : String(variables.path ?? '');
+      const file = handlers.readWorkspaceFileResource(slug, relPath, agent);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: file.mime_type,
+            text: file.content,
+          },
+        ],
+      };
+    },
+  );
+
+  // 3. Template resource: caisson://runs/{runId} (lightweight verification run polling)
+  server.registerResource(
+    'verification-run',
+    new ResourceTemplate('caisson://runs/{runId}', { list: undefined }),
+    {
+      title: 'Verification Run Status & Verdict',
+      description:
+        'Read-only JSON status, verifier_result, and promoted artifact_id for a single verification run (strict privacy airlock).',
+      mimeType: 'application/json',
+    },
+    async (uri, variables) => {
+      const runId = Array.isArray(variables.runId) ? variables.runId[0] : String(variables.runId ?? '');
+      const run = handlers.getVerificationRun(runId, agent);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(run, null, 2),
+          },
+        ],
+      };
+    },
   );
 
   return server;

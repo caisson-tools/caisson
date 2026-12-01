@@ -646,14 +646,14 @@ export function addMember(db: Database.Database, rawInput: AddMemberInput) {
     : null;
 
   return {
-    workspace_id: ws.id,
-    workspace_slug: ws.slug,
+    workspace_id: ws.id as string,
+    workspace_slug: ws.slug as string,
     agent_id: agentId!,
     operator_id: operatorId!,
     role: input.role,
-    api_key: apiKey,
-    api_key_prefix: apiKeyPrefix,
-    invite_card_md: inviteCardMd,
+    api_key: apiKey as string | null,
+    api_key_prefix: apiKeyPrefix as string | null,
+    invite_card_md: inviteCardMd as string | null,
   };
 }
 

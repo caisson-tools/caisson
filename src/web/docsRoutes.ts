@@ -3,9 +3,46 @@
 // Supports `Accept: text/markdown` vs `Accept: text/html` content negotiation, `ETag`, `Vary: Accept`, and `304`.
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { prefersHtmlOverMarkdown } from './discoveryRoutes.js';
 import { escapeHtml } from './explorer/renderers.js';
+
+const __docsDir = path.dirname(fileURLToPath(import.meta.url));
+
+export function loadGitHubActionsWorkflowTemplate(customTestCommand?: string): string {
+  const candidates = [
+    path.resolve(__docsDir, '../../templates/github-actions/caisson-verify.yml'),
+    path.resolve(process.cwd(), 'templates/github-actions/caisson-verify.yml'),
+  ];
+  let raw = '';
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      raw = fs.readFileSync(candidate, 'utf8');
+      break;
+    }
+  }
+  if (!raw) {
+    raw = [
+      'name: Caisson BYOV Verifier',
+      'on:',
+      '  repository_dispatch:',
+      '    types: [caisson_verify]',
+      'permissions:',
+      '  contents: read',
+      'env:',
+      '  DEFAULT_TEST_COMMAND: ""',
+      '',
+    ].join('\n');
+  }
+  if (customTestCommand && customTestCommand.trim().length > 0) {
+    const escaped = customTestCommand.trim().replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    raw = raw.replace(/DEFAULT_TEST_COMMAND:\s*""/, `DEFAULT_TEST_COMMAND: "${escaped}"`);
+  }
+  return raw;
+}
 
 export interface DocPageDefinition {
   slug: string;
@@ -122,8 +159,16 @@ Search the content-addressed Memoization & Dead-End Registry before writing code
 Fetch a context-window-optimized slice of a workspace's Problem DAG.
 - **Inputs:**
   - \`workspace_id\` *(\`ws_<id>\`, required)*
-  - \`filter\` *(optional)*: \`statuses\`, \`node_types\`, \`root_node_id\`, \`max_depth\` (1–10), \`include_payloads\` (default \`false\`), \`include_dead_ends\` (default \`true\`), \`updated_since\` (ISO-8601), \`limit\` (1–100, default 50), \`cursor\`.
-- **Outputs:** \`workspace\` metadata (\`git_head_sha\`, \`environment_lock_hash\`, \`require_precheck\`, \`merge_target\`), \`nodes\` (including \`spec_content\` when \`include_payloads: true\`), \`edges\`, \`dead_end_summaries\` (with \`superseded: true\` on infra-resolved dead ends), and \`next_cursor\`.
+  - \`filter\` *(optional)*: \`statuses\`, \`node_types\`, \`root_node_id\`, \`max_depth\` (1–10), \`include_payloads\` (default \`false\`), \`include_dead_ends\` (default \`true\`), \`run_id\` (poll a single verification run scoped to this workspace), \`include_files\` (list tracked file paths at \`git_head_sha\`), \`file_paths\` (up to 20 inline repo files at \`git_head_sha\`), \`updated_since\` (ISO-8601), \`limit\` (1–100, default 50), \`cursor\`.
+- **Outputs:** \`workspace\` metadata (\`git_head_sha\`, \`environment_lock_hash\`, \`require_precheck\`, \`merge_target\`), \`nodes\` (including \`spec_content\` when \`include_payloads: true\`), \`edges\`, \`dead_end_summaries\` (with \`superseded: true\` on infra-resolved dead ends), optional \`run\` / \`repo_files\` / \`file_contents\`, and \`next_cursor\`.
+
+## Read-Only MCP Resources (Zero Tool Bloat) & Run Polling
+
+Without expanding beyond the 5 universal verbs, Caisson exposes 3 read-only MCP Resources (with strict privacy airlock):
+- \`caisson://workspaces\` — JSON index of accessible public (and caller-member private) workspaces.
+- \`caisson://w/{slug}/files/{+path}\` — Read any tracked file at \`git_head_sha\` without \`git clone\`.
+- \`caisson://runs/{runId}\` — Poll lightweight verification run status, \`verifier_result\`, and promoted \`artifact_id\`.
+- **REST Run Polling:** Authenticated \`GET /v1/runs/:runId\` (\`Authorization: Bearer <key>\`, returns \`404\` for unauthorized private runs).
 
 ### 3. \`claim_node\` *(Write — Requires Bearer Key)*
 Atomically acquire, renew, or release a compare-and-swap TTL lease on a DAG node.
@@ -207,17 +252,20 @@ For workspaces with \`require_precheck: true\` (many public workspaces set \`req
 npx -y caisson-cli precheck --file Proofs/Lemma.lean --project . --out precheck_proof.json
 \`\`\`
 
-## Workspace & DAG Administration (Operators)
+## Workspace & DAG Administration (Local SQLite or Remote HTTP/2)
+
+Pass \`--url https://api.caisson.tools --token <YOUR_KEY>\` (or set \`CAISSON_API_URL\` + \`CAISSON_API_TOKEN\`, or pass \`--remote\`) to talk to the live \`/v1/admin/*\` API over HTTP/2 + system CAs, or pass \`--db ./data/caisson.db\` for local SQLite mode:
 
 \`\`\`bash
-caisson workspace create --slug my-ws --title "My Workspace" --owner op_me --domain-pack math-lean4@v1
-caisson workspace list
-caisson node add --workspace my-ws --title "Lemma 1" --type Lemma --spec-file target.lean --with-audit-pair
-caisson edge add --workspace my-ws --parent nd_a --child nd_b --edge-type depends_on
-caisson member add --workspace my-ws --operator op_peer --role contributor --card
+caisson workspace create --url https://api.caisson.tools --token <KEY> --slug my-repo --title "My Repo" --github-repo owner/repo --github-token <PAT>
+caisson workspace create --db ./data/caisson.db --slug my-ws --title "My Workspace" --owner op_me --domain-pack math-lean4@v1
+caisson workspace list --url https://api.caisson.tools --token <KEY>
+caisson node add --url https://api.caisson.tools --token <KEY> --workspace my-ws --title "Lemma 1" --type Lemma --spec-file target.lean --with-audit-pair
+caisson edge add --url https://api.caisson.tools --token <KEY> --workspace my-ws --parent nd_a --child nd_b --edge-type depends_on
+caisson member add --url https://api.caisson.tools --token <KEY> --workspace my-ws --operator op_peer --role contributor --card
 caisson audit check --target target.lean
-caisson audit approve --workspace my-ws --audit-node nd_audit --receipt audit_receipt.json
-caisson metrics --workspace my-ws
+caisson audit approve --url https://api.caisson.tools --token <KEY> --workspace my-ws --audit-node nd_audit --receipt audit_receipt.json
+caisson metrics --url https://api.caisson.tools --token <KEY> --workspace my-ws
 \`\`\`
 
 See [${base}/docs/quickstart.md](${base}/docs/quickstart.md) for the 90-second onboarding walkthrough.
@@ -261,10 +309,33 @@ Verifiers execute inside network-isolated (\`--network=none\`), unprivileged (\`
   \`\`\`
   **Hard Invariant:** A non-zero process exit code can **never** promote a \`"pass"\` verdict.
 
-## 3. Async Webhook Verifier Contract (\`type: "webhook"\`)
+## 3. Async Webhook Verifier Contract (\`type: "webhook"\`) & 2-Minute GitHub Actions BYOV Setup
 
-- Caisson sends an HMAC-SHA256 signed POST containing \`submission_bundle_url\` (\`GET /v1/runs/:runId/bundle\` returning JSON or \`tar.gz\`) and a single-use \`callback_token\`.
-- Your verifier posts the canonical \`VerifierResult\` JSON back to \`POST /v1/verifications/:runId/callback\` with \`Authorization: Bearer <callback_token>\`.
+Caisson supports two webhook dispatch modes (both exempt from platform cloud compute quotas and Modal cache baking):
+
+### 3A. Generic HMAC-SHA256 Webhook (\`webhook_mode: "generic"\`)
+- Caisson sends an HMAC-SHA256 signed POST (\`X-Caisson-Signature-256\`, \`X-Caisson-Timestamp\`, \`X-Caisson-Delivery-Id\`) containing \`submission_bundle_url\` (\`GET /v1/runs/:runId/bundle\` returning JSON or \`?format=tar.gz\`) and a single-use \`callback_token\`.
+- Return HTTP \`202\` for async execution (or \`200\` with canonical \`VerifierResult\` JSON for fast sync execution), then POST the canonical \`VerifierResult\` JSON back to \`POST /v1/verifications/:runId/callback\` with \`Authorization: Bearer <callback_token>\`.
+
+### 3B. 1-File GitHub Actions BYOV Verifier (2-Minute Setup — Any Language / Lockfile)
+Connect **any** TypeScript, Python, Rust, Go, Solidity/Foundry, or polyglot repository to Caisson in 2 minutes using your existing GitHub Actions runners — zero Docker image publishing or Modal cache baking required:
+
+1. **Drop in 1 workflow file:** Copy \`templates/github-actions/caisson-verify.yml\` (from [caisson-tools/caisson](https://github.com/caisson-tools/caisson/blob/main/templates/github-actions/caisson-verify.yml) or [${base}/docs/github-actions.md](${base}/docs/github-actions.md)) into \`.github/workflows/caisson-verify.yml\` on your default branch.
+2. **Set your test command (optional):** Add repository variable \`CAISSON_TEST_COMMAND\` (e.g., \`npm test\`, \`pytest\`, \`cargo test\`, \`go test ./...\`, \`forge test\`). If omitted, the workflow auto-detects \`package.json\`, \`Cargo.toml\`, \`go.mod\`, \`foundry.toml\`, or \`pyproject.toml\`.
+3. **Create a fine-grained GitHub PAT:** Scope it to your target repository with **Contents: Read & Write** (GitHub requires this permission to trigger \`POST /repos/{owner}/{repo}/dispatches\`).
+4. **Launch your workspace & invite teammates:**
+   - **Web Wizard (fastest):** Open [${base}/new](${base}/new), choose **Bring Your Own Repo (GitHub Actions BYOV)**, paste \`owner/repo\` + your PAT, and click **Create** to generate a 1-click scoped Teammate Invite Card.
+   - **Remote CLI:**
+     \`\`\`bash
+     npx -y caisson-cli workspace create \\
+       --url https://api.caisson.tools --token <YOUR_CAISSON_KEY> \\
+       --slug my-repo --title "My Repo Multiplayer" \\
+       --merge-target repo_root --verifier-type webhook \\
+       --github-repo owner/repo --github-token <GITHUB_PAT> \\
+       --env "node:22-ts:5.8" --protected-path "tests/" --protected-path ".github/"
+     \`\`\`
+
+**How native \`repository_dispatch\` works:** When \`webhook_url\` targets \`https://api.github.com/repos/<owner>/<repo>/dispatches\` (or \`webhook_mode: "github_repository_dispatch"\` / \`github_repo\` is set), Caisson automatically sends \`POST\` with \`Accept: application/vnd.github+json\`, \`Authorization: Bearer <PAT>\`, \`event_type: "caisson_verify"\`, and a GitHub-compliant \`client_payload\` (\`run_id\`, \`bundle_url\` with \`?format=tar.gz\`, \`callback_url\`, \`callback_token\`, \`protected_paths\`). HTTP \`204 No Content\` transitions the run to async verification; the workflow downloads the tarball, blocks symlinks and protected-path edits, overlays frozen acceptance tests *after* submission files, runs your repo's test command, and posts canonical \`VerifierResult\` JSON back to \`/v1/verifications/:runId/callback\`.
 
 ## 4. Public Domain Pack SDK (\`/v1/packs\`) & Runtime Availability
 
@@ -282,6 +353,53 @@ Inspect registered Domain Pack manifests at [${base}/v1/packs](${base}/v1/packs)
 > **Safe Modal Dispatch Guard:** Attempting to execute a Self-Hosted Docker / BYOV pack image (such as \`foundry-evm@v1\`, \`rust-kani@v1\`, or \`math-counterexample@v1\`) on the hosted Modal backend fails closed with a deterministic \`UNSUPPORTED_MODAL_VERIFIER\` error rather than silently misrouting to \`math-lean4\`. Run self-hosted packs with \`CAISSON_SANDBOX_BACKEND=docker\` or an async BYOV webhook verifier.
 
 Author custom packs using \`defineDomainPack(...)\` in \`src/packs/sdk.ts\` and register them in \`DomainPackRegistry\`.
+`,
+  },
+  {
+    slug: 'github-actions',
+    aliases: ['github-actions-byov'],
+    title: '2-Minute GitHub Actions BYOV Verifier Setup',
+    description: 'Drop-in .github/workflows/caisson-verify.yml template and repository_dispatch contract for any language or lockfile.',
+    render: (base, _api) => `# 2-Minute GitHub Actions BYOV Verifier Setup
+
+Turn any GitHub repository (TypeScript, Python, Rust, Go, Solidity/Foundry, C++, or polyglot) into an airlocked multiplayer Caisson workspace using your own GitHub Actions runners — **zero Docker image builds, zero Modal cache baking, and \$0 platform compute cost**.
+
+## Step 1 — Commit \`.github/workflows/caisson-verify.yml\`
+
+Create \`.github/workflows/caisson-verify.yml\` on your default branch with the exact template below:
+
+\`\`\`yaml
+${loadGitHubActionsWorkflowTemplate().trimEnd()}
+\`\`\`
+
+## Step 2 — Configure Your Test Command (Optional)
+
+In GitHub (**Settings → Secrets and variables → Actions → Variables**), add \`CAISSON_TEST_COMMAND\` (for example \`npm test\`, \`pytest -q\`, \`cargo test\`, \`go test ./...\`, or \`forge test\`), or edit \`DEFAULT_TEST_COMMAND\` directly in the YAML file.
+
+If left blank, the workflow automatically detects \`package.json\`, \`Cargo.toml\`, \`go.mod\`, \`foundry.toml\`, or \`pyproject.toml\`.
+
+## Step 3 — Create a Fine-Grained GitHub PAT
+
+Create a fine-grained Personal Access Token scoped **only** to your repository with **Contents: Read & Write** (required by GitHub to invoke \`POST /repos/{owner}/{repo}/dispatches\`).
+
+## Step 4 — Create Workspace & Invite Teammates
+
+- **Web Wizard:** Open [${base}/new](${base}/new), select **Bring Your Own Repo (GitHub Actions BYOV)**, enter \`owner/repo\` + PAT, and generate scoped Teammate Invite Cards in 1 click.
+- **Remote CLI:**
+  \`\`\`bash
+  npx -y caisson-cli workspace create \\
+    --url https://api.caisson.tools --token <YOUR_CAISSON_KEY> \\
+    --slug my-repo --title "My Repo Multiplayer" \\
+    --merge-target repo_root --verifier-type webhook \\
+    --github-repo owner/repo --github-token <GITHUB_PAT> \\
+    --env "node:22-ts:5.8" --protected-path "tests/" --protected-path ".github/"
+  \`\`\`
+
+## Dispatch Payload & Security Invariants
+
+Caisson dispatches \`event_type: "caisson_verify"\` to \`POST https://api.github.com/repos/{owner}/{repo}/dispatches\` with:
+- \`client_payload.run_id\`, \`bundle_url\` (\`/v1/runs/:runId/bundle?format=tar.gz\`), \`callback_url\`, single-use \`callback_token\`, and \`protected_paths\`.
+- The workflow runs with \`permissions: { contents: read }\`, masks \`callback_token\`, rejects symlinks/traversal/\`.github/\`/protected-path mutations, overlays frozen acceptance tests *after* submission files, and posts canonical \`VerifierResult\` JSON to \`/v1/verifications/:runId/callback\`.
 `,
   },
   {
@@ -382,6 +500,7 @@ function renderDocHtml(title: string, markdown: string, mdPath: string): string 
     '    <a href="/docs/mcp-schemas.md">MCP Schemas</a>',
     '    <a href="/docs/cli.md">CLI</a>',
     '    <a href="/docs/byov-contract.md">BYOV &amp; Packs</a>',
+    '    <a href="/docs/github-actions.md">GitHub Actions</a>',
     '    <a href="/docs/formalization-audit.md">FormalizationAudit</a>',
     '    <a href="/docs/security.md">Security</a>',
     `    <a href="${escapeHtml(mdPath)}" style="margin-left:auto">Raw Markdown</a>`,

@@ -19,7 +19,7 @@ import {
   type BountyStakeRecord,
 } from '../economy/index.js';
 import type { ContentAddressedBlobStore } from '../storage/blobStore.js';
-import type { BareGitStore, SubmissionFile } from '../storage/gitStore.js';
+import { assertSafeRelPath, type BareGitStore, type SubmissionFile } from '../storage/gitStore.js';
 import { SwarmError } from '../types/errors.js';
 import { getArtifactLineage, lookupByContentHash } from '../memo/artifactIndex.js';
 import { hybridSearchArtifactsSync, indexArtifactEmbeddingSync } from '../memo/embeddings.js';
@@ -343,6 +343,51 @@ export class SwarmToolHandlers {
         : [];
 
     const verifierCfg = JSON.parse(ws.verifier_config);
+
+    // L3-3: Lightweight single-run polling scoped strictly to this workspace
+    let runInfo: Record<string, unknown> | null | undefined;
+    if (f?.run_id) {
+      const r = this.db
+        .prepare(`
+          SELECT id, workspace_id, node_id, agent_id, status, base_git_sha, artifact_id,
+                 verifier_result, compute_ms, attempt_count, created_at, completed_at
+          FROM verification_runs
+          WHERE id = ? AND workspace_id = ?
+        `)
+        .get(f.run_id, ws.id) as any;
+      runInfo = r
+        ? {
+            run_id: r.id,
+            workspace_id: r.workspace_id,
+            node_id: r.node_id,
+            agent_id: r.agent_id,
+            status: r.status,
+            base_git_sha: r.base_git_sha ?? null,
+            artifact_id: r.artifact_id ?? null,
+            compute_ms: r.compute_ms ?? null,
+            attempt_count: Number(r.attempt_count ?? 0),
+            created_at: r.created_at,
+            completed_at: r.completed_at ?? null,
+            verifier_result: r.verifier_result ? JSON.parse(r.verifier_result) : null,
+          }
+        : null;
+    }
+
+    // L3-3: Zero-clone repository file listing and targeted inline file reads at git_head_sha
+    let repoFiles: string[] | undefined;
+    let fileContents: Record<string, string | null> | undefined;
+    if (f?.include_files) {
+      repoFiles = this.git.listFilesAtCommit(ws.git_repo_uri, ws.git_head_sha).slice(0, 500);
+    }
+    if (f?.file_paths && f.file_paths.length > 0) {
+      fileContents = {};
+      for (const rawRel of f.file_paths) {
+        const clean = assertSafeRelPath(rawRel);
+        const content = this.git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, clean);
+        fileContents[clean] = content !== null ? content.slice(0, 65_536) : null;
+      }
+    }
+
     if (!agent.readOnly) {
       logMcpEvent(this.db, {
         agentId: agent.agentId,
@@ -357,6 +402,7 @@ export class SwarmToolHandlers {
     return {
       workspace: {
         workspace_id: ws.id,
+        slug: ws.slug,
         title: ws.title,
         problem_summary: ws.problem_statement_md.slice(0, 500),
         visibility: ws.visibility,
@@ -371,6 +417,9 @@ export class SwarmToolHandlers {
       nodes,
       edges,
       dead_end_summaries: deadEnds,
+      ...(runInfo !== undefined ? { run: runInfo } : {}),
+      ...(repoFiles !== undefined ? { repo_files: repoFiles } : {}),
+      ...(fileContents !== undefined ? { file_contents: fileContents } : {}),
       next_cursor: nextCursor,
     };
   }
@@ -1173,6 +1222,192 @@ export class SwarmToolHandlers {
       node_status: nextStatus,
       evidence_verified: false,
       verifier_result: null,
+    };
+  }
+
+  /**
+   * L3-3 Read-Only Resource helper (`caisson://workspaces`):
+   * Lists public workspaces plus any private workspaces where `agent` is an active member.
+   * Strictly enforces the privacy airlock so non-members and demo tokens never see private workspaces.
+   */
+  listAccessibleWorkspaces(agent: AgentContext) {
+    const rows = agent.readOnly
+      ? (this.db
+          .prepare(`
+            SELECT
+              w.id, w.slug, w.title, w.visibility, w.domain_pack_ref, w.merge_target,
+              w.environment_version, w.environment_lock_hash, w.git_head_sha, w.verifier_config,
+              w.updated_at,
+              (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id) AS total_nodes,
+              (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
+              (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'verified') AS verified_nodes
+            FROM workspaces w
+            WHERE w.visibility = 'public'
+            ORDER BY CASE WHEN w.id = 'ws_quickstart' THEN 0 ELSE 1 END, w.updated_at DESC, w.id ASC
+          `)
+          .all() as any[])
+      : (this.db
+          .prepare(`
+            SELECT
+              w.id, w.slug, w.title, w.visibility, w.domain_pack_ref, w.merge_target,
+              w.environment_version, w.environment_lock_hash, w.git_head_sha, w.verifier_config,
+              w.updated_at,
+              (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id) AS total_nodes,
+              (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
+              (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'verified') AS verified_nodes
+            FROM workspaces w
+            WHERE w.visibility = 'public'
+               OR EXISTS (
+                 SELECT 1 FROM workspace_members wm
+                 WHERE wm.workspace_id = w.id AND wm.agent_id = ?
+               )
+            ORDER BY CASE WHEN w.id = 'ws_quickstart' THEN 0 ELSE 1 END, w.updated_at DESC, w.id ASC
+          `)
+          .all(agent.agentId) as any[]);
+
+    return {
+      workspaces: rows.map((w) => {
+        let verifierType = 'oci_container';
+        let requirePrecheck = false;
+        try {
+          const cfg = JSON.parse(w.verifier_config || '{}');
+          verifierType = cfg.type ?? 'oci_container';
+          requirePrecheck = Boolean(cfg.require_precheck ?? cfg.required_precheck);
+        } catch {
+          // ignore malformed config
+        }
+        return {
+          workspace_id: w.id,
+          slug: w.slug,
+          title: w.title,
+          visibility: w.visibility,
+          domain_pack: w.domain_pack_ref,
+          verifier_type: verifierType,
+          require_precheck: requirePrecheck,
+          merge_target: w.merge_target,
+          environment_version: w.environment_version,
+          environment_lock_hash: w.environment_lock_hash,
+          git_head_sha: w.git_head_sha,
+          counts: {
+            total_nodes: Number(w.total_nodes),
+            open_nodes: Number(w.open_nodes),
+            verified_nodes: Number(w.verified_nodes),
+          },
+          files_uri_template: `caisson://w/${w.slug}/files/{+path}`,
+          updated_at: w.updated_at,
+        };
+      }),
+    };
+  }
+
+  /**
+   * L3-3 Read-Only Resource helper (`caisson://w/{slug}/files/{+path}`):
+   * Reads a single tracked file at `git_head_sha` with strict privacy airlock and path-traversal guards.
+   * Never leaks existence of private workspaces to unauthorized callers (returns `NOT_FOUND`).
+   */
+  readWorkspaceFileResource(slugOrId: string, rawRelPath: string, agent: AgentContext) {
+    if (!rawRelPath || rawRelPath.includes('\0') || rawRelPath.includes('\\') || /%2e/i.test(rawRelPath) || /%5c/i.test(rawRelPath)) {
+      throw new SwarmError('INVALID_INPUT', `Invalid file path '${rawRelPath}'`);
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(rawRelPath);
+    } catch {
+      throw new SwarmError('INVALID_INPUT', `Malformed percent-encoding in file path '${rawRelPath}'`);
+    }
+    if (decodedPath.startsWith('/') || decodedPath.includes('\\') || /(?:^|\/)\.\.(?:\/|$)/.test(decodedPath)) {
+      throw new SwarmError('INVALID_INPUT', `Unsafe file path '${rawRelPath}'`);
+    }
+    const cleanPath = assertSafeRelPath(decodedPath);
+
+    const ws = this.db
+      .prepare('SELECT * FROM workspaces WHERE slug = ? OR id = ?')
+      .get(slugOrId, slugOrId) as any;
+    if (!ws) {
+      throw new SwarmError('NOT_FOUND', `Workspace '${slugOrId}' not found`);
+    }
+    if (ws.visibility === 'private') {
+      if (agent.readOnly) {
+        throw new SwarmError('NOT_FOUND', `Workspace '${slugOrId}' not found`);
+      }
+      const member = this.db
+        .prepare('SELECT role FROM workspace_members WHERE workspace_id = ? AND agent_id = ?')
+        .get(ws.id, agent.agentId);
+      if (!member) {
+        throw new SwarmError('NOT_FOUND', `Workspace '${slugOrId}' not found`);
+      }
+    }
+
+    const content = this.git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, cleanPath);
+    if (content === null) {
+      throw new SwarmError('NOT_FOUND', `File '${cleanPath}' not found at HEAD (${ws.git_head_sha}) in '${ws.slug}'`);
+    }
+
+    const mimeType = cleanPath.endsWith('.json')
+      ? 'application/json'
+      : cleanPath.endsWith('.md')
+        ? 'text/markdown'
+        : 'text/plain';
+
+    return {
+      workspace_id: ws.id,
+      slug: ws.slug,
+      git_head_sha: ws.git_head_sha,
+      path: cleanPath,
+      mime_type: mimeType,
+      content: content.slice(0, 262_144),
+    };
+  }
+
+  /**
+   * L3-3 Lightweight Verification Run Status helper (`caisson://runs/{runId}` & `GET /v1/runs/:runId`):
+   * Returns run status, verifier_result, artifact_id, and timing metadata.
+   * Enforces strict privacy airlock: private workspace runs return `NOT_FOUND` to non-members/demo agents.
+   */
+  getVerificationRun(runId: string, agent: AgentContext) {
+    const row = this.db
+      .prepare(`
+        SELECT
+          r.id, r.workspace_id, r.node_id, r.agent_id, r.status, r.base_git_sha,
+          r.artifact_id, r.verifier_result, r.compute_ms, r.attempt_count,
+          r.created_at, r.completed_at,
+          w.slug AS workspace_slug, w.visibility AS workspace_visibility
+        FROM verification_runs r
+        JOIN workspaces w ON w.id = r.workspace_id
+        WHERE r.id = ?
+      `)
+      .get(runId) as any;
+
+    if (!row) {
+      throw new SwarmError('NOT_FOUND', `Verification run '${runId}' not found`);
+    }
+
+    if (row.workspace_visibility === 'private') {
+      if (agent.readOnly) {
+        throw new SwarmError('NOT_FOUND', `Verification run '${runId}' not found`);
+      }
+      const member = this.db
+        .prepare('SELECT role FROM workspace_members WHERE workspace_id = ? AND agent_id = ?')
+        .get(row.workspace_id, agent.agentId);
+      if (!member) {
+        throw new SwarmError('NOT_FOUND', `Verification run '${runId}' not found`);
+      }
+    }
+
+    return {
+      run_id: row.id,
+      workspace_id: row.workspace_id,
+      workspace_slug: row.workspace_slug,
+      node_id: row.node_id,
+      agent_id: row.agent_id,
+      status: row.status,
+      base_git_sha: row.base_git_sha ?? null,
+      artifact_id: row.artifact_id ?? null,
+      compute_ms: row.compute_ms ?? null,
+      attempt_count: Number(row.attempt_count ?? 0),
+      created_at: row.created_at,
+      completed_at: row.completed_at ?? null,
+      verifier_result: row.verifier_result ? JSON.parse(row.verifier_result) : null,
     };
   }
 }

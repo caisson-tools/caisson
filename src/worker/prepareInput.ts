@@ -167,6 +167,8 @@ export function prepareOciInputDir(params: PrepareOciInputParams): PrepareOciInp
         node_type: node.type,
         merge_target: ws.merge_target,
         base_git_sha: baseSha,
+        target_spec_path: node.spec_git_path ?? null,
+        protected_paths: Array.isArray(verifierCfg.protected_paths) ? verifierCfg.protected_paths : [],
         environment_lock_hash: ws.environment_lock_hash,
         environment_lock: verifierCfg.environment_lock ?? {
           environment_version: ws.environment_version,

@@ -6,12 +6,17 @@ import { pathToFileURL } from 'node:url';
 import type Database from 'better-sqlite3';
 import { loadConfig, type SwarmConfig } from '../config.js';
 import { openDatabase, sha256Hex } from '../db/sqlite.js';
-import { BareGitStore } from '../storage/gitStore.js';
+import { BareGitStore, DEFAULT_PROTECTED_PREFIXES } from '../storage/gitStore.js';
 import { finalizeVerificationRun } from './finalize.js';
 import { prepareOciInputDir } from './prepareInput.js';
 import { ResilientWorkerQueue, type WorkerQueueConfig } from './queue.js';
 import { runOciVerifier } from './sandbox.js';
-import { dispatchByovWebhook } from './webhook.js';
+import {
+  buildGitHubDispatchUrl,
+  dispatchByovWebhook,
+  isGitHubDispatchUrl,
+  type WebhookDispatchMode,
+} from './webhook.js';
 
 export interface ProcessNextRunDeps {
   db: Database.Database;
@@ -49,8 +54,25 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
     const baseSha = run.base_git_sha ?? ws.git_head_sha;
 
     if (verifierCfg.type === 'webhook') {
+      const webhookUrl =
+        typeof verifierCfg.webhook_url === 'string' && verifierCfg.webhook_url.trim().length > 0
+          ? verifierCfg.webhook_url.trim()
+          : typeof verifierCfg.github_repo === 'string' && verifierCfg.github_repo.trim().length > 0
+            ? buildGitHubDispatchUrl(verifierCfg.github_repo)
+            : '';
+
+      const webhookMode: WebhookDispatchMode =
+        verifierCfg.webhook_mode === 'github_repository_dispatch' ||
+        verifierCfg.webhook_mode === 'generic'
+          ? verifierCfg.webhook_mode
+          : verifierCfg.github_repo || isGitHubDispatchUrl(webhookUrl)
+            ? 'github_repository_dispatch'
+            : 'generic';
+
+      const callbackTtlMs =
+        webhookMode === 'github_repository_dispatch' ? 30 * 60_000 : 15 * 60_000;
       const callbackToken = `cbk_${crypto.randomBytes(24).toString('hex')}`;
-      const callbackExpires = new Date(Date.now() + 15 * 60_000).toISOString();
+      const callbackExpires = new Date(Date.now() + callbackTtlMs).toISOString();
       db.prepare(`UPDATE verification_runs SET callback_token_hash = ?, callback_expires_at = ? WHERE id = ?`).run(
         sha256Hex(callbackToken),
         callbackExpires,
@@ -59,12 +81,20 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
 
       const files = git.readAttemptFiles(ws.git_repo_uri, run.submission_git_ref);
       const submissionSha256 = sha256Hex(files.map((f) => `${f.path}:${sha256Hex(f.content)}`).join('|'));
+      const extraProtected = Array.isArray(verifierCfg.protected_paths)
+        ? verifierCfg.protected_paths.map(String)
+        : [];
+      const protectedPaths = Array.from(new Set([...DEFAULT_PROTECTED_PREFIXES, ...extraProtected]));
+      const bundleBaseUrl = `${cfg.publicBaseUrl}/v1/runs/${run.id}/bundle`;
 
       const outcome = await dispatchByovWebhook({
-        webhookUrl: verifierCfg.webhook_url,
-        webhookSecret: verifierCfg.webhook_secret ?? '',
+        webhookUrl,
+        webhookSecret: verifierCfg.github_token ?? verifierCfg.webhook_secret ?? '',
         runId: run.id,
         allowInsecure: cfg.allowInsecureWebhooks,
+        mode: webhookMode,
+        eventType: typeof verifierCfg.github_event_type === 'string' ? verifierCfg.github_event_type : undefined,
+        protectedPaths,
         payload: {
           run_id: run.id,
           workspace_id: ws.id,
@@ -72,9 +102,12 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
           node_type: node.type,
           merge_target: ws.merge_target,
           base_git_sha: baseSha,
-          submission_bundle_url: `${cfg.publicBaseUrl}/v1/runs/${run.id}/bundle`,
+          bundle_url: `${bundleBaseUrl}?format=tar.gz`,
+          submission_bundle_url: bundleBaseUrl,
           submission_sha256: submissionSha256,
           target_spec_sha256: node.spec_hash,
+          protected_paths: protectedPaths,
+          test_command: typeof verifierCfg.test_command === 'string' ? verifierCfg.test_command : undefined,
           precheck_proof: run.precheck_proof ? JSON.parse(run.precheck_proof) : null,
           callback_url: `${cfg.publicBaseUrl}/v1/verifications/${run.id}/callback`,
           callback_token: callbackToken,

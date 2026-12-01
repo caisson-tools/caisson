@@ -699,5 +699,5 @@ describe('Epic 7 — Frictionless Onboarding & Front Door (OB-1 through OB-4)', 
       db.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 });

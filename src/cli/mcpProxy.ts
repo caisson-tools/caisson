@@ -9,7 +9,13 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 
 export interface McpProxyOptions {
   url: string;
@@ -318,8 +324,8 @@ export async function startMcpStdioProxy(opts: McpProxyOptions): Promise<{
   await upstream.connect(upstreamTransport);
 
   const server = new Server(
-    { name: 'caisson', version: '0.1.0' },
-    { capabilities: { tools: {} } },
+    { name: 'caisson', version: '0.2.0' },
+    { capabilities: { tools: {}, resources: {} } },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, (request) =>
@@ -327,6 +333,15 @@ export async function startMcpStdioProxy(opts: McpProxyOptions): Promise<{
   );
   server.setRequestHandler(CallToolRequestSchema, (request) =>
     upstream.callTool(request.params, undefined, { timeout: timeoutMs }),
+  );
+  server.setRequestHandler(ListResourcesRequestSchema, (request) =>
+    upstream.listResources(request.params),
+  );
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, (request) =>
+    upstream.listResourceTemplates(request.params),
+  );
+  server.setRequestHandler(ReadResourceRequestSchema, (request) =>
+    upstream.readResource(request.params),
   );
 
   let closed = false;

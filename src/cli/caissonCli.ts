@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
 import {
   addEdge,
@@ -17,9 +18,11 @@ import { computePilotReport, formatPilotReportMarkdown } from '../analytics/metr
 import { runStageAFileCheck } from '../audit/stageA.js';
 import { openDatabase } from '../db/sqlite.js';
 import { BareGitStore } from '../storage/gitStore.js';
+import { buildGitHubDispatchUrl } from '../worker/webhook.js';
 import { formatDoctorReport, runCaissonDoctor } from './doctor.js';
 import { formatWorkspaceInviteCard } from './inviteCard.js';
 import { resolveProxyToken, startMcpStdioProxy } from './mcpProxy.js';
+import { CaissonRemoteClient } from './remoteClient.js';
 
 const sha256File = (p: string): string =>
   crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -59,6 +62,322 @@ function openLocalStores(argv: string[]) {
   const db = openDatabase(dbPath, migrationsDir);
   const git = new BareGitStore(gitRoot);
   return { db, git, close: () => db.close() };
+}
+
+export interface RunCliAsyncOptions {
+  tlsOptions?: tls.ConnectionOptions;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Resolves whether an admin command (`workspace`, `node`, `edge`, `member`, `audit approve`, `metrics`)
+ * should run against a remote Caisson HTTP/2 API or local SQLite (`--db`).
+ * Explicit `--db` forces local SQLite unless `--url` or `--remote` is also explicitly passed.
+ */
+export function resolveRemoteAdminUrl(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const flag = makeFlagGetter(args);
+  const explicitUrl = flag('--url');
+  if (explicitUrl && explicitUrl.trim().length > 0) {
+    return explicitUrl.trim();
+  }
+  if (args.includes('--remote')) {
+    return env.CAISSON_API_URL?.trim() || 'https://api.caisson.tools';
+  }
+  if (args.includes('--db')) {
+    return null;
+  }
+  const envUrl = env.CAISSON_API_URL?.trim();
+  return envUrl && envUrl.length > 0 ? envUrl : null;
+}
+
+function buildWorkspaceCreatePayload(
+  args: string[],
+  opts: { isRemote: boolean },
+): { ok: true; payload: Record<string, unknown> } | { ok: false; error: string } {
+  const flag = makeFlagGetter(args);
+  const slug = flag('--slug');
+  const title = flag('--title');
+  const owner = flag('--owner');
+  if (!slug || !title || (!opts.isRemote && !owner)) {
+    return {
+      ok: false,
+      error:
+        'Usage: caisson workspace create --slug <slug> --title <title> [--owner <op_id>] [--url <API_URL> --token <KEY> | --db <PATH>] [--id <ws_...>] [--visibility public|private] [--merge-target node_dir|repo_root] [--domain-pack math-lean4@v1] [--env <version>] [--lock-hash <sha256>] [--problem <md> | --problem-file <path>] [--verifier-type oci_container|webhook|peer_review|owner_signoff] [--verifier-image <img>] [--webhook-url <url>] [--webhook-secret <secret>] [--webhook-mode generic|github_repository_dispatch] [--github-repo <owner/repo>] [--github-token <pat>] [--test-command <cmd>] [--protected-path <path>] [--require-precheck] [--provision-owner]',
+    };
+  }
+
+  const problemFile = flag('--problem-file');
+  const problemMd = problemFile
+    ? fs.readFileSync(path.resolve(problemFile), 'utf8')
+    : flag('--problem') ?? `# ${title}\n`;
+  const githubRepo = flag('--github-repo');
+  const webhookUrlFlag = flag('--webhook-url');
+  const mergeTarget =
+    flag('--merge-target') === 'repo_root' || (githubRepo && !flag('--merge-target'))
+      ? 'repo_root'
+      : 'node_dir';
+  const visibility = flag('--visibility') === 'private' ? 'private' : 'public';
+  const verifierType = (
+    flag('--verifier-type') ?? (githubRepo || webhookUrlFlag ? 'webhook' : 'oci_container')
+  ) as 'oci_container' | 'webhook' | 'peer_review' | 'owner_signoff';
+  const toolchainFile = flag('--lean-toolchain');
+  const manifestFile = flag('--lake-manifest');
+  const protectedPaths = getAllFlags(args, '--protected-path');
+
+  const verifierConfig: Record<string, unknown> = {
+    type: verifierType,
+    require_precheck: args.includes('--require-precheck'),
+  };
+  if (flag('--verifier-image')) verifierConfig.image = flag('--verifier-image');
+  if (webhookUrlFlag) {
+    verifierConfig.webhook_url = webhookUrlFlag;
+  } else if (githubRepo) {
+    verifierConfig.webhook_url = buildGitHubDispatchUrl(githubRepo);
+  }
+  if (githubRepo) {
+    verifierConfig.github_repo = githubRepo;
+    verifierConfig.webhook_mode = flag('--webhook-mode') ?? 'github_repository_dispatch';
+  } else if (flag('--webhook-mode')) {
+    verifierConfig.webhook_mode = flag('--webhook-mode');
+  }
+  const webhookSecret = flag('--github-token') ?? flag('--webhook-secret');
+  if (webhookSecret) verifierConfig.webhook_secret = webhookSecret;
+  if (flag('--test-command')) verifierConfig.test_command = flag('--test-command');
+  if (protectedPaths.length > 0) verifierConfig.protected_paths = protectedPaths;
+
+  const payload: Record<string, unknown> = {
+    ...(flag('--id') ? { id: flag('--id') } : {}),
+    slug,
+    ...(owner ? { owner_operator_id: owner } : {}),
+    title,
+    problem_statement_md: problemMd,
+    visibility,
+    domain_pack_ref: flag('--domain-pack') ?? null,
+    merge_target: mergeTarget,
+    verifier_config: verifierConfig,
+    environment_version:
+      flag('--env') ?? (mergeTarget === 'repo_root' ? 'node:22-ts:5.8' : 'lean4:v4.33.1'),
+    ...(flag('--lock-hash') ? { environment_lock_hash: flag('--lock-hash') } : {}),
+    ...(toolchainFile ? { lean_toolchain: fs.readFileSync(path.resolve(toolchainFile), 'utf8') } : {}),
+    ...(manifestFile ? { lake_manifest: fs.readFileSync(path.resolve(manifestFile), 'utf8') } : {}),
+    ...(args.includes('--provision-owner')
+      ? {
+          provision_owner_agent: {
+            display_name: flag('--owner-name') ?? `Owner (${owner ?? slug})`,
+            rate_limit_tier: 'trusted',
+            model_metadata: {},
+          },
+        }
+      : {}),
+  };
+
+  return { ok: true, payload };
+}
+
+async function runRemoteAdminCommand(
+  args: string[],
+  remoteUrl: string,
+  io: CliIo,
+  extra?: RunCliAsyncOptions,
+): Promise<number> {
+  const cmd = args[0];
+  const sub = args[1];
+  const flag = makeFlagGetter(args);
+  const env = extra?.env ?? process.env;
+  const token = resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env'), env });
+
+  if (!token) {
+    io.stderr(
+      'Missing API token for remote admin command. Pass --token <KEY>, --token-env <VAR>, or set CAISSON_API_TOKEN.',
+    );
+    return 2;
+  }
+
+  const timeoutRaw = flag('--timeout');
+  const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 30_000;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+    io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+    return 2;
+  }
+
+  const client = new CaissonRemoteClient({
+    url: remoteUrl,
+    token,
+    timeoutMs,
+    allowHttp1: args.includes('--allow-http1'),
+    tlsOptions: extra?.tlsOptions,
+  });
+
+  try {
+    if (cmd === 'workspace') {
+      if (sub === 'create') {
+        const built = buildWorkspaceCreatePayload(args, { isRemote: true });
+        if (!built.ok) {
+          io.stderr(built.error);
+          return 2;
+        }
+        const res = await client.createWorkspace(built.payload);
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      if (sub === 'list') {
+        const res = await client.listWorkspaces();
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      io.stderr('Usage: caisson workspace <create|list> ...');
+      return 2;
+    }
+
+    if (cmd === 'node' && sub === 'add') {
+      const workspace = flag('--workspace');
+      const title = flag('--title');
+      if (!workspace || !title) {
+        io.stderr(
+          'Usage: caisson node add --workspace <ws_id_or_slug> --title <title> [--url <API_URL> --token <KEY>] [--id <nd_...>] [--type Lemma|Subtask|Conjecture|FormalizationAudit] [--spec-summary <text>] [--spec-file <local_path>] [--spec-path <git_path>] [--parents <nd1,nd2>] [--edge-type depends_on|blocks|audits|refutes] [--with-audit-pair] [--audit-node-id <nd_...>]',
+        );
+        return 2;
+      }
+      const specFile = flag('--spec-file');
+      const specContent = specFile ? fs.readFileSync(path.resolve(specFile), 'utf8') : undefined;
+      const edgeType = (flag('--edge-type') ?? 'depends_on') as 'depends_on' | 'blocks' | 'audits' | 'refutes';
+      const parentsRaw = flag('--parents');
+      const parents = parentsRaw
+        ? parentsRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((parent_node_id) => ({ parent_node_id, edge_type: edgeType }))
+        : [];
+      const created = await client.addNode(workspace, {
+        ...(flag('--id') ? { node_id: flag('--id') } : {}),
+        type: flag('--type') ?? 'Subtask',
+        title,
+        spec_summary: flag('--spec-summary') ?? title,
+        ...(flag('--spec-path') ? { spec_git_path: flag('--spec-path') } : {}),
+        ...(specContent !== undefined ? { spec_content: specContent } : {}),
+        parents,
+        create_audit_pair: args.includes('--with-audit-pair'),
+        ...(flag('--audit-node-id') ? { audit_node_id: flag('--audit-node-id') } : {}),
+      });
+      io.stdout(JSON.stringify(created, null, 2));
+      return 0;
+    }
+
+    if (cmd === 'edge' && sub === 'add') {
+      const workspace = flag('--workspace');
+      const parentId = flag('--parent');
+      const childId = flag('--child');
+      if (!workspace || !parentId || !childId) {
+        io.stderr(
+          'Usage: caisson edge add --workspace <ws> --parent <nd_...> --child <nd_...> [--edge-type depends_on] [--url <API_URL> --token <KEY>]',
+        );
+        return 2;
+      }
+      const created = await client.addEdge(workspace, {
+        parent_node_id: parentId,
+        child_node_id: childId,
+        edge_type: (flag('--edge-type') ?? 'depends_on') as 'depends_on' | 'blocks' | 'audits' | 'refutes',
+      });
+      io.stdout(JSON.stringify(created, null, 2));
+      return 0;
+    }
+
+    if (cmd === 'member') {
+      if (sub === 'add') {
+        const workspace = flag('--workspace');
+        const operatorId = flag('--operator');
+        const agentId = flag('--agent-id');
+        if (!workspace || (!operatorId && !agentId)) {
+          io.stderr(
+            'Usage: caisson member add --workspace <ws_id_or_slug> (--operator <op_id> | --agent-id <agt_...>) [--name <label>] [--role contributor|auditor|owner|reader] [--api-url <url>] [--card] [--url <API_URL> --token <KEY>]',
+          );
+          return 2;
+        }
+        const added = await client.addMember(workspace, {
+          ...(operatorId ? { operator_id: operatorId } : {}),
+          ...(agentId ? { agent_id: agentId } : {}),
+          ...(flag('--name') ? { display_name: flag('--name') } : {}),
+          role: (flag('--role') ?? 'contributor') as 'owner' | 'auditor' | 'contributor' | 'reader',
+          api_url: flag('--api-url') ?? `${client.baseUrl}/mcp`,
+        });
+        if (args.includes('--card') && added.invite_card_md) {
+          io.stdout(added.invite_card_md);
+        } else {
+          io.stdout(JSON.stringify(added, null, 2));
+        }
+        return 0;
+      }
+      if (sub === 'list') {
+        const workspace = flag('--workspace');
+        if (!workspace) {
+          io.stderr('Usage: caisson member list --workspace <ws_id_or_slug> [--url <API_URL> --token <KEY>]');
+          return 2;
+        }
+        const res = await client.listMembers(workspace);
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      io.stderr('Usage: caisson member <add|list> ...');
+      return 2;
+    }
+
+    if (cmd === 'audit' && sub === 'approve') {
+      const workspace = flag('--workspace');
+      const auditNodeId = flag('--audit-node');
+      if (!workspace || !auditNodeId) {
+        io.stderr(
+          'Usage: caisson audit approve --workspace <ws_id_or_slug> --audit-node <nd_audit...> [--operator <op_id>] [--receipt <audit_receipt.json>] [--olean-hash <sha256>] [--caveat <text>] [--url <API_URL> --token <KEY>]',
+        );
+        return 2;
+      }
+      const receiptFile = flag('--receipt');
+      const receipt = receiptFile
+        ? JSON.parse(fs.readFileSync(path.resolve(receiptFile), 'utf8'))
+        : undefined;
+      const caveats = getAllFlags(args, '--caveat');
+      const res = await client.approveAudit(workspace, auditNodeId, {
+        ...(flag('--operator') ? { operator_id: flag('--operator') } : {}),
+        ...(receipt !== undefined ? { receipt } : {}),
+        ...(caveats.length > 0 ? { scope_caveats: caveats } : {}),
+        ...(flag('--olean-hash') ? { target_olean_sha256: flag('--olean-hash') } : {}),
+        require_olean_hash: args.includes('--require-olean-hash'),
+      });
+      io.stdout(JSON.stringify(res, null, 2));
+      return 0;
+    }
+
+    if (cmd === 'metrics') {
+      const report = await client.getMetrics(flag('--workspace'));
+      if (args.includes('--json')) {
+        io.stdout(JSON.stringify(report, null, 2));
+      } else {
+        io.stdout(formatPilotReportMarkdown(report));
+      }
+      return 0;
+    }
+
+    io.stderr(`Remote mode is not supported for command '${cmd ?? ''}'.`);
+    return 2;
+  } catch (err) {
+    io.stderr(`[caisson ${cmd ?? ''}] Error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  } finally {
+    await client.close();
+  }
+}
+
+function isRemoteEligibleAdminCommand(args: string[]): boolean {
+  const cmd = args[0];
+  const sub = args[1];
+  if (cmd === 'workspace' || cmd === 'member' || cmd === 'metrics') return true;
+  if (cmd === 'node' && sub === 'add') return true;
+  if (cmd === 'edge' && sub === 'add') return true;
+  if (cmd === 'audit' && sub === 'approve') return true;
+  return false;
 }
 
 /**
@@ -254,57 +573,31 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
   }
 
   // -------------------------------------------------------------------------
-  // E2-1: Workspace Management (`caisson workspace create | list`)
+  // E2-1 & L3-2: Workspace Management (`caisson workspace create | list`)
   // -------------------------------------------------------------------------
+  if (isRemoteEligibleAdminCommand(args)) {
+    const remoteUrl = resolveRemoteAdminUrl(args);
+    if (remoteUrl) {
+      runRemoteAdminCommand(args, remoteUrl, io)
+        .then((code) => process.exit(code))
+        .catch((err) => {
+          io.stderr(`[caisson] Fatal error: ${err instanceof Error ? err.message : String(err)}`);
+          process.exit(1);
+        });
+      return null;
+    }
+  }
+
   if (cmd === 'workspace') {
     const stores = openLocalStores(args);
     try {
       if (sub === 'create') {
-        const slug = flag('--slug');
-        const title = flag('--title');
-        const owner = flag('--owner');
-        if (!slug || !title || !owner) {
-          io.stderr(
-            'Usage: caisson workspace create --slug <slug> --title <title> --owner <op_id> [--id <ws_...>] [--visibility public|private] [--merge-target node_dir|repo_root] [--domain-pack math-lean4@v1] [--env <version>] [--lock-hash <sha256>] [--problem <md> | --problem-file <path>] [--verifier-type oci_container|webhook|peer_review|owner_signoff] [--verifier-image <img>] [--require-precheck] [--provision-owner] [--json]',
-          );
+        const built = buildWorkspaceCreatePayload(args, { isRemote: false });
+        if (!built.ok) {
+          io.stderr(built.error);
           return 2;
         }
-        const problemFile = flag('--problem-file');
-        const problemMd = problemFile
-          ? fs.readFileSync(path.resolve(problemFile), 'utf8')
-          : flag('--problem') ?? `# ${title}\n`;
-        const mergeTarget = flag('--merge-target') === 'repo_root' ? 'repo_root' : 'node_dir';
-        const visibility = flag('--visibility') === 'private' ? 'private' : 'public';
-        const verifierType = (flag('--verifier-type') ?? 'oci_container') as
-          | 'oci_container'
-          | 'webhook'
-          | 'peer_review'
-          | 'owner_signoff';
-        const toolchainFile = flag('--lean-toolchain');
-        const manifestFile = flag('--lake-manifest');
-
-        const res = createWorkspace(stores.db, stores.git, {
-          id: flag('--id'),
-          slug,
-          owner_operator_id: owner,
-          title,
-          problem_statement_md: problemMd,
-          visibility,
-          domain_pack_ref: flag('--domain-pack') ?? null,
-          merge_target: mergeTarget,
-          verifier_config: {
-            type: verifierType,
-            ...(flag('--verifier-image') ? { image: flag('--verifier-image') } : {}),
-            require_precheck: args.includes('--require-precheck'),
-          },
-          environment_version: flag('--env') ?? 'lean4:v4.33.1',
-          environment_lock_hash: flag('--lock-hash'),
-          lean_toolchain: toolchainFile ? fs.readFileSync(path.resolve(toolchainFile), 'utf8') : undefined,
-          lake_manifest: manifestFile ? fs.readFileSync(path.resolve(manifestFile), 'utf8') : undefined,
-          provision_owner_agent: args.includes('--provision-owner')
-            ? { display_name: flag('--owner-name') ?? `Owner (${owner})`, rate_limit_tier: 'trusted', model_metadata: {} }
-            : undefined,
-        });
+        const res = createWorkspace(stores.db, stores.git, built.payload as any);
         io.stdout(JSON.stringify(res, null, 2));
         return 0;
       }
@@ -548,30 +841,35 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
       '  caisson proxy --url <URL> [--token <KEY> | --token-env <VAR>] [--timeout <ms>] [--allow-http1]',
       '  caisson invite --workspace <ws_id> [--title <name>] [--token <KEY>] [--no-precheck]',
       '  caisson-lean precheck --file <path> [--project .] [--module <Mod>] [--telemetry <file>]',
-      '  caisson workspace create --slug <slug> --title <title> --owner <op_id> [...]',
-      '  caisson workspace list',
-      '  caisson node add --workspace <ws> --title <title> [--type Lemma] [--spec-file <path>] [--with-audit-pair]',
-      '  caisson edge add --workspace <ws> --parent <nd_...> --child <nd_...>',
-      '  caisson member add --workspace <ws> --operator <op_id> [--role contributor|auditor|owner|reader]',
-      '  caisson member list --workspace <ws>',
+      '  caisson workspace create --slug <slug> --title <title> [--owner <op_id>] [--url <API_URL> --token <KEY> | --db <PATH>] [--github-repo <owner/repo> --github-token <PAT>] [...]',
+      '  caisson workspace list [--url <API_URL> --token <KEY> | --db <PATH>]',
+      '  caisson node add --workspace <ws> --title <title> [--type Lemma] [--spec-file <path>] [--with-audit-pair] [--url <API_URL> --token <KEY>]',
+      '  caisson edge add --workspace <ws> --parent <nd_...> --child <nd_...> [--url <API_URL> --token <KEY>]',
+      '  caisson member add --workspace <ws> --operator <op_id> [--role contributor|auditor|owner|reader] [--card] [--url <API_URL> --token <KEY>]',
+      '  caisson member list --workspace <ws> [--url <API_URL> --token <KEY>]',
       '  caisson audit check --target <file.lean> [--allow-custom-defs]',
-      '  caisson audit approve --workspace <ws> --audit-node <nd_...> [--operator <op_id>] [--receipt <file>]',
-      '  caisson metrics [--workspace <ws>] [--baseline-workspace <ws>] [--json]',
+      '  caisson audit approve --workspace <ws> --audit-node <nd_...> [--operator <op_id>] [--receipt <file>] [--url <API_URL> --token <KEY>]',
+      '  caisson metrics [--workspace <ws>] [--baseline-workspace <ws>] [--json] [--url <API_URL> --token <KEY>]',
     ].join('\n'),
   );
   return 2;
 }
 
 /**
- * Async wrapper for CLI commands such as `caisson doctor` that return a Promise exit code
- * without forcing `process.exit` (ideal for tests and programmatic callers).
+ * Async wrapper for CLI commands (`caisson doctor` and remote `--url` / `--remote` / `CAISSON_API_URL`
+ * admin commands) that return a Promise exit code without forcing `process.exit` (ideal for tests and programmatic callers).
  */
-export async function runCliAsync(args: string[], io: CliIo = DEFAULT_IO): Promise<number | null> {
+export async function runCliAsync(
+  args: string[],
+  io: CliIo = DEFAULT_IO,
+  extra?: RunCliAsyncOptions,
+): Promise<number | null> {
   if (args[0] === 'doctor') {
     const flag = makeFlagGetter(args);
-    const url = flag('--url') ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
+    const env = extra?.env ?? process.env;
+    const url = flag('--url') ?? env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
     const webUrl = flag('--web-url');
-    const token = resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env') });
+    const token = resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env'), env });
     const workspaceId = flag('--workspace');
     const timeoutRaw = flag('--timeout');
     const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
@@ -583,10 +881,26 @@ export async function runCliAsync(args: string[], io: CliIo = DEFAULT_IO): Promi
       return 2;
     }
 
-    const report = await runCaissonDoctor({ url, webUrl, token, workspaceId, timeoutMs, allowHttp1 });
+    const report = await runCaissonDoctor({
+      url,
+      webUrl,
+      token,
+      workspaceId,
+      timeoutMs,
+      allowHttp1,
+      tlsOptions: extra?.tlsOptions,
+    });
     io.stdout(asJson ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
     return report.ok ? 0 : 1;
   }
+
+  if (isRemoteEligibleAdminCommand(args)) {
+    const remoteUrl = resolveRemoteAdminUrl(args, extra?.env ?? process.env);
+    if (remoteUrl) {
+      return await runRemoteAdminCommand(args, remoteUrl, io, extra);
+    }
+  }
+
   return runCli(args, io);
 }
 

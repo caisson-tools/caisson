@@ -43,6 +43,10 @@ import {
   type LeanWizardRateLimiter,
 } from '../web/leanWizardRoutes.js';
 import {
+  createWorkspaceWizardRouter,
+  type WorkspaceWizardRateLimiter,
+} from '../web/workspaceWizardRoutes.js';
+import {
   createOnboardingRouter,
   type OnboardingRateLimiter,
 } from '../web/onboardingRoutes.js';
@@ -70,6 +74,7 @@ export interface HttpAppDeps {
   onboardingRateLimiter?: OnboardingRateLimiter;
   onboardingInviteCodes?: string[];
   leanWizardRateLimiter?: LeanWizardRateLimiter;
+  workspaceWizardRateLimiter?: WorkspaceWizardRateLimiter;
   envDir?: string;
 }
 
@@ -186,6 +191,25 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     } catch (err) {
       const swErr = err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', 'Authentication failed');
       res.status(swErr.code === 'UNAUTHORIZED' ? 401 : 400).json(swErr.toEnvelope());
+    }
+  });
+
+  // Authenticated Lightweight Verification Run Polling Endpoint (Epic 8 / L3-3)
+  app.get('/v1/runs/:runId', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const agent = authenticateBearerHeader(db, req.headers.authorization);
+      const run = handlers.getVerificationRun(req.params.runId, agent);
+      res.status(200).json(run);
+    } catch (err) {
+      if (err instanceof SwarmError) {
+        const status = err.code === 'UNAUTHORIZED' ? 401 : err.code === 'NOT_FOUND' ? 404 : 400;
+        res.status(status).json(err.toEnvelope());
+        return;
+      }
+      res.status(400).json(
+        new SwarmError('INVALID_INPUT', err instanceof Error ? err.message : String(err)).toEnvelope(),
+      );
     }
   });
 
@@ -434,6 +458,15 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       apiUrl,
       envDir: deps.envDir,
       rateLimiter: deps.leanWizardRateLimiter,
+    }),
+  );
+  app.use(
+    createWorkspaceWizardRouter(db, git, {
+      baseUrl: webBaseUrl,
+      apiUrl,
+      envDir: deps.envDir,
+      rateLimiter: deps.workspaceWizardRateLimiter,
+      leanRateLimiter: deps.leanWizardRateLimiter,
     }),
   );
   app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));

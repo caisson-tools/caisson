@@ -7,6 +7,7 @@ import { z } from 'zod';
 const wsId = z.string().regex(/^ws_[a-zA-Z0-9_-]{4,48}$/);
 const ndId = z.string().regex(/^nd_[a-zA-Z0-9_-]{4,48}$/);
 const artId = z.string().regex(/^art_[a-zA-Z0-9_-]{4,48}$/);
+const runId = z.string().regex(/^run_[a-zA-Z0-9_-]{4,48}$/);
 const safePath = z.string().regex(/^(?!\/)(?!.*\.\.)[a-zA-Z0-9._/-]+$/);
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const gitSha = z.string().regex(/^[a-f0-9]{40}$/);
@@ -35,6 +36,18 @@ export const ReadGraphInput = z.object({
       .boolean()
       .default(true)
       .describe('Default true. Keep true to see recent dead-end warnings before claiming nodes.'),
+    run_id: runId
+      .optional()
+      .describe('Optional verification run ID (run_<ulid>) to poll lightweight run status, verifier_result, and artifact_id scoped to this workspace.'),
+    include_files: z
+      .boolean()
+      .default(false)
+      .describe('Default false. Set true to list tracked repository file paths at workspace git_head_sha for zero-clone navigation.'),
+    file_paths: z
+      .array(safePath)
+      .max(20)
+      .optional()
+      .describe('Optional list of up to 20 relative repository paths at git_head_sha to return inline (each capped at 64 KiB).'),
     updated_since: z.string().datetime().optional().describe('ISO-8601 UTC timestamp for incremental polling.'),
     limit: z.number().int().min(1).max(100).default(50).describe('Max nodes returned per slice (default 50, max 100).'),
     cursor: z.string().optional().describe('Opaque pagination cursor from a previous read_graph response.'),
