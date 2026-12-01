@@ -134,7 +134,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, service: 'caisson', version: '0.3.0' });
+    res.json({ ok: true, service: 'caisson', version: '0.3.1' });
   });
 
   // Public Domain Pack SDK Discovery API (E5-3)
