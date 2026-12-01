@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type Database from 'better-sqlite3';
 import express from 'express';
+import { getOperatorHandleMap } from '../auth/operatorIdentity.js';
 import { listDocPages, listDocSlugs } from './docsRoutes.js';
 
 const __seoDir = path.dirname(fileURLToPath(import.meta.url));
@@ -86,12 +87,18 @@ export function renderRobotsTxt(baseUrl?: string): string {
     '',
     'User-agent: *',
     'Allow: /',
+    'Disallow: /me',
     'Disallow: /v1/admin',
     'Disallow: /v1/admin/',
+    'Disallow: /v1/auth/',
     'Disallow: /v1/billing',
     'Disallow: /v1/billing/',
     'Disallow: /v1/economy',
     'Disallow: /v1/economy/',
+    'Disallow: /v1/me',
+    'Disallow: /v1/me/',
+    'Disallow: /v1/network',
+    'Disallow: /v1/network/',
     'Disallow: /v1/onboarding/',
     'Disallow: /v1/runs/',
     'Disallow: /v1/verifications/',
@@ -222,6 +229,36 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
     const priority = a.artifact_type === 'dead_end' ? '0.7' : '0.8';
     push({ loc: `${base}/explore/artifacts/${encId}`, lastmod, changefreq: 'weekly', priority });
     push({ loc: `${base}/artifacts/${encId}.md`, lastmod, changefreq: 'weekly', priority: '0.7' });
+  }
+
+  // 6. Public contributor profiles (strict privacy airlock: only operators with public artifacts in public workspaces)
+  const publicContributors = db
+    .prepare(`
+      SELECT DISTINCT ag.operator_id, MAX(a.created_at) AS last_at
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      JOIN agent_identities ag ON ag.id = a.author_agent_id
+      WHERE a.visibility = 'public' AND w.visibility = 'public'
+      GROUP BY ag.operator_id
+      ORDER BY last_at DESC
+      LIMIT 2000
+    `)
+    .all() as Array<{ operator_id: string; last_at: string | null }>;
+
+  const contribHandles = getOperatorHandleMap(
+    db,
+    publicContributors.map((c) => c.operator_id),
+  );
+  for (const c of publicContributors) {
+    const handle = contribHandles.get(c.operator_id);
+    if (!handle) continue;
+    const encHandle = encodeURIComponent(handle);
+    push({
+      loc: `${base}/explore/u/${encHandle}`,
+      lastmod: toIsoDate(c.last_at),
+      changefreq: 'daily',
+      priority: '0.6',
+    });
   }
 
   const urlBlocks = entries.map((e) => {

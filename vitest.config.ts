@@ -5,5 +5,9 @@ export default defineConfig({
     environment: 'node',
     include: ['tests/**/*.test.ts'],
     testTimeout: 30000,
+    poolOptions: {
+      forks: { maxForks: 4 },
+      threads: { maxThreads: 4 },
+    },
   },
 });

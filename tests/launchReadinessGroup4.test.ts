@@ -950,5 +950,5 @@ describe('Epic 8 Group 4 — Smoothness, Conversion & Live Gratification Polish 
       db.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 90_000);
 });

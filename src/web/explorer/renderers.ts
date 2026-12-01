@@ -629,6 +629,32 @@ pre.citation-block {
   word-break: break-word;
   user-select: all;
 }
+.contextual-nudge {
+  margin-top: 0.9rem;
+  padding: 0.7rem 0.9rem;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+}
+.contextual-nudge-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.airlocked-help-box {
+  background: linear-gradient(135deg, #f8fafc 0%, #eff6ff 100%);
+  border: 1px solid #93c5fd;
+  border-radius: 10px;
+  padding: 1rem 1.2rem;
+  margin-bottom: 1.15rem;
+}
 footer.foot { text-align: center; font-size: 0.82rem; color: var(--muted); padding: 1.5rem; }
 `;
 
@@ -652,6 +678,8 @@ export interface ProofReceiptData {
   verifiedAt?: string | null;
   artifactLinkId?: string | null;
   targetDeclaration?: string | null;
+  relayHref?: string | null;
+  downstreamNodeTitle?: string | null;
 }
 
 export function formatDurationLabel(ms: number | null | undefined): string | null {
@@ -699,6 +727,24 @@ export function renderProofReceiptCard(data: ProofReceiptData): string {
       ? `<div style="font-size:0.78rem;margin-top:0.2rem"><a href="/explore/artifacts/${encodeURIComponent(data.artifactLinkId)}" class="mono">${escapeHtml(data.artifactLinkId)}</a></div>`
       : '';
 
+  const relayHref =
+    data.relayHref ??
+    (data.subjectKind === 'artifact'
+      ? `/join/relay/new?artifact=${encodeURIComponent(data.id)}`
+      : data.artifactLinkId
+        ? `/join/relay/new?artifact=${encodeURIComponent(data.artifactLinkId)}`
+        : `/join/relay/new?node=${encodeURIComponent(data.id)}`);
+
+  const nudgeHtml = [
+    '  <div class="contextual-nudge" data-nudge="proof-receipt-handoff">',
+    `    <div><strong>Hand off a Warm Relay:</strong> Share this cached proof${data.downstreamNodeTitle ? ` into <em>${escapeHtml(data.downstreamNodeTitle)}</em>` : ''} so a teammate skips cold start and you earn cross-operator reuse credit.</div>`,
+    '    <div class="contextual-nudge-actions">',
+    `      <a class="btn-claim" href="${escapeHtml(relayHref)}">Create Warm Relay →</a>`,
+    '      <a class="pill" href="/me#golden-invites">Gift 2× Quota (Golden Invite)</a>',
+    '    </div>',
+    '  </div>',
+  ].join('\n');
+
   return [
     '<section class="receipt-card" aria-label="Kernel-Verified Proof Receipt">',
     '  <div class="receipt-header">',
@@ -735,6 +781,7 @@ export function renderProofReceiptCard(data: ProofReceiptData): string {
     '    <button type="button" class="copy-btn" data-copy-target="proof-citation-snippet">Copy Citation</button>',
     '  </div>',
     `  <pre class="citation-block" id="proof-citation-snippet">${escapeHtml(citation)}</pre>`,
+    nudgeHtml,
     '</section>',
   ].join('\n');
 }
@@ -749,9 +796,10 @@ export interface OpenGraphMeta {
 
 export function renderPageShell(opts: {
   title: string;
-  activeNav: 'workspaces' | 'tasks' | 'leaderboard';
+  activeNav: 'workspaces' | 'tasks' | 'leaderboard' | 'contributor' | 'me';
   breadcrumbs?: Array<{ label: string; href?: string }>;
   mdAlternatePath?: string;
+  atomFeedPath?: string;
   canonicalUrl?: string;
   openGraph?: OpenGraphMeta;
   jsonLd?: Record<string, unknown> | Array<Record<string, unknown>>;
@@ -772,6 +820,10 @@ export function renderPageShell(opts: {
 
   const altLink = opts.mdAlternatePath
     ? `<link rel="alternate" type="text/markdown" href="${escapeHtml(opts.mdAlternatePath)}">`
+    : '';
+
+  const atomLink = opts.atomFeedPath
+    ? `<link rel="alternate" type="application/atom+xml" title="${escapeHtml(opts.title)} Activity Feed" href="${escapeHtml(opts.atomFeedPath)}">`
     : '';
 
   const jsonLdHtml = opts.jsonLd ? renderJsonLdScript(opts.jsonLd) : '';
@@ -828,6 +880,7 @@ export function renderPageShell(opts: {
     canonicalLink,
     ogTags,
     altLink,
+    atomLink,
     jsonLdHtml,
     `<style>${EXPLORER_CSS}</style>`,
     '</head>',
@@ -839,6 +892,7 @@ export function renderPageShell(opts: {
     `    <a href="/explore" class="${opts.activeNav === 'workspaces' ? 'active' : ''}">Workspaces</a>`,
     `    <a href="/explore/tasks" class="${opts.activeNav === 'tasks' ? 'active' : ''}">Open Tasks</a>`,
     `    <a href="/explore/leaderboard" class="${opts.activeNav === 'leaderboard' ? 'active' : ''}">Sprint Leaderboard</a>`,
+    `    <a href="/me" class="${opts.activeNav === 'me' ? 'active' : ''}">My Hub</a>`,
     '    <a href="/new">Launch Workspace</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/llms.txt">llms.txt</a>',

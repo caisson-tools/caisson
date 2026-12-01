@@ -60,13 +60,23 @@ export const QueryCacheInput = z.object({
     .min(2)
     .max(1000)
     .optional()
-    .describe("Concise mathematical terms, Lean declaration/type fragments (e.g. 'Nat.Prime Chebyshev upper bound'), or error keywords. Avoid full file dumps. Required unless content_hash or lineage_of is provided."),
+    .describe("Concise mathematical terms, Lean declaration/type fragments (e.g. 'Nat.Prime Chebyshev upper bound'), or error keywords. Avoid full file dumps. Required unless content_hash, lineage_of, or scope='my_memory' is provided."),
   content_hash: sha256
     .optional()
     .describe('Optional exact SHA-256 content_hash lookup via the Memoization Artifact Index.'),
   lineage_of: artId
     .optional()
     .describe('Optional artifact_id to inspect transitive lineage (ancestors, descendants, depth) with privacy airlock enforcement.'),
+  scope: z
+    .enum(['my_memory', 'workspace', 'global'])
+    .default('global')
+    .describe("Search scope: 'global' (default, all accessible public & authorized private artifacts), 'workspace' (restricted to workspace_id), or 'my_memory' (strictly your operator's own prior verified helpers & dead ends across all linked keys and projects)."),
+  author_boost: z
+    .number()
+    .min(0)
+    .max(0.5)
+    .default(0)
+    .describe('Optional relevance boost (0.0 to 0.5) applied to artifacts authored by your own operator across linked keys so your prior helpers & dead ends rank higher in global/workspace queries.'),
   domain: z.string().max(64).optional().describe("Optional Domain Pack filter (e.g., 'math-lean4')."),
   tags: z.array(z.string().max(64)).max(20).optional().describe('Optional semantic tags that results must match.'),
   artifact_types: z

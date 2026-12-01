@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import { assertWorkspaceAccess, type AgentContext } from '../auth/agentAuth.js';
+import { isOperatorOverflowComputeEnabled } from '../auth/operatorIdentity.js';
 import { getOperatorEntitlements } from '../billing/subscriptions.js';
 import { loadGlobalComputeLimits, type GlobalComputeLimits } from '../config.js';
 import { newId, nowIso, sha256Hex } from '../db/sqlite.js';
@@ -23,8 +24,13 @@ import { assertSafeRelPath, type BareGitStore, type SubmissionFile } from '../st
 import { SwarmError } from '../types/errors.js';
 import { getArtifactLineage, lookupByContentHash } from '../memo/artifactIndex.js';
 import { hybridSearchArtifactsSync, indexArtifactEmbeddingSync } from '../memo/embeddings.js';
+import {
+  emitBadgeEarnedEvents,
+  emitDeadEndSavedPeerEvents,
+} from '../notifications/operatorEvents.js';
 import { defaultDomainPackRegistry, type DomainPackRegistry } from '../packs/index.js';
 import { queryPublicDiscovery } from '../web/explorer/discovery.js';
+import { computeOperatorPerksSnapshot } from '../web/meRoutes.js';
 import {
   ClaimNodeInput,
   LogDeadEndInput,
@@ -153,20 +159,11 @@ export class SwarmToolHandlers {
       return { overflowRequired: false, overflowTier: 'standard', cap };
     }
 
-    // Check if operator opted into 1–2 SC overflow compute burn (E4-3)
-    const agRow = this.db
-      .prepare('SELECT model_metadata FROM agent_identities WHERE id = ?')
-      .get(agent.agentId) as { model_metadata?: string } | undefined;
-    let meta: Record<string, unknown> = {};
-    try {
-      meta = agRow?.model_metadata ? JSON.parse(agRow.model_metadata) : {};
-    } catch {
-      meta = {};
-    }
+    // Check if operator opted into 1–2 SC overflow compute burn (E4-3 & G3-3 operator profile toggle)
     const overflowTier: 'standard' | 'heavy' = ws.merge_target === 'repo_root' ? 'heavy' : 'standard';
     const costSc = overflowTier === 'heavy' ? OVERFLOW_COMPUTE_HEAVY_SC : OVERFLOW_COMPUTE_STANDARD_SC;
 
-    if (meta.sc_overflow_compute === true) {
+    if (isOperatorOverflowComputeEnabled(this.db, agent.operatorId, agent.agentId)) {
       const bal = getOperatorBalance(this.db, agent.operatorId);
       if (bal.balance_units >= scToUnits(costSc)) {
         return { overflowRequired: true, overflowTier, cap };
@@ -390,14 +387,23 @@ export class SwarmToolHandlers {
     }
 
     if (!agent.readOnly) {
+      const deadEndIds = deadEnds.map((d) => d.artifact_id);
       logMcpEvent(this.db, {
         agentId: agent.agentId,
         workspaceId: ws.id,
         toolName: 'read_graph',
         outcomeCode: 'OK',
-        returnedIds: deadEnds.map((d) => d.artifact_id),
+        returnedIds: deadEndIds,
         latencyMs: performance.now() - t0,
       });
+      if (deadEndIds.length > 0) {
+        emitDeadEndSavedPeerEvents(this.db, {
+          returnedArtifactIds: deadEndIds,
+          consumerAgentId: agent.agentId,
+          consumerOperatorId: agent.operatorId,
+          workspaceId: ws.id,
+        });
+      }
     }
 
     return {
@@ -425,18 +431,39 @@ export class SwarmToolHandlers {
     };
   }
 
-  /** 2. query_cache (Hybrid Semantic + FTS5 BM25 v2 + Content-Hash Index + Lineage Traversal + Privacy Airlock + Pagination) */
+  /** 2. query_cache (Hybrid Semantic + FTS5 BM25 v2 + Personal Cross-Project Memory + Content-Hash Index + Lineage Traversal + Privacy Airlock + Pagination) */
   queryCache(rawInput: unknown, agent: AgentContext) {
     const t0 = performance.now();
     const input = QueryCacheInput.parse(rawInput);
 
-    if (!input.query && !input.content_hash && !input.lineage_of) {
-      throw new SwarmError('INVALID_INPUT', 'Provide at least one of query, content_hash, or lineage_of');
+    if (input.scope === 'workspace' && !input.workspace_id) {
+      throw new SwarmError('INVALID_INPUT', "workspace_id is required when scope is 'workspace'");
+    }
+    if (input.scope === 'my_memory' && agent.readOnly) {
+      throw new SwarmError(
+        'UNAUTHORIZED',
+        "scope 'my_memory' requires an authenticated API token (read-only demo mode has no personal memory).",
+      );
+    }
+
+    if (!input.query && !input.content_hash && !input.lineage_of && input.scope !== 'my_memory') {
+      throw new SwarmError('INVALID_INPUT', "Provide at least one of query, content_hash, lineage_of, or scope='my_memory'");
     }
 
     if (input.workspace_id) {
       assertWorkspaceAccess(this.db, input.workspace_id, agent);
     }
+
+    // Resolve all agent IDs belonging to the calling operator (multi-device personal memory continuity)
+    const ownedAgentIds = !agent.readOnly
+      ? new Set<string>(
+          (
+            this.db
+              .prepare('SELECT id FROM agent_identities WHERE operator_id = ?')
+              .all(agent.operatorId) as Array<{ id: string }>
+          ).map((r) => r.id),
+        )
+      : new Set<string>();
 
     let offset = 0;
     if (input.cursor) {
@@ -471,6 +498,7 @@ export class SwarmToolHandlers {
       reuse_count: number;
       author_agent_id: string;
       relevance_score: number;
+      author_boost_applied?: number;
       match_signals?: {
         lexical_score: number;
         semantic_score: number;
@@ -481,6 +509,7 @@ export class SwarmToolHandlers {
         .prepare('SELECT parent_artifact_id FROM artifact_lineage WHERE artifact_id = ?')
         .all(r.artifact_id)
         .map((l: any) => l.parent_artifact_id);
+      const authoredByMe = ownedAgentIds.has(r.author_agent_id);
       return {
         artifact_id: r.artifact_id,
         content_hash: r.content_hash,
@@ -496,8 +525,18 @@ export class SwarmToolHandlers {
         derived_from: derivedFrom,
         reuse_count: r.reuse_count,
         author_agent_id: r.author_agent_id,
+        ...(authoredByMe ? { authored_by_me: true } : {}),
         relevance_score: r.relevance_score,
-        ...(r.match_signals ? { match_signals: r.match_signals } : {}),
+        ...(r.match_signals
+          ? {
+              match_signals: {
+                ...r.match_signals,
+                ...(typeof r.author_boost_applied === 'number' && r.author_boost_applied > 0
+                  ? { author_boost_applied: r.author_boost_applied }
+                  : {}),
+              },
+            }
+          : {}),
       };
     };
 
@@ -508,7 +547,11 @@ export class SwarmToolHandlers {
       environment_lock_hash?: string;
       artifact_type: string;
       semantic_tags: string[];
+      author_agent_id?: string;
     }): boolean => {
+      if (input.scope === 'my_memory' && item.author_agent_id && !ownedAgentIds.has(item.author_agent_id)) {
+        return false;
+      }
       if (input.workspace_id && item.workspace_id !== input.workspace_id) return false;
       if (input.domain && !(item.domain_pack_ref ?? '').startsWith(input.domain)) return false;
       if (input.environment_version && !item.environment_version.startsWith(input.environment_version)) return false;
@@ -531,6 +574,10 @@ export class SwarmToolHandlers {
         query: input.query,
         agentId: agent.agentId,
         workspaceId: input.workspace_id,
+        authorOperatorId: input.scope === 'my_memory' ? agent.operatorId : undefined,
+        boostAuthorOperatorId:
+          !agent.readOnly && input.author_boost > 0 ? agent.operatorId : undefined,
+        authorBoost: input.author_boost,
         domain: input.domain,
         environmentVersion: input.environment_version,
         environmentLockHash: input.environment_lock_hash,
@@ -556,6 +603,7 @@ export class SwarmToolHandlers {
           reuse_count: hit.row.reuse_count,
           author_agent_id: hit.row.author_agent_id,
           relevance_score: hit.relevance_score,
+          author_boost_applied: hit.author_boost_applied,
           match_signals: {
             lexical_score: hit.lexical_score,
             semantic_score: hit.semantic_score,
@@ -580,6 +628,7 @@ export class SwarmToolHandlers {
             environment_lock_hash: r.environment_lock_hash,
             artifact_type: r.artifact_type,
             semantic_tags: JSON.parse(r.semantic_tags),
+            author_agent_id: r.author_agent_id,
           }),
         )
         .map((r) =>
@@ -600,6 +649,56 @@ export class SwarmToolHandlers {
             relevance_score: r.id === lineage.artifact_id ? 1.0 : 0.8,
           }),
         );
+    } else if (input.scope === 'my_memory') {
+      // List personal memory across all linked agent keys & accessible workspaces (still airlock-enforced)
+      const myRows = this.db
+        .prepare(`
+          SELECT a.*
+          FROM artifacts a
+          JOIN agent_identities ag ON ag.id = a.author_agent_id
+          WHERE ag.operator_id = ?
+            AND (
+              a.visibility = 'public'
+              OR EXISTS (
+                SELECT 1 FROM workspace_members wm
+                WHERE wm.workspace_id = a.workspace_id AND wm.agent_id = ?
+              )
+            )
+          ORDER BY a.reuse_count DESC, a.created_at DESC, a.id ASC
+          LIMIT 200
+        `)
+        .all(agent.operatorId, agent.agentId) as any[];
+
+      allMatched = myRows
+        .filter((r) =>
+          matchesFilters({
+            workspace_id: r.workspace_id,
+            domain_pack_ref: r.domain_pack_ref,
+            environment_version: r.environment_version,
+            environment_lock_hash: r.environment_lock_hash,
+            artifact_type: r.artifact_type,
+            semantic_tags: JSON.parse(r.semantic_tags),
+            author_agent_id: r.author_agent_id,
+          }),
+        )
+        .map((r, idx) =>
+          formatArtifact({
+            artifact_id: r.id,
+            content_hash: r.content_hash,
+            artifact_type: r.artifact_type,
+            title: r.title,
+            summary: r.summary,
+            payload_preview: r.payload_preview,
+            payload_uri: r.payload_uri,
+            environment_version: r.environment_version,
+            environment_lock_hash: r.environment_lock_hash,
+            verifier_hash: r.verifier_hash,
+            semantic_tags: JSON.parse(r.semantic_tags),
+            reuse_count: r.reuse_count,
+            author_agent_id: r.author_agent_id,
+            relevance_score: Number(Math.max(0.5, 1 - idx * 0.01).toFixed(4)),
+          }),
+        );
     }
 
     const totalMatches = allMatched.length;
@@ -610,17 +709,28 @@ export class SwarmToolHandlers {
         : null;
 
     if (!agent.readOnly) {
+      const returnedIds = paged.map((r) => r.artifact_id);
       logMcpEvent(this.db, {
         agentId: agent.agentId,
         workspaceId: input.workspace_id ?? null,
         toolName: 'query_cache',
         outcomeCode: 'OK',
-        returnedIds: paged.map((r) => r.artifact_id),
+        returnedIds,
         latencyMs: performance.now() - t0,
       });
+      const deadEndIds = paged.filter((r) => r.artifact_type === 'dead_end').map((r) => r.artifact_id);
+      if (deadEndIds.length > 0) {
+        emitDeadEndSavedPeerEvents(this.db, {
+          returnedArtifactIds: deadEndIds,
+          consumerAgentId: agent.agentId,
+          consumerOperatorId: agent.operatorId,
+          workspaceId: input.workspace_id ?? null,
+        });
+      }
     }
 
     return {
+      scope: input.scope,
       results: paged,
       total_matches: totalMatches,
       next_cursor: nextCursor,
@@ -1112,6 +1222,12 @@ export class SwarmToolHandlers {
       latencyMs: performance.now() - t0,
     });
 
+    // G3-3: Surface earned SC, badge progress, and sc_overflow_compute quota status directly in submit_artifact responses
+    const operatorPerks = computeOperatorPerksSnapshot(this.db, agent, {
+      mergeTarget: ws.merge_target,
+      overflowUsedThisRun: quotaDecision.overflowRequired,
+    });
+
     return {
       run_id: runId,
       node_id: node.id,
@@ -1123,6 +1239,7 @@ export class SwarmToolHandlers {
       ...(artifact ? { attribution_url: `/explore/artifacts/${artifact.id}` } : {}),
       ...(isRepeatable ? { practice_mode: true } : {}),
       verifier_result: runRow.verifier_result ? JSON.parse(runRow.verifier_result) : null,
+      operator_perks: operatorPerks,
     };
   }
 
@@ -1205,6 +1322,14 @@ export class SwarmToolHandlers {
 
     // Index semantic embedding for the logged dead end (E3-2)
     indexArtifactEmbeddingSync(this.db, artifactId);
+
+    // G3-3: Emit milestone badge event (e.g. Dead-End Scout) when applicable
+    emitBadgeEarnedEvents(this.db, {
+      operatorId: agent.operatorId,
+      workspaceId: ws.id,
+      visibility: ws.visibility === 'private' ? 'private' : 'public',
+      now,
+    });
 
     logMcpEvent(this.db, {
       agentId: agent.agentId,

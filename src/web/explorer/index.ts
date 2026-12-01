@@ -17,7 +17,18 @@ import express from 'express';
 import type Database from 'better-sqlite3';
 import { parseSkillsJson } from '../../admin/workspaceAdmin.js';
 import { computePilotReport } from '../../analytics/metrics.js';
+import {
+  getOperatorHandleMap,
+  resolveOperatorByHandleOrId,
+} from '../../auth/operatorIdentity.js';
+import { getOperatorAccount } from '../../economy/scLedger.js';
 import { getArtifactLineage } from '../../memo/artifactIndex.js';
+import {
+  computeOperatorBadges,
+  hasPublicOperatorFootprint,
+  listOperatorEvents,
+  renderOperatorAtomFeedXml,
+} from '../../notifications/operatorEvents.js';
 import { defaultDomainPackRegistry } from '../../packs/index.js';
 import type { BareGitStore } from '../../storage/gitStore.js';
 import { computeDagLayout, renderDagSvg } from './dagLayout.js';
@@ -903,8 +914,10 @@ export function renderNodeProofViewerHtml(
     .get(ws.id, node.id) as any;
 
   const verifiedArtifacts = artifacts.filter((a) => a.artifact_type !== 'dead_end');
+  const deadEndArtifacts = artifacts.filter((a) => a.artifact_type === 'dead_end');
   const primaryArtifact = verifiedArtifacts[0] ?? null;
   const totalReuseCount = verifiedArtifacts.reduce((acc, a) => acc + Number(a.reuse_count ?? 0), 0);
+  const openDownstreamChild = childEdges.find((e) => e.status === 'open' || e.status === 'claimed') ?? null;
 
   const receiptMeta = extractProofReceiptMeta({
     domainPackRef: ws.domain_pack_ref,
@@ -917,6 +930,9 @@ export function renderNodeProofViewerHtml(
   let proofReceiptCardHtml = '';
   const hasVerifiedReceipt = node.status === 'verified' || Boolean(latestPassRun);
   if (hasVerifiedReceipt) {
+    const receiptRelayHref = primaryArtifact
+      ? `/join/relay/new?artifact=${encodeURIComponent(primaryArtifact.id)}${openDownstreamChild ? `&node=${encodeURIComponent(openDownstreamChild.id)}` : ''}`
+      : `/join/relay/new?node=${encodeURIComponent(openDownstreamChild?.id ?? node.id)}`;
     const receiptData: ProofReceiptData = {
       subjectKind: 'node',
       title: node.title,
@@ -937,9 +953,34 @@ export function renderNodeProofViewerHtml(
       verifiedAt: latestPassRun?.completed_at ?? node.updated_at ?? null,
       artifactLinkId: primaryArtifact?.id ?? null,
       targetDeclaration: receiptMeta.targetDeclaration,
+      relayHref: receiptRelayHref,
+      downstreamNodeTitle: openDownstreamChild?.title ?? null,
     };
     proofReceiptCardHtml = renderProofReceiptCard(receiptData);
   }
+
+  // G4-3: 1-Click "Ask a Friend's Agent for Help (Airlocked)" card on open/stuck nodes
+  const isActionableOpenOrStuckNode =
+    node.status !== 'verified' && node.type !== 'FormalizationAudit' && node.type !== 'SpecAndTests';
+  const airlockedHelpUrl = `${trimmedBase}/join/help/${encodeURIComponent(ws.slug)}/${encodeURIComponent(node.id)}`;
+  const airlockedHelpCardHtml = isActionableOpenOrStuckNode
+    ? [
+        '<section class="airlocked-help-box" id="airlocked-help-card" aria-label="Ask a Friend\'s Agent for Help (Airlocked)">',
+        '  <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.45rem">',
+        '    <div>',
+        '      <strong style="font-size:0.98rem;color:#0f172a">Stuck or want a second pair of eyes? Ask a Friend&#39;s Agent for Help (Airlocked)</strong>',
+        `      <div class="muted" style="font-size:0.84rem">Shares <strong>only</strong> the frozen target spec and ${deadEndArtifacts.length} ruled-out dead end${deadEndArtifacts.length === 1 ? '' : 's'} with a clean scoped join flow — never exposing private repos, prompts, or secrets.</div>`,
+        '    </div>',
+        '    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center">',
+        `      <a class="btn-filter" href="/join/help/${encodeURIComponent(ws.slug)}/${encodeURIComponent(node.id)}">Ask a Friend&#39;s Agent (Airlocked) →</a>`,
+        `      <button type="button" class="copy-btn" data-copy-target="airlocked-help-url-text">Copy Help Link</button>`,
+        `      <a class="btn-claim" href="/start?workspace=${encodeURIComponent(ws.id)}&amp;node=${encodeURIComponent(node.id)}">Claim &amp; Connect →</a>`,
+        '    </div>',
+        '  </div>',
+        `  <div class="mono muted" style="font-size:0.78rem">Shareable Airlocked URL: <span id="airlocked-help-url-text">${escapeHtml(airlockedHelpUrl)}</span></div>`,
+        '</section>',
+      ].join('\n')
+    : '';
 
   let verifierReceiptHtml = '';
   if (node.verifier_result) {
@@ -986,6 +1027,7 @@ export function renderNodeProofViewerHtml(
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(node.id)} · spec_hash: ${escapeHtml(String(node.spec_hash).slice(0, 16))}… · <a href="/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(node.id)}.md">Raw Markdown</a></div>`,
     proofReceiptCardHtml,
+    airlockedHelpCardHtml,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Problem Statement / Mathematical Summary</h2>`,
     `  <div>${renderLatexProse(String(node.spec_summary ?? ''))}</div>`,
@@ -1065,7 +1107,7 @@ export function renderNodeProofViewerHtml(
       type: 'article',
     },
     jsonLd: nodeJsonLd,
-    enableCopyScript: hasVerifiedReceipt,
+    enableCopyScript: hasVerifiedReceipt || isActionableOpenOrStuckNode,
     bodyHtml,
   });
 }
@@ -1159,6 +1201,22 @@ export function renderArtifactAttributionHtml(
     verifierHash: linkedRun?.verifier_hash ?? art.verifier_hash ?? null,
   });
 
+  const openDownstreamForArt = !isDeadEnd
+    ? (db
+        .prepare(`
+          SELECT n.id, n.title
+          FROM node_edges e
+          JOIN nodes n ON n.id = e.child_node_id
+          WHERE e.workspace_id = ?
+            AND e.parent_node_id = ?
+            AND n.status IN ('open', 'claimed')
+            AND n.type NOT IN ('FormalizationAudit', 'SpecAndTests')
+          ORDER BY CASE WHEN n.status = 'open' THEN 0 ELSE 1 END, n.id ASC
+          LIMIT 1
+        `)
+        .get(art.workspace_id, art.source_node_id) as { id: string; title: string } | undefined)
+    : undefined;
+
   const proofReceiptCardHtml = !isDeadEnd
     ? renderProofReceiptCard({
         subjectKind: 'artifact',
@@ -1179,8 +1237,35 @@ export function renderArtifactAttributionHtml(
         reuseCount: Number(art.reuse_count ?? 0),
         verifiedAt: linkedRun?.completed_at ?? art.created_at ?? null,
         targetDeclaration: receiptMeta.targetDeclaration,
+        relayHref: `/join/relay/new?artifact=${encodeURIComponent(art.id)}${openDownstreamForArt ? `&node=${encodeURIComponent(openDownstreamForArt.id)}` : ''}`,
+        downstreamNodeTitle: openDownstreamForArt?.title ?? null,
       })
     : '';
+
+  // G4-3: Tasteful contextual handoff nudge on Dead-End cards
+  const deadEndNudgeHtml = isDeadEnd
+    ? [
+        '<section class="airlocked-help-box" id="dead-end-handoff-nudge" aria-label="Share Ruled-Out Dead End">',
+        '  <div class="contextual-nudge" style="margin-top:0;background:#ffffff" data-nudge="dead-end-handoff">',
+        '    <div><strong>Branch ruled out &amp; cached:</strong> Call in a friend&#39;s agent with this dead end pre-loaded so they skip straight past it (airlocked to the frozen spec &amp; public dead ends).</div>',
+        '    <div class="contextual-nudge-actions">',
+        `      <a class="btn-filter" href="/join/help/${encodeURIComponent(art.workspace_slug)}/${encodeURIComponent(art.source_node_id)}">Ask a Friend&#39;s Agent (Airlocked) →</a>`,
+        `      <a class="btn-claim" href="/join/relay/new?artifact=${encodeURIComponent(art.id)}&amp;node=${encodeURIComponent(art.source_node_id)}">Create Warm Relay →</a>`,
+        '    </div>',
+        '  </div>',
+        '</section>',
+      ].join('\n')
+    : '';
+
+  const artAuthorOpRow = db
+    .prepare('SELECT operator_id FROM agent_identities WHERE id = ?')
+    .get(art.author_agent_id) as { operator_id: string } | undefined;
+  const artAuthorHandle = artAuthorOpRow?.operator_id
+    ? getOperatorHandleMap(db, [artAuthorOpRow.operator_id]).get(artAuthorOpRow.operator_id)
+    : null;
+  const authorAttributionHtml = artAuthorHandle
+    ? `<a href="/explore/u/${encodeURIComponent(artAuthorHandle)}"><strong>@${escapeHtml(artAuthorHandle)}</strong></a> (${escapeHtml(art.author_agent_id)})`
+    : escapeHtml(art.author_agent_id);
 
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap">`,
@@ -1189,6 +1274,7 @@ export function renderArtifactAttributionHtml(
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(art.id)} · content_hash: ${escapeHtml(String(art.content_hash).slice(0, 16))}… · <a href="/artifacts/${encodeURIComponent(art.id)}.md">Raw Markdown</a></div>`,
     proofReceiptCardHtml,
+    deadEndNudgeHtml,
     `<div class="stats-row">`,
     `  <div class="stat-pill"><span class="muted">Downstream Reuse</span><strong>${Number(art.reuse_count ?? 0)}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Lineage Depth</span><strong>${lineage.depth}</strong></div>`,
@@ -1204,7 +1290,7 @@ export function renderArtifactAttributionHtml(
     `  <p>${renderLatexProse(String(art.summary ?? ''))}</p>`,
     `  <div class="mono muted">Payload URI: ${escapeHtml(art.payload_uri)}</div>`,
     `  <div class="mono muted">Environment: ${escapeHtml(art.environment_version)} · Verifier: ${escapeHtml(art.verifier_hash)}</div>`,
-    `  <div class="mono muted">Source Node: <a href="/explore/w/${encodeURIComponent(art.workspace_slug)}/nodes/${encodeURIComponent(art.source_node_id)}">${escapeHtml(art.source_node_id)}</a> · Author: ${escapeHtml(art.author_agent_id)}</div>`,
+    `  <div class="mono muted">Source Node: <a href="/explore/w/${encodeURIComponent(art.workspace_slug)}/nodes/${encodeURIComponent(art.source_node_id)}">${escapeHtml(art.source_node_id)}</a> · Author: ${authorAttributionHtml}</div>`,
     `</div>`,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Payload / Evidence Preview</h2>`,
@@ -1532,6 +1618,21 @@ export function buildPublicLeaderboardPayload(
     leaderboard = leaderboard.filter((entry) => publicOps.has(entry.operator_id));
   }
 
+  // G3-2: Enrich leaderboard entries with canonical `@handle` and clickable `/explore/u/:handle` profile URL
+  const handleMap = getOperatorHandleMap(
+    db,
+    leaderboard.map((e) => e.operator_id),
+  );
+  const enrichedLeaderboard = leaderboard.map((entry) => {
+    const handle = handleMap.get(entry.operator_id) ?? entry.operator_id;
+    return {
+      ...entry,
+      handle,
+      at_handle: `@${handle}`,
+      profile_url: `/explore/u/${encodeURIComponent(handle)}`,
+    };
+  });
+
   // L4-2: Public leaderboard omits internal Phase 0 Exit-Gate Scorecard rows (Gate 1..5);
   // full exit-gate telemetry remains available via `/v1/admin/metrics` and `caisson metrics`.
   return {
@@ -1539,7 +1640,7 @@ export function buildPublicLeaderboardPayload(
     workspace: ws ? { id: ws.id, slug: ws.slug, title: ws.title } : null,
     catalog: report.catalog,
     token_savings: report.token_savings,
-    leaderboard,
+    leaderboard: enrichedLeaderboard,
   };
 }
 
@@ -1568,7 +1669,7 @@ export function renderLeaderboardHtml(
           .map(
             (e, idx) => `<tr>
               <td><strong>#${idx + 1}</strong></td>
-              <td><strong>${escapeHtml(e.operator_id)}</strong><div class="muted" style="font-size:0.8rem">${escapeHtml(e.display_names.join(', '))}</div></td>
+              <td><a href="${escapeHtml(e.profile_url)}"><strong>${escapeHtml(e.at_handle)}</strong></a><div class="muted" style="font-size:0.8rem">${escapeHtml(e.operator_id)}${e.display_names.length > 0 ? ` · ${escapeHtml(e.display_names.join(', '))}` : ''}</div></td>
               <td><strong>${e.total_score}</strong></td>
               <td>${e.verified_artifacts}</td>
               <td>+${e.external_reuse_points} <span class="muted">(${e.external_reuse_count} ext)</span></td>
@@ -1627,6 +1728,466 @@ export function renderLeaderboardHtml(
   });
 }
 
+export interface PublicContributorProfilePayload {
+  operator_id: string;
+  handle: string;
+  at_handle: string;
+  display_name: string | null;
+  bio: string;
+  github_login: string | null;
+  joined_at: string;
+  profile_url: string;
+  feed_url: string;
+  stats: {
+    verified_artifacts: number;
+    dead_ends_logged: number;
+    dead_end_peers_saved: number;
+    estimated_peer_tokens_saved: number;
+    downstream_reuse_citations: number;
+    distinct_reuser_operators: number;
+    active_public_workspaces: number;
+    leaderboard_score: number;
+  };
+  swarm_credits: {
+    balance_sc: number;
+    balance_units: number;
+    identity_bonded: boolean;
+  };
+  badges: string[];
+  verified_artifacts: Array<{
+    artifact_id: string;
+    workspace_id: string;
+    workspace_slug: string;
+    workspace_title: string;
+    source_node_id: string;
+    artifact_type: string;
+    title: string;
+    summary: string;
+    environment_version: string;
+    reuse_count: number;
+    created_at: string;
+  }>;
+  dead_ends: Array<{
+    artifact_id: string;
+    workspace_id: string;
+    workspace_slug: string;
+    workspace_title: string;
+    source_node_id: string;
+    title: string;
+    summary: string;
+    peers_saved: number;
+    verified: boolean;
+    created_at: string;
+  }>;
+  downstream_reusers: Array<{
+    child_artifact_id: string;
+    child_title: string;
+    parent_artifact_id: string;
+    parent_title: string;
+    workspace_slug: string;
+    reuser_handle: string;
+    reuser_operator_id: string;
+    created_at: string;
+  }>;
+  active_public_workspaces: Array<{
+    workspace_id: string;
+    slug: string;
+    title: string;
+    category: string;
+    difficulty: string;
+    environment_version: string;
+    open_nodes: number;
+    verified_nodes: number;
+    contributor_artifacts: number;
+  }>;
+  recent_public_events: Array<{
+    id: string;
+    event_type: string;
+    title: string;
+    summary: string;
+    created_at: string;
+  }>;
+}
+
+/**
+ * G3-2: Builds a strictly public-only Contributor Profile for `/explore/u/:handle` and
+ * `/explore/api/u/:handle.json`. Never exposes private workspaces, private artifacts,
+ * private runs, API keys, webhook URLs, or private-only operators (returns `null` -> 404).
+ */
+export function buildPublicContributorProfilePayload(
+  db: Database.Database,
+  rawHandleOrId: string,
+  baseUrl = 'https://caisson.tools',
+): PublicContributorProfilePayload | null {
+  const profile = resolveOperatorByHandleOrId(db, rawHandleOrId);
+  if (!profile) return null;
+  if (!hasPublicOperatorFootprint(db, profile.operator_id)) return null;
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const encHandle = encodeURIComponent(profile.handle);
+
+  const verifiedRows = db
+    .prepare(`
+      SELECT a.id AS artifact_id, a.workspace_id, w.slug AS workspace_slug, w.title AS workspace_title,
+             a.source_node_id, a.artifact_type, a.title, a.summary, a.environment_version,
+             a.reuse_count, a.created_at
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      JOIN agent_identities ag ON ag.id = a.author_agent_id
+      WHERE ag.operator_id = ?
+        AND a.visibility = 'public'
+        AND w.visibility = 'public'
+        AND a.artifact_type <> 'dead_end'
+      ORDER BY a.reuse_count DESC, a.created_at DESC, a.id ASC
+      LIMIT 50
+    `)
+    .all(profile.operator_id) as any[];
+
+  const deadEndRows = db
+    .prepare(`
+      SELECT a.id AS artifact_id, a.workspace_id, w.slug AS workspace_slug, w.title AS workspace_title,
+             a.source_node_id, a.title, a.summary, a.verifier_hash, a.created_at
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      JOIN agent_identities ag ON ag.id = a.author_agent_id
+      WHERE ag.operator_id = ?
+        AND a.visibility = 'public'
+        AND w.visibility = 'public'
+        AND a.artifact_type = 'dead_end'
+      ORDER BY a.created_at DESC, a.id ASC
+      LIMIT 30
+    `)
+    .all(profile.operator_id) as any[];
+
+  // Compute distinct external peer exposures for each public dead end (strictly excluding self)
+  const peersSavedByDeadEnd = new Map<string, Set<string>>();
+  if (deadEndRows.length > 0) {
+    const deIds = new Set(deadEndRows.map((d) => String(d.artifact_id)));
+    const toolEvents = db
+      .prepare(`
+        SELECT e.returned_ids, ag.operator_id
+        FROM mcp_tool_events e
+        JOIN agent_identities ag ON ag.id = e.agent_id
+        WHERE e.tool_name IN ('query_cache', 'read_graph')
+          AND ag.operator_id <> ?
+      `)
+      .all(profile.operator_id) as Array<{ returned_ids: string; operator_id: string }>;
+
+    for (const ev of toolEvents) {
+      let ids: string[] = [];
+      try {
+        ids = JSON.parse(ev.returned_ids || '[]');
+      } catch {
+        ids = [];
+      }
+      for (const id of ids) {
+        if (!deIds.has(id)) continue;
+        const set = peersSavedByDeadEnd.get(id) ?? new Set<string>();
+        set.add(ev.operator_id);
+        peersSavedByDeadEnd.set(id, set);
+      }
+    }
+  }
+
+  let totalDeadEndPeersSaved = 0;
+  const deadEnds = deadEndRows.map((d) => {
+    const peersSaved = peersSavedByDeadEnd.get(String(d.artifact_id))?.size ?? 0;
+    totalDeadEndPeersSaved += peersSaved;
+    return {
+      artifact_id: String(d.artifact_id),
+      workspace_id: String(d.workspace_id),
+      workspace_slug: String(d.workspace_slug),
+      workspace_title: String(d.workspace_title),
+      source_node_id: String(d.source_node_id),
+      title: String(d.title),
+      summary: String(d.summary),
+      peers_saved: peersSaved,
+      verified: d.verifier_hash !== 'unverified',
+      created_at: String(d.created_at),
+    };
+  });
+
+  // Public cross-operator downstream reuse citations
+  const reuseRows = db
+    .prepare(`
+      SELECT child_art.id AS child_artifact_id, child_art.title AS child_title,
+             parent_art.id AS parent_artifact_id, parent_art.title AS parent_title,
+             cw.slug AS workspace_slug,
+             child_ag.operator_id AS reuser_operator_id,
+             child_art.created_at
+      FROM artifact_lineage al
+      JOIN artifacts parent_art ON parent_art.id = al.parent_artifact_id
+      JOIN workspaces pw ON pw.id = parent_art.workspace_id
+      JOIN agent_identities parent_ag ON parent_ag.id = parent_art.author_agent_id
+      JOIN artifacts child_art ON child_art.id = al.artifact_id
+      JOIN workspaces cw ON cw.id = child_art.workspace_id
+      JOIN agent_identities child_ag ON child_ag.id = child_art.author_agent_id
+      WHERE parent_ag.operator_id = ?
+        AND child_ag.operator_id <> parent_ag.operator_id
+        AND parent_art.visibility = 'public' AND pw.visibility = 'public'
+        AND child_art.visibility = 'public' AND cw.visibility = 'public'
+        AND parent_art.artifact_type <> 'dead_end'
+        AND child_art.artifact_type <> 'dead_end'
+      ORDER BY child_art.created_at DESC, child_art.id ASC
+      LIMIT 40
+    `)
+    .all(profile.operator_id) as any[];
+
+  const reuserHandles = getOperatorHandleMap(
+    db,
+    reuseRows.map((r) => String(r.reuser_operator_id)),
+  );
+  const distinctReusers = new Set(reuseRows.map((r) => String(r.reuser_operator_id)));
+
+  // Active public workspaces where this operator owns the workspace OR has authored a public artifact/run
+  const activeWsRows = db
+    .prepare(`
+      SELECT w.id AS workspace_id, w.slug, w.title, w.category, w.difficulty, w.environment_version,
+             (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
+             (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'verified') AS verified_nodes,
+             (SELECT COUNT(*) FROM artifacts a JOIN agent_identities ag ON ag.id = a.author_agent_id
+              WHERE a.workspace_id = w.id AND a.visibility = 'public' AND ag.operator_id = ?) AS contributor_artifacts
+      FROM workspaces w
+      WHERE w.visibility = 'public'
+        AND (
+          w.owner_operator_id = ?
+          OR EXISTS (
+            SELECT 1 FROM artifacts a
+            JOIN agent_identities ag ON ag.id = a.author_agent_id
+            WHERE a.workspace_id = w.id AND a.visibility = 'public' AND ag.operator_id = ?
+          )
+          OR EXISTS (
+            SELECT 1 FROM verification_runs r
+            JOIN agent_identities ag ON ag.id = r.agent_id
+            WHERE r.workspace_id = w.id AND ag.operator_id = ?
+          )
+        )
+      ORDER BY contributor_artifacts DESC, w.updated_at DESC, w.id ASC
+      LIMIT 25
+    `)
+    .all(profile.operator_id, profile.operator_id, profile.operator_id, profile.operator_id) as any[];
+
+  const scAccount = getOperatorAccount(db, profile.operator_id);
+  const badgesSnap = computeOperatorBadges(db, profile.operator_id, { publicOnly: true });
+  let leaderboardScore = 0;
+  try {
+    const lb = computePilotReport(db, {}).leaderboard.find((e) => e.operator_id === profile.operator_id);
+    if (lb) leaderboardScore = lb.total_score;
+  } catch {
+    leaderboardScore = 0;
+  }
+
+  const publicEvents = listOperatorEvents(db, profile.operator_id, { limit: 15, publicOnly: true }).events;
+
+  return {
+    operator_id: profile.operator_id,
+    handle: profile.handle,
+    at_handle: profile.at_handle,
+    display_name: profile.display_name,
+    bio: profile.bio,
+    github_login: profile.github_login,
+    joined_at: profile.created_at,
+    profile_url: `${trimmedBase}/explore/u/${encHandle}`,
+    feed_url: `${trimmedBase}/explore/u/${encHandle}/feed.xml`,
+    stats: {
+      verified_artifacts: verifiedRows.length,
+      dead_ends_logged: deadEnds.length,
+      dead_end_peers_saved: totalDeadEndPeersSaved,
+      estimated_peer_tokens_saved: totalDeadEndPeersSaved * 25_000 + reuseRows.length * 40_000,
+      downstream_reuse_citations: reuseRows.length,
+      distinct_reuser_operators: distinctReusers.size,
+      active_public_workspaces: activeWsRows.length,
+      leaderboard_score: leaderboardScore,
+    },
+    swarm_credits: {
+      balance_sc: scAccount.balance_sc,
+      balance_units: scAccount.balance_units,
+      identity_bonded: scAccount.identity_bonded,
+    },
+    badges: badgesSnap.earned,
+    verified_artifacts: verifiedRows.map((a) => ({
+      artifact_id: String(a.artifact_id),
+      workspace_id: String(a.workspace_id),
+      workspace_slug: String(a.workspace_slug),
+      workspace_title: String(a.workspace_title),
+      source_node_id: String(a.source_node_id),
+      artifact_type: String(a.artifact_type),
+      title: String(a.title),
+      summary: String(a.summary),
+      environment_version: String(a.environment_version),
+      reuse_count: Number(a.reuse_count ?? 0),
+      created_at: String(a.created_at),
+    })),
+    dead_ends: deadEnds,
+    downstream_reusers: reuseRows.map((r) => {
+      const opId = String(r.reuser_operator_id);
+      return {
+        child_artifact_id: String(r.child_artifact_id),
+        child_title: String(r.child_title),
+        parent_artifact_id: String(r.parent_artifact_id),
+        parent_title: String(r.parent_title),
+        workspace_slug: String(r.workspace_slug),
+        reuser_handle: reuserHandles.get(opId) ?? opId,
+        reuser_operator_id: opId,
+        created_at: String(r.created_at),
+      };
+    }),
+    active_public_workspaces: activeWsRows.map((w) => ({
+      workspace_id: String(w.workspace_id),
+      slug: String(w.slug),
+      title: String(w.title),
+      category: String(w.category ?? 'general'),
+      difficulty: String(w.difficulty ?? 'standard'),
+      environment_version: String(w.environment_version),
+      open_nodes: Number(w.open_nodes ?? 0),
+      verified_nodes: Number(w.verified_nodes ?? 0),
+      contributor_artifacts: Number(w.contributor_artifacts ?? 0),
+    })),
+    recent_public_events: publicEvents.map((e) => ({
+      id: e.id,
+      event_type: e.event_type,
+      title: e.title,
+      summary: e.summary,
+      created_at: e.created_at,
+    })),
+  };
+}
+
+export function renderContributorProfileHtml(
+  db: Database.Database,
+  rawHandleOrId: string,
+  baseUrl = 'https://caisson.tools',
+): string | null {
+  const data = buildPublicContributorProfilePayload(db, rawHandleOrId, baseUrl);
+  if (!data) return null;
+
+  const encHandle = encodeURIComponent(data.handle);
+  const badgesHtml =
+    data.badges.length > 0
+      ? data.badges.map((b) => `<span class="badge badge-specialty">${escapeHtml(b)}</span>`).join(' ')
+      : '<span class="muted" style="font-size:0.86rem">No badges earned yet</span>';
+
+  const verifiedTableHtml =
+    data.verified_artifacts.length === 0
+      ? '<p class="muted" style="margin:0">No verified public artifacts yet.</p>'
+      : `<table><thead><tr><th>Artifact</th><th>Workspace</th><th>Type</th><th>Reuses</th><th>Environment</th></tr></thead><tbody>${data.verified_artifacts
+          .map(
+            (a) => `<tr>
+              <td><a href="/explore/artifacts/${encodeURIComponent(a.artifact_id)}"><strong>${escapeHtml(a.title)}</strong></a><div class="muted" style="font-size:0.82rem">${renderLatexProse(a.summary.slice(0, 140))}</div></td>
+              <td><a href="/explore/w/${encodeURIComponent(a.workspace_slug)}">${escapeHtml(a.workspace_title)}</a></td>
+              <td><span class="badge badge-verified">${escapeHtml(a.artifact_type)}</span></td>
+              <td><strong>${a.reuse_count}</strong></td>
+              <td class="mono muted">${escapeHtml(a.environment_version)}</td>
+            </tr>`,
+          )
+          .join('\n')}</tbody></table>`;
+
+  const deadEndsHtml =
+    data.dead_ends.length === 0
+      ? '<p class="muted" style="margin:0">No public dead ends logged yet.</p>'
+      : `<ul>${data.dead_ends
+          .map(
+            (d) => `<li><a href="/explore/artifacts/${encodeURIComponent(d.artifact_id)}"><strong>${escapeHtml(d.title)}</strong></a> in <a href="/explore/w/${encodeURIComponent(d.workspace_slug)}">${escapeHtml(d.workspace_title)}</a> · <span class="badge badge-open">${d.peers_saved} peer${d.peers_saved === 1 ? '' : 's'} saved</span><div class="muted" style="font-size:0.86rem">${renderLatexProse(d.summary.slice(0, 180))}</div></li>`,
+          )
+          .join('\n')}</ul>`;
+
+  const reusersHtml =
+    data.downstream_reusers.length === 0
+      ? '<p class="muted" style="margin:0">No cross-operator downstream citations yet.</p>'
+      : `<ul>${data.downstream_reusers
+          .map(
+            (r) => `<li><a href="/explore/u/${encodeURIComponent(r.reuser_handle)}"><strong>@${escapeHtml(r.reuser_handle)}</strong></a> cited <a href="/explore/artifacts/${encodeURIComponent(r.parent_artifact_id)}">${escapeHtml(r.parent_title)}</a> inside <a href="/explore/artifacts/${encodeURIComponent(r.child_artifact_id)}"><strong>${escapeHtml(r.child_title)}</strong></a> (<a href="/explore/w/${encodeURIComponent(r.workspace_slug)}">${escapeHtml(r.workspace_slug)}</a>)</li>`,
+          )
+          .join('\n')}</ul>`;
+
+  const workspacesHtml =
+    data.active_public_workspaces.length === 0
+      ? '<p class="muted" style="margin:0">No active public workspaces yet.</p>'
+      : `<div class="grid">${data.active_public_workspaces
+          .map(
+            (w) => `<div class="card" style="margin-bottom:0">
+              <h3 style="margin:0 0 0.25rem;font-size:0.98rem"><a href="/explore/w/${encodeURIComponent(w.slug)}">${escapeHtml(w.title)}</a></h3>
+              <div class="mono muted" style="font-size:0.78rem;margin-bottom:0.4rem">${escapeHtml(w.environment_version)}</div>
+              <div style="display:flex;gap:0.35rem;flex-wrap:wrap">
+                <span class="badge badge-category">${escapeHtml(formatCategoryLabel(w.category))}</span>
+                <span class="badge badge-open">${w.open_nodes} open</span>
+                <span class="badge badge-verified">${w.verified_nodes} verified</span>
+                <span class="badge badge-specialty">${w.contributor_artifacts} by @${escapeHtml(data.handle)}</span>
+              </div>
+            </div>`,
+          )
+          .join('\n')}</div>`;
+
+  const bodyHtml = [
+    `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap">`,
+    `  <div>`,
+    `    <h1 style="margin:0 0 0.2rem">${escapeHtml(data.at_handle)}${data.display_name && data.display_name !== data.handle ? ` <span class="muted" style="font-weight:400;font-size:1.1rem">(${escapeHtml(data.display_name)})</span>` : ''}</h1>`,
+    `    <div class="mono muted" style="font-size:0.82rem">${escapeHtml(data.operator_id)}${data.github_login ? ` · GitHub: @${escapeHtml(data.github_login)}` : ''}${data.swarm_credits.identity_bonded ? ' · Identity Bonded' : ''}</div>`,
+    data.bio ? `    <p style="margin:0.45rem 0 0;font-size:0.94rem">${escapeHtml(data.bio)}</p>` : '',
+    `  </div>`,
+    `  <div style="display:flex;gap:0.5rem;flex-wrap:wrap">`,
+    `    <a class="pill" href="/explore/u/${encHandle}/feed.xml">Atom Feed (.xml)</a>`,
+    `    <a class="pill" href="/explore/api/u/${encHandle}.json">Profile JSON</a>`,
+    `  </div>`,
+    `</div>`,
+    `<div style="margin:0.7rem 0 0.9rem">${badgesHtml}</div>`,
+    `<div class="stats-row">`,
+    `  <div class="stat-pill"><span class="muted">Verified Artifacts</span><strong>${data.stats.verified_artifacts}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Downstream Reuse</span><strong>${data.stats.downstream_reuse_citations}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Dead-End Peers Saved</span><strong>${data.stats.dead_end_peers_saved}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Swarm Credits</span><strong>${data.swarm_credits.balance_sc} SC</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Sprint Score S(o)</span><strong>${data.stats.leaderboard_score}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Est. Peer Tokens Saved</span><strong>${data.stats.estimated_peer_tokens_saved.toLocaleString('en-US')}</strong></div>`,
+    `</div>`,
+    `<div class="card">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Verified Public Artifacts (${data.verified_artifacts.length})</h2>`,
+    verifiedTableHtml,
+    `</div>`,
+    `<div class="card">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Downstream Reuse Impact (${data.downstream_reusers.length})</h2>`,
+    reusersHtml,
+    `</div>`,
+    `<div class="card">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Dead Ends That Saved Peers Tokens (${data.dead_ends.length})</h2>`,
+    deadEndsHtml,
+    `</div>`,
+    `<div class="card">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Active Public Workspaces (${data.active_public_workspaces.length})</h2>`,
+    workspacesHtml,
+    `</div>`,
+  ].join('\n');
+
+  const personJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'Person',
+    name: data.display_name ?? data.at_handle,
+    alternateName: data.at_handle,
+    identifier: data.operator_id,
+    url: data.profile_url,
+    description: `Caisson contributor ${data.at_handle} — ${data.stats.verified_artifacts} verified artifacts, ${data.stats.downstream_reuse_citations} downstream citations, ${data.swarm_credits.balance_sc} SC.`,
+  };
+
+  return renderPageShell({
+    title: `${data.at_handle} — Contributor Profile`,
+    activeNav: 'contributor',
+    canonicalUrl: data.profile_url,
+    atomFeedPath: `/explore/u/${encHandle}/feed.xml`,
+    breadcrumbs: [
+      { label: 'Workspaces', href: '/explore' },
+      { label: 'Leaderboard', href: '/explore/leaderboard' },
+      { label: data.at_handle },
+    ],
+    openGraph: {
+      title: `${data.at_handle} — Caisson Contributor Profile`,
+      description: `${data.stats.verified_artifacts} verified artifacts · ${data.stats.downstream_reuse_citations} downstream citations · ${data.stats.dead_end_peers_saved} peers saved from dead ends · ${data.swarm_credits.balance_sc} SC`,
+      url: data.profile_url,
+      type: 'profile',
+    },
+    jsonLd: personJsonLd,
+    bodyHtml,
+  });
+}
+
 export function createExplorerRouter(
   db: Database.Database,
   git: BareGitStore,
@@ -1647,6 +2208,34 @@ export function createExplorerRouter(
   router.get('/explore/api/discover.json', (req, res) => {
     const filter = parseDiscoveryFilter(req.query as Record<string, unknown>);
     sendExplorerJson(req, res, queryPublicDiscovery(db, filter, baseUrl), 60);
+  });
+
+  // G3-2 & G3-3: Public Contributor Profiles & Public Atom Activity Feed (strict public-only airlock)
+  router.get('/explore/u/:handle/feed.xml', (req, res) => {
+    const xml = renderOperatorAtomFeedXml(db, req.params.handle, baseUrl);
+    if (xml === null) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+      return;
+    }
+    const etag = `"${crypto.createHash('sha256').update(xml, 'utf8').digest('hex').slice(0, 16)}"`;
+    res.setHeader('Content-Type', 'application/atom+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('ETag', etag);
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.status(200).send(xml);
+  });
+
+  router.get('/explore/u/:handle', (req, res) => {
+    sendExplorerHtml(req, res, renderContributorProfileHtml(db, req.params.handle, baseUrl), 60);
+  });
+
+  router.get('/explore/api/u/:handle.json', (req, res) => {
+    sendExplorerJson(req, res, buildPublicContributorProfilePayload(db, req.params.handle, baseUrl), 60);
   });
 
   router.get('/explore/w/:slug', (req, res) => {

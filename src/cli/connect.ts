@@ -42,8 +42,12 @@ export interface ConnectOptions {
   registerUrl?: string;
   /** Optional web URL for doctor /llms.txt check. */
   webUrl?: string;
-  /** Existing API token to reuse (if omitted, mints a fresh sandbox key via /v1/onboarding/register). */
+  /** Existing API token to reuse (or use to link a new device key when `link` is true). */
   token?: string;
+  /** Mint a new device-specific key linked to the operator of `token` via POST /v1/me/keys. */
+  link?: boolean;
+  /** Optional device label when minting or linking a key (e.g. 'work-laptop'). */
+  deviceLabel?: string;
   /** Force minting a fresh sandbox key even if token is present in env. */
   forceRegister?: boolean;
   handle?: string;
@@ -68,13 +72,14 @@ export interface ConnectOptions {
 
 export interface ConnectReport {
   ok: boolean;
-  mode: 'registered' | 'existing_token';
+  mode: 'registered' | 'linked' | 'existing_token';
   client: ConnectClientKind;
   api_url: string;
   register_url: string | null;
   workspace_id: string;
   agent_id: string | null;
   operator_id: string | null;
+  handle: string | null;
   rate_limit_tier: string | null;
   hourly_verification_quota: number | null;
   api_key_prefix: string;
@@ -299,12 +304,14 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
   });
   const activeFetch = opts.customFetch ?? h2.fetch;
 
-  let mode: 'registered' | 'existing_token' = 'existing_token';
+  let mode: 'registered' | 'linked' | 'existing_token' = 'existing_token';
   let token = opts.forceRegister ? '' : (opts.token ?? '').trim();
   let agentId: string | null = null;
   let operatorId: string | null = null;
+  let handle: string | null = null;
   let rateLimitTier: string | null = null;
   let hourlyQuota: number | null = null;
+  let actionEndpoint: string | null = null;
   let workspaceId = opts.workspaceId?.trim() || 'ws_quickstart';
   let workspaceTitle = workspaceId === 'ws_quickstart' ? 'Caisson Quickstart Sandbox' : workspaceId;
   let envVersion = workspaceId.includes('lean') || workspaceId.includes('math') ? 'lean4:v4.33.1' : 'node:22-ts:5.8';
@@ -313,10 +320,63 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
   let combinedPromptFromServer: string | null = null;
 
   try {
-    if (!token) {
+    if (opts.link) {
+      if (!token) {
+        throw new Error(
+          'Linking a new device key (--link) requires an existing Bearer token via --token <KEY>, --token-env <VAR>, or CAISSON_API_TOKEN.',
+        );
+      }
+      mode = 'linked';
+      const linkEndpoint = `${registerBase}/v1/me/keys`;
+      actionEndpoint = linkEndpoint;
+      const linkPayload: Record<string, unknown> = { client };
+      if (opts.deviceLabel?.trim()) linkPayload.device_label = opts.deviceLabel.trim();
+      else linkPayload.device_label = os.hostname().slice(0, 48);
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await activeFetch(linkEndpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(linkPayload),
+          redirect: 'error',
+          signal: controller.signal,
+        });
+        const text = await res.text();
+        let parsed: any = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = null;
+        }
+        if (!res.ok || !parsed?.api_key) {
+          const errMsg =
+            parsed?.error?.message ?? (text.trim().slice(0, 300) || `HTTP ${res.status}`);
+          throw new Error(`Key linking failed at ${linkEndpoint} (HTTP ${res.status}): ${errMsg}`);
+        }
+        token = String(parsed.api_key);
+        agentId = typeof parsed.agent_id === 'string' ? parsed.agent_id : null;
+        operatorId = typeof parsed.operator_id === 'string' ? parsed.operator_id : null;
+        handle = typeof parsed.handle === 'string' ? parsed.handle : null;
+        rateLimitTier = typeof parsed.rate_limit_tier === 'string' ? parsed.rate_limit_tier : null;
+        hourlyQuota =
+          typeof parsed.hourly_verification_quota === 'number'
+            ? parsed.hourly_verification_quota
+            : null;
+      } finally {
+        clearTimeout(timer);
+      }
+    } else if (!token) {
       mode = 'registered';
+      actionEndpoint = registerEndpoint;
       const payload: Record<string, unknown> = { client };
       if (opts.handle?.trim()) payload.handle = opts.handle.trim();
+      if (opts.deviceLabel?.trim()) payload.device_label = opts.deviceLabel.trim();
       if (opts.workspaceId?.trim()) payload.workspace_id = opts.workspaceId.trim();
       if (opts.inviteCode?.trim()) payload.invite_code = opts.inviteCode.trim();
 
@@ -349,6 +409,7 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
         token = String(parsed.api_key);
         agentId = typeof parsed.agent_id === 'string' ? parsed.agent_id : null;
         operatorId = typeof parsed.operator_id === 'string' ? parsed.operator_id : null;
+        handle = typeof parsed.handle === 'string' ? parsed.handle : null;
         rateLimitTier = typeof parsed.rate_limit_tier === 'string' ? parsed.rate_limit_tier : null;
         hourlyQuota =
           typeof parsed.hourly_verification_quota === 'number'
@@ -430,10 +491,11 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
     mode,
     client,
     api_url: apiUrl,
-    register_url: mode === 'registered' ? registerEndpoint : null,
+    register_url: actionEndpoint,
     workspace_id: workspaceId,
     agent_id: agentId,
     operator_id: operatorId,
+    handle,
     rate_limit_tier: rateLimitTier,
     hourly_verification_quota: hourlyQuota,
     api_key_prefix: apiKeyPrefix,
@@ -449,19 +511,23 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
 }
 
 export function formatConnectReport(report: ConnectReport): string {
+  const modeLine =
+    report.mode === 'linked'
+      ? `Linked new ${report.rate_limit_tier ?? 'sandbox'} device key (${report.agent_id ?? 'agent'}) to ${report.handle ? `@${report.handle}` : report.operator_id ?? 'operator'}`
+      : report.mode === 'registered'
+        ? `Minted new ${report.rate_limit_tier ?? 'sandbox'} key (${report.agent_id ?? 'agent'})${report.handle ? ` for @${report.handle}` : ''}`
+        : `Reusing existing API token (${report.api_key_prefix}...)`;
+
   const lines: string[] = [
     `Caisson Connect — ${report.ok ? 'READY' : 'ACTION NEEDED'}`,
-    `  Mode      : ${
-      report.mode === 'registered'
-        ? `Minted new ${report.rate_limit_tier ?? 'sandbox'} key (${report.agent_id ?? 'agent'})`
-        : `Reusing existing API token (${report.api_key_prefix}...)`
-    }`,
+    `  Mode      : ${modeLine}`,
+    ...(report.handle ? [`  Operator  : @${report.handle}${report.operator_id ? ` (${report.operator_id})` : ''}`] : []),
     `  Client    : ${report.client}`,
     `  Workspace : ${report.workspace_id}`,
     `  MCP URL   : ${report.api_url}`,
   ];
 
-  if (report.mode === 'registered') {
+  if (report.mode === 'registered' || report.mode === 'linked') {
     lines.push(`  API Key   : ${report.api_key}  (save now — shown once)`);
   }
 

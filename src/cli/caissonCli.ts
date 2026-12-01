@@ -443,9 +443,16 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
     const registerUrl = flag('--register-url');
     const webUrl = flag('--web-url');
     const forceRegister = args.includes('--new') || args.includes('--register');
+    const linkKey = args.includes('--link');
     const token = forceRegister
       ? undefined
       : resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env') });
+    if (linkKey && !token) {
+      io.stderr(
+        'Missing existing API token for --link. Pass --token <EXISTING_KEY>, --token-env <VAR>, or set CAISSON_API_TOKEN.',
+      );
+      return 2;
+    }
     const clientRaw = flag('--client') ?? 'claude-code';
     if (!VALID_CONNECT_CLIENTS.has(clientRaw as ConnectClientKind)) {
       io.stderr(
@@ -466,6 +473,8 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
       registerUrl,
       webUrl,
       token,
+      link: linkKey,
+      deviceLabel: flag('--device'),
       forceRegister,
       handle: flag('--handle'),
       client: clientRaw as ConnectClientKind,
@@ -896,7 +905,7 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
   io.stderr(
     [
       'Commands:',
-      '  caisson connect [--client claude-code|cursor|antigravity|codex|windows-proxy|generic] [--handle <name>] [--workspace <ws_id>] [--token <KEY> | --new] [--url <URL>] [--apply] [--config-path <path>] [--proxy] [--skip-doctor] [--json]',
+      '  caisson connect [--client claude-code|cursor|antigravity|codex|windows-proxy|generic] [--handle <name>] [--workspace <ws_id>] [--token <KEY> [--link [--device <label>]] | --new] [--url <URL>] [--apply] [--config-path <path>] [--proxy] [--skip-doctor] [--json]',
       '  caisson doctor [--url <URL>] [--token <KEY> | --token-env <VAR>] [--workspace <ws_id>] [--web-url <URL>] [--allow-http1] [--json]',
       '  caisson config --url <URL> --token <KEY> [--proxy]',
       '  caisson proxy --url <URL> [--token <KEY> | --token-env <VAR>] [--timeout <ms>] [--allow-http1]',
@@ -932,9 +941,16 @@ export async function runCliAsync(
     const registerUrl = flag('--register-url');
     const webUrl = flag('--web-url');
     const forceRegister = args.includes('--new') || args.includes('--register');
+    const linkKey = args.includes('--link');
     const token = forceRegister
       ? undefined
       : resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env'), env });
+    if (linkKey && !token) {
+      io.stderr(
+        'Missing existing API token for --link. Pass --token <EXISTING_KEY>, --token-env <VAR>, or set CAISSON_API_TOKEN.',
+      );
+      return 2;
+    }
     const clientRaw = flag('--client') ?? 'claude-code';
     if (!VALID_CONNECT_CLIENTS.has(clientRaw as ConnectClientKind)) {
       io.stderr(
@@ -956,6 +972,8 @@ export async function runCliAsync(
         registerUrl,
         webUrl,
         token,
+        link: linkKey,
+        deviceLabel: flag('--device'),
         forceRegister,
         handle: flag('--handle'),
         client: clientRaw as ConnectClientKind,

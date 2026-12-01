@@ -50,6 +50,8 @@ import {
   createOnboardingRouter,
   type OnboardingRateLimiter,
 } from '../web/onboardingRoutes.js';
+import { createMeRouter } from '../web/meRoutes.js';
+import { createNetworkRouter } from '../web/networkRoutes.js';
 import { createRepoBrowserRouter } from '../web/repoBrowser.js';
 import { createSeoRouter } from '../web/seoRoutes.js';
 import { finalizeVerificationRun } from '../worker/finalize.js';
@@ -77,6 +79,8 @@ export interface HttpAppDeps {
   leanWizardRateLimiter?: LeanWizardRateLimiter;
   workspaceWizardRateLimiter?: WorkspaceWizardRateLimiter;
   envDir?: string;
+  allowInsecureOperatorWebhook?: boolean;
+  githubFetchImpl?: typeof globalThis.fetch;
 }
 
 function verifyRunCallbackToken(run: any, token: string): boolean {
@@ -134,7 +138,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, service: 'caisson', version: '0.3.1' });
+    res.json({ ok: true, service: 'caisson', version: '0.4.0' });
   });
 
   // Public Domain Pack SDK Discovery API (E5-3)
@@ -472,6 +476,18 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     }),
   );
   app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));
+  // Epic 9 Group 3 (G3-1..G3-3): Personal Hub (/me), Key Continuity (/v1/me/keys), Summary (/v1/me/summary),
+  // Async Operator Events (/v1/me/events), and optional GitHub OAuth hook (/v1/auth/github*)
+  app.use(
+    createMeRouter(db, {
+      baseUrl: webBaseUrl,
+      allowInsecureWebhook: deps.allowInsecureOperatorWebhook,
+      githubFetchImpl: deps.githubFetchImpl,
+    }),
+  );
+  // Epic 9 Group 4 (G4-1..G4-3): Warm Relay Links (/join/relay/:code, /v1/network/relay),
+  // Anti-Sybil Golden Invites (/v1/network/golden-invites), and Airlocked Stuck-Node Help Cards (/join/help/:slug/:nodeId)
+  app.use(createNetworkRouter(db, git, { baseUrl: webBaseUrl, apiUrl }));
 
   // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, SEO/Badge routes, and Thin Read-Only Web Explorer (E3-5, L2-3, G1-1, G1-2)
   app.use(createSeoRouter(db, { baseUrl: webBaseUrl, apiUrl, publicDir }));

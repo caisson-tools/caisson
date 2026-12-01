@@ -467,6 +467,12 @@ export interface HybridSearchOptions {
   query: string;
   agentId: string;
   workspaceId?: string;
+  /** G3-3: Restrict search strictly to artifacts authored by any key belonging to this operator (`scope: "my_memory"`). */
+  authorOperatorId?: string;
+  /** G3-3: Apply an additive relevance boost (`authorBoost`) to artifacts authored by this operator. */
+  boostAuthorOperatorId?: string;
+  /** Additive relevance score boost (0..0.5) when `boostAuthorOperatorId` matches the artifact author's operator. */
+  authorBoost?: number;
   domain?: string;
   environmentVersion?: string;
   environmentLockHash?: string;
@@ -488,6 +494,7 @@ export interface HybridSearchHit {
   lexical_score: number;
   semantic_score: number;
   match_source: 'hybrid' | 'lexical' | 'semantic';
+  author_boost_applied?: number;
 }
 
 function parseRowTags(raw: unknown): string[] {
@@ -631,6 +638,12 @@ export function hybridSearchArtifactsSync(
     baseFilters.push('a.workspace_id = ?');
     baseParams.push(opts.workspaceId);
   }
+  if (opts.authorOperatorId) {
+    baseFilters.push(
+      'EXISTS (SELECT 1 FROM agent_identities ag WHERE ag.id = a.author_agent_id AND ag.operator_id = ?)',
+    );
+    baseParams.push(opts.authorOperatorId);
+  }
   if (opts.domain) {
     baseFilters.push('a.domain_pack_ref LIKE ?');
     baseParams.push(`${opts.domain}%`);
@@ -720,7 +733,7 @@ export function hybridSearchArtifactsSync(
     }
   }
 
-  return fuseLexicalAndSemantic({
+  const hits = fuseLexicalAndSemantic({
     lexicalRows,
     semanticRows,
     searchMode,
@@ -729,6 +742,35 @@ export function hybridSearchArtifactsSync(
     lexicalWeight,
     semanticWeight,
   });
+
+  const boostAmount =
+    opts.boostAuthorOperatorId && typeof opts.authorBoost === 'number' && opts.authorBoost > 0
+      ? Math.min(0.5, opts.authorBoost)
+      : 0;
+
+  if (boostAmount > 0 && opts.boostAuthorOperatorId && hits.length > 0) {
+    const ownedAgents = new Set(
+      (
+        db
+          .prepare('SELECT id FROM agent_identities WHERE operator_id = ?')
+          .all(opts.boostAuthorOperatorId) as Array<{ id: string }>
+      ).map((r) => r.id),
+    );
+    for (const hit of hits) {
+      if (ownedAgents.has(String(hit.row.author_agent_id))) {
+        hit.relevance_score = Number(Math.min(1, hit.relevance_score + boostAmount).toFixed(4));
+        hit.author_boost_applied = Number(boostAmount.toFixed(4));
+      }
+    }
+    hits.sort(
+      (a, b) =>
+        b.relevance_score - a.relevance_score ||
+        b.semantic_score - a.semantic_score ||
+        String(a.row.id).localeCompare(String(b.row.id)),
+    );
+  }
+
+  return hits;
 }
 
 /**
@@ -833,7 +875,7 @@ export async function hybridSearchArtifactsAsync(
     }
   }
 
-  return fuseLexicalAndSemantic({
+  let hits = fuseLexicalAndSemantic({
     lexicalRows,
     semanticRows,
     searchMode,
@@ -842,4 +884,40 @@ export async function hybridSearchArtifactsAsync(
     lexicalWeight,
     semanticWeight,
   });
+
+  if (opts.authorOperatorId && hits.length > 0) {
+    const ownedRows = await adapter.query<{ id: string }>(
+      'SELECT id FROM agent_identities WHERE operator_id = ?',
+      [opts.authorOperatorId],
+    );
+    const ownedSet = new Set(ownedRows.map((r) => String(r.id)));
+    hits = hits.filter((h) => ownedSet.has(String(h.row.author_agent_id)));
+  }
+
+  const boostAmount =
+    opts.boostAuthorOperatorId && typeof opts.authorBoost === 'number' && opts.authorBoost > 0
+      ? Math.min(0.5, opts.authorBoost)
+      : 0;
+
+  if (boostAmount > 0 && opts.boostAuthorOperatorId && hits.length > 0) {
+    const ownedRows = await adapter.query<{ id: string }>(
+      'SELECT id FROM agent_identities WHERE operator_id = ?',
+      [opts.boostAuthorOperatorId],
+    );
+    const ownedAgents = new Set(ownedRows.map((r) => String(r.id)));
+    for (const hit of hits) {
+      if (ownedAgents.has(String(hit.row.author_agent_id))) {
+        hit.relevance_score = Number(Math.min(1, hit.relevance_score + boostAmount).toFixed(4));
+        hit.author_boost_applied = Number(boostAmount.toFixed(4));
+      }
+    }
+    hits.sort(
+      (a, b) =>
+        b.relevance_score - a.relevance_score ||
+        b.semantic_score - a.semantic_score ||
+        String(a.row.id).localeCompare(String(b.row.id)),
+    );
+  }
+
+  return hits;
 }

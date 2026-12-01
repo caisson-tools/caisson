@@ -2,6 +2,7 @@ export type SwarmErrorCode =
   | 'INVALID_INPUT'
   | 'UNAUTHORIZED'
   | 'NOT_FOUND'
+  | 'CONFLICT'
   | 'LEASE_CONFLICT'
   | 'LEASE_EXPIRED'
   | 'STALE_BASE'

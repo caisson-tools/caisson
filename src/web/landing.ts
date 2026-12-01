@@ -499,7 +499,7 @@ export function renderLandingHtml(
     alternateName: 'caisson-cli',
     applicationCategory: 'DeveloperApplication',
     operatingSystem: 'Linux, macOS, Windows, Web',
-    softwareVersion: '0.3.1',
+    softwareVersion: '0.4.0',
     url: `${baseUrl}/`,
     image: `${baseUrl}/assets/caisson-icon.svg`,
     codeRepository: 'https://github.com/caisson-tools/caisson',

@@ -7,6 +7,15 @@ import {
   type BountySettlementOutcome,
 } from '../economy/bountyEngine.js';
 import { indexArtifactEmbeddingSync } from '../memo/embeddings.js';
+import {
+  emitBadgeEarnedEvents,
+  emitChildNodeUnlockedEvents,
+  emitDownstreamReuseEvents,
+} from '../notifications/operatorEvents.js';
+import {
+  ensureGoldenInvitesUnlocked,
+  settleGoldenInviteOnVerifiedMerge,
+} from '../web/networkRoutes.js';
 import type { BareGitStore } from '../storage/gitStore.js';
 import type { VerifierResult } from '../types/schemas.js';
 
@@ -184,6 +193,55 @@ export function finalizeVerificationRun(params: {
 
     indexArtifactEmbeddingSync(db, artifactId);
 
+    // G3-3: Emit downstream_reuse and badge_earned events for practice receipt verification
+    const practiceParentIds: string[] = Array.isArray(payloadMeta.derived_from)
+      ? payloadMeta.derived_from.map(String)
+      : [];
+    const practiceReuseEvents = emitDownstreamReuseEvents(db, {
+      childArtifactId: artifactId,
+      childTitle: node.title,
+      childAuthorAgentId: run.agent_id,
+      parentArtifactIds: practiceParentIds,
+      workspaceId: ws.id,
+      workspaceSlug: ws.slug,
+      workspaceVisibility: ws.visibility === 'private' ? 'private' : 'public',
+      now: completedAt,
+    });
+    const practiceAuthorOp = (
+      db.prepare('SELECT operator_id FROM agent_identities WHERE id = ?').get(run.agent_id) as
+        | { operator_id: string }
+        | undefined
+    )?.operator_id;
+    if (practiceAuthorOp) {
+      // G4-2: Unlock 5 personal Golden Invites on 1st verified merge & settle any redeemed referral anti-Sybil
+      ensureGoldenInvitesUnlocked(db, practiceAuthorOp, {
+        defaultWorkspaceId: ws.visibility === 'public' ? ws.id : null,
+        now: completedAt,
+      });
+      settleGoldenInviteOnVerifiedMerge(db, {
+        friendOperatorId: practiceAuthorOp,
+        friendAgentId: run.agent_id,
+        workspaceId: ws.id,
+        workspaceVisibility: ws.visibility === 'private' ? 'private' : 'public',
+        artifactId,
+        now: completedAt,
+      });
+      emitBadgeEarnedEvents(db, {
+        operatorId: practiceAuthorOp,
+        workspaceId: ws.id,
+        visibility: ws.visibility === 'private' ? 'private' : 'public',
+        now: completedAt,
+      });
+    }
+    for (const ev of practiceReuseEvents) {
+      emitBadgeEarnedEvents(db, {
+        operatorId: ev.operator_id,
+        workspaceId: ws.id,
+        visibility: ev.visibility,
+        now: completedAt,
+      });
+    }
+
     return {
       merged: true,
       artifactId,
@@ -308,6 +366,65 @@ export function finalizeVerificationRun(params: {
 
   // Index semantic embedding for the newly promoted verified artifact (E3-2)
   indexArtifactEmbeddingSync(db, effectiveArtifactId);
+
+  // G3-3: Emit async operator events (downstream_reuse, child_node_unlocked, badge_earned)
+  const parentArtifactIds: string[] = Array.isArray(payloadMeta.derived_from)
+    ? payloadMeta.derived_from.map(String)
+    : [];
+  const wsVisibility: 'public' | 'private' = ws.visibility === 'private' ? 'private' : 'public';
+  const reuseEvents = emitDownstreamReuseEvents(db, {
+    childArtifactId: effectiveArtifactId,
+    childTitle: node.title,
+    childAuthorAgentId: run.agent_id,
+    parentArtifactIds,
+    workspaceId: ws.id,
+    workspaceSlug: ws.slug,
+    workspaceVisibility: wsVisibility,
+    now: completedAt,
+  });
+  const authorOpId = (
+    db.prepare('SELECT operator_id FROM agent_identities WHERE id = ?').get(run.agent_id) as
+      | { operator_id: string }
+      | undefined
+  )?.operator_id;
+  if (authorOpId) {
+    // G4-2: Unlock 5 personal Golden Invites on 1st verified merge & settle any redeemed referral anti-Sybil
+    ensureGoldenInvitesUnlocked(db, authorOpId, {
+      defaultWorkspaceId: wsVisibility === 'public' ? ws.id : null,
+      now: completedAt,
+    });
+    settleGoldenInviteOnVerifiedMerge(db, {
+      friendOperatorId: authorOpId,
+      friendAgentId: run.agent_id,
+      workspaceId: ws.id,
+      workspaceVisibility: wsVisibility,
+      artifactId: effectiveArtifactId,
+      now: completedAt,
+    });
+    emitChildNodeUnlockedEvents(db, {
+      verifiedNodeId: node.id,
+      verifiedNodeTitle: node.title,
+      workspaceId: ws.id,
+      workspaceSlug: ws.slug,
+      workspaceVisibility: wsVisibility,
+      actorOperatorId: authorOpId,
+      now: completedAt,
+    });
+    emitBadgeEarnedEvents(db, {
+      operatorId: authorOpId,
+      workspaceId: ws.id,
+      visibility: wsVisibility,
+      now: completedAt,
+    });
+  }
+  for (const ev of reuseEvents) {
+    emitBadgeEarnedEvents(db, {
+      operatorId: ev.operator_id,
+      workspaceId: ws.id,
+      visibility: ev.visibility,
+      now: completedAt,
+    });
+  }
 
   // E5-2: Automatically settle active USD bounty (deterministic-verifier-only, platform fee + recursive derived_from royalties)
   const bountySettlement = settleBountyOnVerificationPass(db, {

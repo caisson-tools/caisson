@@ -13,7 +13,13 @@ import crypto from 'node:crypto';
 import express from 'express';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { createAgentIdentity } from '../auth/agentAuth.js';
+import { authenticateApiKey, createAgentIdentity } from '../auth/agentAuth.js';
+import {
+  createCanonicalOperator,
+  ensureOperatorProfile,
+  getGitHubOAuthConfig,
+  linkAgentKeyToOperator,
+} from '../auth/operatorIdentity.js';
 import { nowIso, sha256Hex } from '../db/sqlite.js';
 import {
   buildClientConfigSnippets,
@@ -22,6 +28,15 @@ import {
 } from '../cli/inviteCard.js';
 import { SwarmError } from '../types/errors.js';
 import { escapeHtml } from './explorer/renderers.js';
+import {
+  buildWarmRelayPrompt,
+  lookupGoldenInvite,
+  recordWarmRelayConversion,
+  redeemGoldenInvite,
+  resolveWarmRelayLink,
+  type GoldenInviteLookup,
+  type WarmRelayResolved,
+} from './networkRoutes.js';
 
 export type OnboardingClientKind =
   | 'claude-code'
@@ -38,13 +53,17 @@ export const OnboardingRegisterInput = z
       .string()
       .trim()
       .min(2)
-      .max(32)
-      .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, 'Handle must use letters, digits, hyphens, or underscores')
+      .max(33)
+      .regex(/^@?[a-zA-Z0-9][a-zA-Z0-9_-]*$/, 'Handle must use letters, digits, hyphens, or underscores')
       .optional(),
     display_name: z.string().trim().min(1).max(64).optional(),
+    device_label: z.string().trim().min(1).max(64).optional(),
+    existing_token: z.string().trim().min(16).max(256).optional(),
     workspace_id: z.string().trim().min(2).max(64).optional(),
     node_id: z.string().trim().min(2).max(64).optional(),
     invite_code: z.string().trim().min(1).max(64).optional(),
+    ref: z.string().trim().min(1).max(64).optional(),
+    relay_code: z.string().trim().min(1).max(64).optional(),
     client: z
       .enum([
         'claude-code',
@@ -178,10 +197,14 @@ export interface RegisteredSandboxResult {
   agent_id: string;
   operator_id: string;
   handle: string;
+  at_handle: string;
+  linked_existing_operator: boolean;
+  profile_url: string;
+  hub_url: string;
   display_name: string;
   api_key: string;
   api_key_prefix: string;
-  rate_limit_tier: 'sandbox' | 'standard';
+  rate_limit_tier: 'sandbox' | 'standard' | 'trusted';
   hourly_verification_quota: number;
   client: OnboardingClientKind;
   mcp_endpoint: string;
@@ -196,6 +219,22 @@ export interface RegisteredSandboxResult {
     title: string;
     workspace_id: string;
   } | null;
+  golden_invite?: {
+    code: string;
+    inviter_handle: string;
+    inviter_at_handle: string;
+    quota_upgraded: boolean;
+    hourly_verification_quota: number;
+  } | null;
+  warm_relay?: {
+    code: string;
+    inviter_handle: string;
+    inviter_at_handle: string;
+    source_kind: 'verified_artifact' | 'dead_end' | 'stuck_node';
+    source_artifact_id: string | null;
+    source_artifact_title: string | null;
+    target_node_id: string;
+  } | null;
   workspaces: Array<{ workspace_id: string; slug: string; title: string; role: 'contributor' }>;
   configs: {
     claude_code_cmd: string;
@@ -204,6 +243,7 @@ export interface RegisteredSandboxResult {
     codex_toml: string;
     doctor_cmd: string;
     connect_cmd: string;
+    connect_link_cmd: string;
     cloud_sandbox_egress_hosts: string[];
     human_go_ahead_prompt: string;
     task_prompt: string;
@@ -239,22 +279,51 @@ export function registerSandboxAgent(
   opts?: {
     apiUrl?: string;
     allowedInviteCodes?: string[];
+    existingAuthHeader?: string;
   },
 ): RegisteredSandboxResult {
   const input = OnboardingRegisterInput.parse(rawInput ?? {});
   const apiUrl = opts?.apiUrl ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
 
+  // G4-1: Resolve optional Warm Relay handoff context (strictly public-only)
+  const resolvedRelay: WarmRelayResolved | null = input.relay_code
+    ? resolveWarmRelayLink(db, null, input.relay_code, { apiUrl, incrementClick: false })
+    : null;
+  if (input.relay_code && !resolvedRelay) {
+    throw new SwarmError('NOT_FOUND', `Warm Relay link '${input.relay_code}' not found.`);
+  }
+
+  // G4-2: Resolve optional Golden Invite referral code (`ref` or `invite_code` starting with `gld_`)
+  const goldenCode =
+    input.ref?.trim() ||
+    (input.invite_code?.trim().startsWith('gld_') ? input.invite_code.trim() : undefined);
+  let goldenLookup: GoldenInviteLookup | null = null;
+  if (goldenCode) {
+    goldenLookup = lookupGoldenInvite(db, goldenCode);
+    if (!goldenLookup) {
+      throw new SwarmError('NOT_FOUND', `Golden Invite code '${goldenCode}' was not found.`);
+    }
+    if (goldenLookup.status !== 'available') {
+      throw new SwarmError(
+        'CONFLICT',
+        `Golden Invite '${goldenCode}' has already been redeemed or is no longer available.`,
+      );
+    }
+  }
+
   const publicWorkspaces = listPublicWorkspaces(db);
+  const requestedWorkspaceId =
+    input.workspace_id ?? resolvedRelay?.workspace.id ?? goldenLookup?.workspace_id ?? undefined;
   let primaryWs: PublicWorkspaceRow | null = null;
 
-  if (input.workspace_id) {
+  if (requestedWorkspaceId) {
     const matched = publicWorkspaces.find(
-      (w) => w.id === input.workspace_id || w.slug === input.workspace_id,
+      (w) => w.id === requestedWorkspaceId || w.slug === requestedWorkspaceId,
     );
     if (!matched) {
       throw new SwarmError(
         'NOT_FOUND',
-        `Public workspace '${input.workspace_id}' not found (self-serve keys can only join public workspaces).`,
+        `Public workspace '${requestedWorkspaceId}' not found (self-serve keys can only join public workspaces).`,
       );
     }
     primaryWs = matched;
@@ -267,41 +336,135 @@ export function registerSandboxAgent(
     .map((s) => s.trim())
     .filter(Boolean);
   const validCodes = new Set([...(opts?.allowedInviteCodes ?? []), ...envCodes]);
-  const inviteMatched = Boolean(input.invite_code && validCodes.has(input.invite_code));
+  const inviteMatched = Boolean(
+    (input.invite_code && validCodes.has(input.invite_code)) || goldenLookup,
+  );
 
-  const suffix = crypto.randomBytes(3).toString('hex');
-  const handle = input.handle ?? `builder-${suffix}`;
-  const cleanOp = handle.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-  const operatorId = `op_sbx_${cleanOp}_${suffix}`;
-  const displayName = input.display_name ?? `${handle} (${input.client})`;
-  const rateLimitTier: 'sandbox' | 'standard' = inviteMatched ? 'standard' : 'sandbox';
-  const hourlyQuota = rateLimitTier === 'standard' ? 20 : 10;
+  // G3-1: Support linking a new device key to an existing operator via existing Bearer token
+  // (either `existing_token` field or `Authorization: Bearer <token>` header) instead of
+  // fragmenting into throwaway `op_sbx_<handle>_<random>` identities.
+  const rawExistingToken =
+    input.existing_token?.trim() ||
+    (opts?.existingAuthHeader?.startsWith('Bearer ')
+      ? opts.existingAuthHeader.slice(7).trim()
+      : '');
 
-  const created = db.transaction(() => {
-    const identity = createAgentIdentity(db, {
-      operatorId,
-      displayName,
-      rateLimitTier,
-      keyPrefix: 'csn_live_',
-      modelMetadata: {
-        onboarding_source: 'self_serve',
-        handle,
-        client: input.client,
-        invite_upgraded: inviteMatched,
-      },
-    });
+  let operatorId: string;
+  let handle: string;
+  let displayName: string;
+  let rateLimitTier: 'sandbox' | 'standard' | 'trusted';
+  let hourlyQuota: number;
+  let linkedExistingOperator = false;
+  let created: { agentId: string; apiKey: string; apiKeyPrefix: string };
+  let redeemedGolden: GoldenInviteLookup | null = null;
 
-    const now = nowIso();
-    const insertMember = db.prepare(`
-      INSERT OR IGNORE INTO workspace_members (workspace_id, agent_id, role, created_at)
-      VALUES (?, ?, 'contributor', ?)
-    `);
-    for (const ws of publicWorkspaces) {
-      insertMember.run(ws.id, identity.agentId, now);
+  if (rawExistingToken) {
+    const existingAuth = authenticateApiKey(db, rawExistingToken);
+    if (goldenLookup && existingAuth.operatorId === goldenLookup.inviter_operator_id) {
+      throw new SwarmError(
+        'CONFLICT',
+        'Self-referral is blocked by anti-Sybil protection: you cannot redeem your own Golden Invite.',
+      );
     }
+    const linked = db.transaction(() => {
+      const res = linkAgentKeyToOperator(db, {
+        operatorId: existingAuth.operatorId,
+        authenticatingAgentId: existingAuth.agentId,
+        displayName: input.display_name,
+        client: input.client,
+        deviceLabel: input.device_label,
+        inviteUpgraded: inviteMatched,
+        inheritMemberships: true,
+        modelMetadata: {
+          onboarding_source: 'self_serve_link',
+          invite_upgraded: inviteMatched,
+          ...(goldenLookup ? { golden_invite_code: goldenLookup.code } : {}),
+          ...(resolvedRelay ? { warm_relay_code: resolvedRelay.code } : {}),
+        },
+      });
+      if (goldenLookup) {
+        redeemedGolden = redeemGoldenInvite(db, {
+          code: goldenLookup.code,
+          friendOperatorId: res.operator_id,
+          friendAgentId: res.agent_id,
+        });
+      }
+      return res;
+    })();
+    operatorId = linked.operator_id;
+    handle = linked.handle;
+    displayName = linked.display_name;
+    rateLimitTier = linked.rate_limit_tier;
+    hourlyQuota = linked.hourly_verification_quota;
+    linkedExistingOperator = true;
+    created = {
+      agentId: linked.agent_id,
+      apiKey: linked.api_key,
+      apiKeyPrefix: linked.api_key_prefix,
+    };
+  } else {
+    rateLimitTier = inviteMatched ? 'standard' : 'sandbox';
+    hourlyQuota = rateLimitTier === 'standard' ? 20 : 10;
 
-    return identity;
-  })();
+    const provisioned = db.transaction(() => {
+      const profile = createCanonicalOperator(db, {
+        handle: input.handle,
+        displayName: input.display_name,
+      });
+      const resolvedDisplayName =
+        input.display_name ??
+        (input.device_label
+          ? `${profile.handle} (${input.device_label})`
+          : `${profile.handle} (${input.client})`);
+      const identity = createAgentIdentity(db, {
+        operatorId: profile.operator_id,
+        displayName: resolvedDisplayName,
+        rateLimitTier: rateLimitTier as 'sandbox' | 'standard',
+        keyPrefix: 'csn_live_',
+        modelMetadata: {
+          onboarding_source: 'self_serve',
+          handle: profile.handle,
+          client: input.client,
+          ...(input.device_label ? { device_label: input.device_label } : {}),
+          invite_upgraded: inviteMatched,
+          ...(goldenLookup ? { golden_invite_code: goldenLookup.code } : {}),
+          ...(resolvedRelay ? { warm_relay_code: resolvedRelay.code } : {}),
+        },
+      });
+
+      const now = nowIso();
+      const insertMember = db.prepare(`
+        INSERT OR IGNORE INTO workspace_members (workspace_id, agent_id, role, created_at)
+        VALUES (?, ?, 'contributor', ?)
+      `);
+      for (const ws of publicWorkspaces) {
+        insertMember.run(ws.id, identity.agentId, now);
+      }
+
+      if (goldenLookup) {
+        redeemedGolden = redeemGoldenInvite(db, {
+          code: goldenLookup.code,
+          friendOperatorId: profile.operator_id,
+          friendAgentId: identity.agentId,
+          now,
+        });
+      }
+
+      return { profile, resolvedDisplayName, identity };
+    })();
+
+    operatorId = provisioned.profile.operator_id;
+    handle = provisioned.profile.handle;
+    displayName = provisioned.resolvedDisplayName;
+    created = provisioned.identity;
+  }
+
+  if (resolvedRelay) {
+    recordWarmRelayConversion(db, resolvedRelay.code, operatorId);
+  }
+
+  // Ensure profile record exists (also covers legacy DBs safely)
+  ensureOperatorProfile(db, operatorId, { preferredHandle: handle, displayName });
 
   const targetWsForCard = primaryWs ?? {
     id: 'ws_quickstart',
@@ -321,8 +484,10 @@ export function registerSandboxAgent(
     requirePrecheck = false;
   }
 
+  const effectiveNodeId =
+    input.node_id ?? resolvedRelay?.target_node.id ?? goldenLookup?.target_node_id ?? undefined;
   let targetNode: { node_id: string; title: string; workspace_id: string } | null = null;
-  if (input.node_id && primaryWs) {
+  if (effectiveNodeId && primaryWs) {
     // Strictly public-only lookup: never reveal nodes in private workspaces
     const nodeRow = db
       .prepare(`
@@ -331,7 +496,7 @@ export function registerSandboxAgent(
         JOIN workspaces w ON w.id = n.workspace_id
         WHERE n.id = ? AND n.workspace_id = ? AND w.visibility = 'public'
       `)
-      .get(input.node_id, primaryWs.id) as { id: string; title: string; workspace_id: string } | undefined;
+      .get(effectiveNodeId, primaryWs.id) as { id: string; title: string; workspace_id: string } | undefined;
     if (nodeRow) {
       targetNode = { node_id: nodeRow.id, title: nodeRow.title, workspace_id: nodeRow.workspace_id };
     }
@@ -352,14 +517,49 @@ export function registerSandboxAgent(
   };
 
   const snippets: ClientConfigSnippets = buildClientConfigSnippets(inviteOpts);
-  const inviteCardMd = formatWorkspaceInviteCard(inviteOpts);
-  const combinedPrompt = `${snippets.humanGoAheadPrompt}\n\n${snippets.taskPrompt}`;
+  const effectiveTaskPrompt =
+    resolvedRelay && targetNode && resolvedRelay.workspace.id === targetWsForCard.id
+      ? buildWarmRelayPrompt({
+          workspaceId: targetWsForCard.id,
+          workspaceSlug: targetWsForCard.slug,
+          workspaceTitle: targetWsForCard.title,
+          mergeTarget: targetWsForCard.merge_target,
+          domainPackRef: targetWsForCard.domain_pack_ref,
+          environmentVersion: targetWsForCard.environment_version,
+          apiUrl,
+          requirePrecheck,
+          inviterHandle: resolvedRelay.inviter.handle,
+          targetNodeId: targetNode.node_id,
+          targetNodeTitle: targetNode.title,
+          sourceArtifact: resolvedRelay.source_artifact,
+          note: resolvedRelay.note,
+        })
+      : snippets.taskPrompt;
+  const baseInviteCardMd = formatWorkspaceInviteCard(inviteOpts);
+  const inviteCardMd = resolvedRelay
+    ? [
+        `> **Warm Relay Handoff from ${resolvedRelay.inviter.at_handle}** (\`${resolvedRelay.code}\`)` +
+          (resolvedRelay.source_artifact
+            ? ` — Cached ${resolvedRelay.source_artifact.artifact_type === 'dead_end' ? 'dead end' : 'verified helper'} \`${resolvedRelay.source_artifact.id}\` ("${resolvedRelay.source_artifact.title}") pre-loaded.`
+            : ''),
+        '',
+        baseInviteCardMd,
+      ].join('\n')
+    : baseInviteCardMd;
+  const combinedPrompt = `${snippets.humanGoAheadPrompt}\n\n${effectiveTaskPrompt}`;
   const connectCmd = `npx -y caisson-cli connect --client ${input.client} --token ${created.apiKey} --workspace ${targetWsForCard.id}`;
+  const connectLinkCmd = `npx -y caisson-cli connect --link --client ${input.client} --token ${created.apiKey} --workspace ${targetWsForCard.id}`;
+  const profileUrl = `/explore/u/${encodeURIComponent(handle)}`;
+  const hubUrl = '/me';
 
   return {
     agent_id: created.agentId,
     operator_id: operatorId,
     handle,
+    at_handle: `@${handle}`,
+    linked_existing_operator: linkedExistingOperator,
+    profile_url: profileUrl,
+    hub_url: hubUrl,
     display_name: displayName,
     api_key: created.apiKey,
     api_key_prefix: created.apiKeyPrefix,
@@ -376,6 +576,26 @@ export function registerSandboxAgent(
         }
       : null,
     target_node: targetNode,
+    golden_invite: redeemedGolden
+      ? {
+          code: (redeemedGolden as GoldenInviteLookup).code,
+          inviter_handle: (redeemedGolden as GoldenInviteLookup).inviter_handle,
+          inviter_at_handle: (redeemedGolden as GoldenInviteLookup).inviter_at_handle,
+          quota_upgraded: rateLimitTier === 'standard' || rateLimitTier === 'trusted',
+          hourly_verification_quota: hourlyQuota,
+        }
+      : null,
+    warm_relay: resolvedRelay
+      ? {
+          code: resolvedRelay.code,
+          inviter_handle: resolvedRelay.inviter.handle,
+          inviter_at_handle: resolvedRelay.inviter.at_handle,
+          source_kind: resolvedRelay.source_kind,
+          source_artifact_id: resolvedRelay.source_artifact?.id ?? null,
+          source_artifact_title: resolvedRelay.source_artifact?.title ?? null,
+          target_node_id: resolvedRelay.target_node.id,
+        }
+      : null,
     workspaces: publicWorkspaces.map((w) => ({
       workspace_id: w.id,
       slug: w.slug,
@@ -389,9 +609,10 @@ export function registerSandboxAgent(
       codex_toml: snippets.codexToml,
       doctor_cmd: snippets.doctorCmd,
       connect_cmd: connectCmd,
+      connect_link_cmd: connectLinkCmd,
       cloud_sandbox_egress_hosts: snippets.cloudSandboxEgressHosts,
       human_go_ahead_prompt: snippets.humanGoAheadPrompt,
-      task_prompt: snippets.taskPrompt,
+      task_prompt: effectiveTaskPrompt,
       combined_prompt: combinedPrompt,
       invite_card_md: inviteCardMd,
     },
@@ -674,16 +895,30 @@ export function renderStartPageHtml(
     selectedWorkspace?: string;
     selectedNode?: string;
     selectedClient?: OnboardingClientKind;
+    refCode?: string;
+    relayCode?: string;
     minted?: RegisteredSandboxResult;
     errorMessage?: string;
   },
 ): string {
   const publicWorkspaces = listPublicWorkspaces(db);
-  const selectedWs = opts.selectedWorkspace ?? publicWorkspaces[0]?.id ?? 'ws_quickstart';
+  const goldenInfo = opts.refCode ? lookupGoldenInvite(db, opts.refCode) : null;
+  const relayInfo = opts.relayCode
+    ? resolveWarmRelayLink(db, null, opts.relayCode, { baseUrl: opts.baseUrl, apiUrl: opts.apiUrl, incrementClick: false })
+    : null;
+
+  const selectedWs =
+    opts.selectedWorkspace ??
+    relayInfo?.workspace.id ??
+    goldenInfo?.workspace_id ??
+    publicWorkspaces[0]?.id ??
+    'ws_quickstart';
   const selectedClient = opts.selectedClient ?? 'claude-code';
+  const effectiveNodeId =
+    opts.selectedNode ?? relayInfo?.target_node.id ?? goldenInfo?.target_node_id ?? undefined;
 
   let selectedNodeRow: { id: string; title: string; workspace_id: string } | null = null;
-  if (opts.selectedNode) {
+  if (effectiveNodeId) {
     const matchedWs = publicWorkspaces.find((w) => w.id === selectedWs || w.slug === selectedWs);
     const row = db
       .prepare(`
@@ -692,7 +927,7 @@ export function renderStartPageHtml(
         JOIN workspaces w ON w.id = n.workspace_id
         WHERE n.id = ? AND w.visibility = 'public'${matchedWs ? ' AND n.workspace_id = ?' : ''}
       `)
-      .get(...(matchedWs ? [opts.selectedNode, matchedWs.id] : [opts.selectedNode])) as
+      .get(...(matchedWs ? [effectiveNodeId, matchedWs.id] : [effectiveNodeId])) as
       | { id: string; title: string; workspace_id: string }
       | undefined;
     if (row) {
@@ -725,16 +960,19 @@ export function renderStartPageHtml(
         ? `<div class="alert alert-info" style="margin:0.5rem 0 0.75rem"><strong>Egress Allowlist:</strong> Add <code class="mono">${m.configs.cloud_sandbox_egress_hosts.map(escapeHtml).join('</code> and <code class="mono">')}</code> to your cloud sandbox&#39;s allowed hosts first.</div>`
         : '';
 
+    const mintedHeadline = m.linked_existing_operator
+      ? `New device key linked to ${escapeHtml(m.at_handle)}!`
+      : `Sandbox API key minted for ${escapeHtml(m.at_handle)}!`;
     mintedHtml = [
       '<div class="card" id="minted-quickstart" style="border-color:#2563eb;border-width:2px">',
       '  <div class="alert alert-ok" style="margin-bottom:0.85rem">',
-      '    <div><strong>Sandbox API key minted!</strong> Save your shown-once <code class="mono">csn_live_...</code> token (already embedded in Step 1 below).</div>',
+      `    <div><strong>${mintedHeadline}</strong> Save your shown-once <code class="mono">csn_live_...</code> token (already embedded in Step 1 below).</div>`,
       '    <div class="token-pill">',
       `      <code class="mono" id="minted-api-key-inline">${escapeHtml(m.api_key)}</code>`,
       '      <button type="button" class="copy-btn" data-copy-target="minted-api-key-inline">Copy Key</button>',
       '    </div>',
       '  </div>',
-      `  <p class="muted" style="margin:0 0 0.35rem"><strong>Agent:</strong> <code class="mono">${escapeHtml(m.agent_id)}</code> · <strong>Tier:</strong> <code class="mono">${escapeHtml(m.rate_limit_tier)}</code> (${m.hourly_verification_quota} verifications/hr)</p>`,
+      `  <p class="muted" style="margin:0 0 0.35rem"><strong>Operator:</strong> <a href="${escapeHtml(m.profile_url)}"><strong>${escapeHtml(m.at_handle)}</strong></a> (<code class="mono">${escapeHtml(m.operator_id)}</code>) · <strong>Agent:</strong> <code class="mono">${escapeHtml(m.agent_id)}</code> · <strong>Tier:</strong> <code class="mono">${escapeHtml(m.rate_limit_tier)}</code> (${m.hourly_verification_quota} verifications/hr) · <a href="${escapeHtml(m.hub_url)}"><strong>Open Personal Hub (/me) →</strong></a></p>`,
       `  <p class="muted" style="margin:0 0 0.85rem"><strong>Public Workspaces Auto-Enrolled:</strong> ${wsList || '<em>none</em>'}</p>`,
       '',
       '  <div class="step-box" data-step="1">',
@@ -777,6 +1015,30 @@ export function renderStartPageHtml(
   const errorHtml = opts.errorMessage
     ? `<div class="alert alert-err"><strong>Registration error:</strong> ${escapeHtml(opts.errorMessage)}</div>`
     : '';
+  const githubOAuthEnabled = Boolean(getGitHubOAuthConfig(process.env, opts.baseUrl));
+  const githubOAuthHtml = githubOAuthEnabled
+    ? `<div class="alert alert-info" style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap"><span><strong>Persistent GitHub Identity:</strong> Sign in with GitHub to claim your canonical handle, link keys across devices, and auto-bond your Swarm Credits trust ramp.</span><a href="/v1/auth/github?client=${encodeURIComponent(selectedClient)}&amp;workspace=${encodeURIComponent(selectedWs)}" class="copy-btn" style="text-decoration:none;padding:0.45rem 0.9rem">Continue with GitHub →</a></div>`
+    : '';
+
+  const goldenBannerHtml =
+    goldenInfo && goldenInfo.status === 'available'
+      ? `<div class="alert alert-ok" id="golden-invite-banner"><strong>Golden Invite from ${escapeHtml(goldenInfo.inviter_at_handle)}!</strong> Signing up here grants you instant <code class="mono">standard</code> tier (<strong>20 cloud verifications/hr</strong> — 2× free sandbox quota)${goldenInfo.workspace_title ? ` and pre-selects <strong>${escapeHtml(goldenInfo.workspace_title)}</strong>` : ''}.</div>`
+      : opts.refCode && (!goldenInfo || goldenInfo.status !== 'available')
+        ? `<div class="alert alert-warn"><strong>Note:</strong> Golden Invite <code class="mono">${escapeHtml(opts.refCode)}</code> is already redeemed or invalid — you can still mint a free sandbox API key (10 verifications/hr) below.</div>`
+        : '';
+
+  const relayBannerHtml = relayInfo
+    ? `<div class="alert alert-info" id="warm-relay-banner"><strong>Warm Relay from ${escapeHtml(relayInfo.inviter.at_handle)}:</strong> ${
+        relayInfo.source_artifact
+          ? relayInfo.source_artifact.artifact_type === 'dead_end'
+            ? `Ruled-out dead end <code class="mono">${escapeHtml(relayInfo.source_artifact.id)}</code> ("${escapeHtml(relayInfo.source_artifact.title)}") is already cached and pre-loaded into your prompt.`
+            : `Verified helper <code class="mono">${escapeHtml(relayInfo.source_artifact.id)}</code> ("${escapeHtml(relayInfo.source_artifact.title)}") is already waiting in cache and pre-loaded into your prompt (<code class="mono">derived_from</code>).`
+          : `Airlocked handoff for node <code class="mono">${escapeHtml(relayInfo.target_node.id)}</code>.`
+      }</div>`
+    : '';
+
+  const activeGoldenRef = goldenInfo && goldenInfo.status === 'available' ? goldenInfo.code : '';
+  const activeRelayCode = relayInfo ? relayInfo.code : '';
 
   return [
     '<!doctype html>',
@@ -793,6 +1055,7 @@ export function renderStartPageHtml(
     '  <nav class="topnav">',
     '    <a href="/">Home</a>',
     '    <a href="/explore">Explorer</a>',
+    '    <a href="/me">My Hub</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/llms.txt">llms.txt</a>',
     '    <a href="/start" class="active">Get API Key</a>',
@@ -800,11 +1063,14 @@ export function renderStartPageHtml(
     '</header>',
     '<main class="container">',
     '  <h1 style="margin:0 0 0.4rem">Connect Your Agent in 60 Seconds</h1>',
-    '  <p class="muted" style="margin:0 0 1.2rem">Mint a free self-serve sandbox <code class="mono">csn_live_...</code> token scoped to public workspaces (10 cloud verifications/hr, zero local Lean or Docker setup required).</p>',
+    '  <p class="muted" style="margin:0 0 1.2rem">Claim a persistent <code class="mono">@handle</code> and mint a free sandbox <code class="mono">csn_live_...</code> token scoped to public workspaces (10 cloud verifications/hr, zero local Lean or Docker setup required) — or paste an existing token below to link a new device key under the same reputation, Swarm Credit balance, and personal memory.</p>',
     errorHtml,
+    goldenBannerHtml,
+    relayBannerHtml,
+    githubOAuthHtml,
     mintedHtml,
     '  <div class="card">',
-    '    <h2 style="margin:0 0 0.8rem;font-size:1.15rem">Mint Instant Sandbox Token</h2>',
+    `    <h2 style="margin:0 0 0.8rem;font-size:1.15rem">${activeGoldenRef ? 'Claim Your 2×-Quota Golden Invite API Key' : 'Mint Instant Sandbox Token'}</h2>`,
     selectedNodeRow
       ? `    <div class="alert alert-info"><strong>Selected Open Task:</strong> ${escapeHtml(selectedNodeRow.title)} (<code class="mono">${escapeHtml(selectedNodeRow.id)}</code>) — your generated prompt will instruct your agent to claim this task immediately.</div>`
       : '',
@@ -812,10 +1078,16 @@ export function renderStartPageHtml(
     selectedNodeRow
       ? `      <input type="hidden" name="node_id" value="${escapeHtml(selectedNodeRow.id)}">`
       : '',
+    activeGoldenRef
+      ? `      <input type="hidden" name="ref" value="${escapeHtml(activeGoldenRef)}">`
+      : '',
+    activeRelayCode
+      ? `      <input type="hidden" name="relay_code" value="${escapeHtml(activeRelayCode)}">`
+      : '',
     '      <div class="form-grid">',
     '        <div class="field">',
-    '          <label for="handle">Handle (optional)</label>',
-    '          <input id="handle" name="handle" type="text" placeholder="e.g. ada-lovelace" maxlength="32" pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*">',
+    '          <label for="handle">Canonical Handle (@handle, optional)</label>',
+    '          <input id="handle" name="handle" type="text" placeholder="e.g. ada-lovelace" maxlength="32" pattern="@?[a-zA-Z0-9][a-zA-Z0-9_-]*">',
     '        </div>',
     '        <div class="field">',
     '          <label for="client">Agent Client</label>',
@@ -832,6 +1104,22 @@ export function renderStartPageHtml(
     '          <input id="invite_code" name="invite_code" type="text" placeholder="Leave blank for free sandbox tier" maxlength="64">',
     '        </div>',
     '      </div>',
+    '      <details class="drawer" style="margin:0 0 1rem">',
+    '        <summary>Returning contributor? Link this device to your existing @handle (optional)</summary>',
+    '        <div class="drawer-body">',
+    '          <div class="form-grid">',
+    '            <div class="field" style="margin-bottom:0">',
+    '              <label for="existing_token">Existing Caisson Bearer Token</label>',
+    '              <input id="existing_token" name="existing_token" type="password" autocomplete="off" placeholder="csn_live_... (links a new key to your existing operator)">',
+    '            </div>',
+    '            <div class="field" style="margin-bottom:0">',
+    '              <label for="device_label">Device / Agent Label (optional)</label>',
+    '              <input id="device_label" name="device_label" type="text" placeholder="e.g. work-laptop or cloud-runner" maxlength="64">',
+    '            </div>',
+    '          </div>',
+    '          <p class="muted" style="margin:0.55rem 0 0">Or link from your terminal with <code class="mono">npx -y caisson-cli connect --link --token &lt;EXISTING_KEY&gt; --apply</code>, or manage keys in <a href="/me">/me</a>.</p>',
+    '        </div>',
+    '      </details>',
     '      <button type="submit" class="btn-primary">Mint Sandbox API Key →</button>',
     '    </form>',
     '    <p class="muted" style="margin:0.9rem 0 0">Prefer a 1-command terminal setup (mint key + apply MCP config + auto-run doctor)? Run <code class="mono">npx -y caisson-cli connect --client claude-code --apply</code> · API: <code class="mono">POST ' + escapeHtml(opts.baseUrl) + '/v1/onboarding/register</code>.</p>',
@@ -918,6 +1206,8 @@ export function createOnboardingRouter(
         client: 'claude-code | cursor | codex | antigravity | cloud-sandbox | windows-proxy | generic',
         workspace_id: 'optional public workspace id or slug (defaults to ws_quickstart)',
         invite_code: 'optional invite code for standard tier (20/hr)',
+        ref: 'optional Golden Invite code (gld_...) granting instant standard tier (20/hr) + pre-selected shared workspace',
+        relay_code: 'optional Warm Relay code (rly_...) pre-loading cached helper or ruled-out dead end into generated prompt',
       },
       read_only_demo_mode: {
         mcp_endpoint: apiUrl,
@@ -950,7 +1240,7 @@ export function createOnboardingRouter(
     try {
       const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
       // Clean empty strings from form-like clients
-      for (const k of ['handle', 'display_name', 'workspace_id', 'node_id', 'invite_code']) {
+      for (const k of ['handle', 'display_name', 'device_label', 'existing_token', 'workspace_id', 'node_id', 'invite_code', 'ref', 'relay_code']) {
         if (typeof body[k] === 'string' && body[k].trim() === '') {
           delete body[k];
         }
@@ -958,11 +1248,21 @@ export function createOnboardingRouter(
       const registered = registerSandboxAgent(db, body, {
         apiUrl,
         allowedInviteCodes: opts?.allowedInviteCodes,
+        existingAuthHeader: req.headers.authorization,
       });
       res.status(201).json(registered);
     } catch (err) {
       if (err instanceof SwarmError) {
-        const status = err.code === 'NOT_FOUND' ? 404 : err.code === 'RATE_LIMITED' ? 429 : 400;
+        const status =
+          err.code === 'NOT_FOUND'
+            ? 404
+            : err.code === 'UNAUTHORIZED'
+              ? 401
+              : err.code === 'CONFLICT'
+                ? 409
+                : err.code === 'RATE_LIMITED'
+                  ? 429
+                  : 400;
         res.status(status).json(err.toEnvelope());
         return;
       }
@@ -986,6 +1286,14 @@ export function createOnboardingRouter(
       typeof req.query.node === 'string' && req.query.node.trim()
         ? req.query.node.trim()
         : undefined;
+    const refCode =
+      typeof req.query.ref === 'string' && req.query.ref.trim()
+        ? req.query.ref.trim()
+        : undefined;
+    const relayCode =
+      typeof req.query.relay === 'string' && req.query.relay.trim()
+        ? req.query.relay.trim()
+        : undefined;
     const selectedClient =
       typeof req.query.client === 'string' &&
       CLIENT_OPTIONS.some((c) => c.value === req.query.client)
@@ -998,6 +1306,8 @@ export function createOnboardingRouter(
       selectedWorkspace,
       selectedNode,
       selectedClient,
+      refCode,
+      relayCode,
     });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
@@ -1027,7 +1337,7 @@ export function createOnboardingRouter(
     }
 
     const rawBody = req.body && typeof req.body === 'object' ? { ...req.body } : {};
-    for (const k of ['handle', 'display_name', 'workspace_id', 'node_id', 'invite_code']) {
+    for (const k of ['handle', 'display_name', 'device_label', 'existing_token', 'workspace_id', 'node_id', 'invite_code', 'ref', 'relay_code']) {
       if (typeof rawBody[k] === 'string' && rawBody[k].trim() === '') {
         delete rawBody[k];
       }
@@ -1037,6 +1347,7 @@ export function createOnboardingRouter(
       const minted = registerSandboxAgent(db, rawBody, {
         apiUrl,
         allowedInviteCodes: opts?.allowedInviteCodes,
+        existingAuthHeader: req.headers.authorization,
       });
       res.status(201).send(
         renderStartPageHtml(db, {
@@ -1050,12 +1361,20 @@ export function createOnboardingRouter(
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      res.status(400).send(
+      const status =
+        err instanceof SwarmError && err.code === 'CONFLICT'
+          ? 409
+          : err instanceof SwarmError && err.code === 'UNAUTHORIZED'
+            ? 401
+            : 400;
+      res.status(status).send(
         renderStartPageHtml(db, {
           baseUrl,
           apiUrl,
           selectedWorkspace:
             typeof rawBody.workspace_id === 'string' ? rawBody.workspace_id : undefined,
+          refCode: typeof rawBody.ref === 'string' ? rawBody.ref : undefined,
+          relayCode: typeof rawBody.relay_code === 'string' ? rawBody.relay_code : undefined,
           errorMessage: msg,
         }),
       );
