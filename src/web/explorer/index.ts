@@ -15,11 +15,19 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import type Database from 'better-sqlite3';
+import { parseSkillsJson } from '../../admin/workspaceAdmin.js';
 import { computePilotReport } from '../../analytics/metrics.js';
 import { getArtifactLineage } from '../../memo/artifactIndex.js';
 import { defaultDomainPackRegistry } from '../../packs/index.js';
 import type { BareGitStore } from '../../storage/gitStore.js';
 import { computeDagLayout, renderDagSvg } from './dagLayout.js';
+import {
+  formatCategoryLabel,
+  formatDifficultyLabel,
+  parseDiscoveryFilter,
+  queryPublicDiscovery,
+  type DiscoveryFilter,
+} from './discovery.js';
 import {
   escapeHtml,
   formatDurationLabel,
@@ -256,51 +264,151 @@ function getPublicWorkspace(db: Database.Database, slugOrId: string): any | null
   return ws ?? null;
 }
 
+function buildExploreQueryHref(
+  pathname: string,
+  base: DiscoveryFilter,
+  overrides: Partial<Record<'q' | 'category' | 'skill' | 'difficulty' | 'zero_setup' | 'has_open' | 'workspace', string | boolean | null>>,
+): string {
+  const params = new URLSearchParams();
+  const merged = {
+    q: base.q ?? null,
+    category: base.category ?? null,
+    skill: base.skill ?? null,
+    difficulty: base.difficulty ?? null,
+    zero_setup: Boolean(base.zero_setup),
+    has_open: Boolean(base.has_open),
+    workspace: base.workspace ?? null,
+    ...overrides,
+  };
+  if (typeof merged.q === 'string' && merged.q.trim()) params.set('q', merged.q.trim());
+  if (typeof merged.category === 'string' && merged.category.trim()) params.set('category', merged.category.trim());
+  if (typeof merged.skill === 'string' && merged.skill.trim()) params.set('skill', merged.skill.trim());
+  if (typeof merged.difficulty === 'string' && merged.difficulty.trim()) params.set('difficulty', merged.difficulty.trim());
+  if (merged.zero_setup) params.set('zero_setup', '1');
+  if (merged.has_open) params.set('has_open', '1');
+  if (typeof merged.workspace === 'string' && merged.workspace.trim()) params.set('workspace', merged.workspace.trim());
+  const qs = params.toString();
+  return qs ? `${pathname}?${qs}` : pathname;
+}
+
+function renderDiscoveryFilterBar(
+  pathname: '/explore' | '/explore/tasks',
+  filter: DiscoveryFilter,
+  facets: ReturnType<typeof queryPublicDiscovery>['facets'],
+): string {
+  const hasAnyFilter = Boolean(
+    filter.q || filter.category || filter.skill || filter.difficulty || filter.zero_setup || filter.has_open || filter.workspace,
+  );
+
+  const hiddenFields: string[] = [];
+  if (filter.category) hiddenFields.push(`<input type="hidden" name="category" value="${escapeHtml(filter.category)}">`);
+  if (filter.skill) hiddenFields.push(`<input type="hidden" name="skill" value="${escapeHtml(filter.skill)}">`);
+  if (filter.difficulty) hiddenFields.push(`<input type="hidden" name="difficulty" value="${escapeHtml(filter.difficulty)}">`);
+  if (filter.zero_setup) hiddenFields.push('<input type="hidden" name="zero_setup" value="1">');
+  if (filter.has_open && pathname === '/explore') hiddenFields.push('<input type="hidden" name="has_open" value="1">');
+  if (filter.workspace) hiddenFields.push(`<input type="hidden" name="workspace" value="${escapeHtml(filter.workspace)}">`);
+
+  const categoryPills = [
+    `<a class="pill${!filter.category ? ' active' : ''}" href="${escapeHtml(buildExploreQueryHref(pathname, filter, { category: null }))}">All Categories</a>`,
+    ...facets.categories.map((c) => {
+      const active = filter.category === c.value;
+      const href = buildExploreQueryHref(pathname, filter, { category: active ? null : c.value });
+      return `<a class="pill${active ? ' active' : ''}" href="${escapeHtml(href)}">${escapeHtml(c.label)} (${c.count})</a>`;
+    }),
+  ].join('\n');
+
+  const diffPills = [
+    `<a class="pill${!filter.difficulty ? ' active' : ''}" href="${escapeHtml(buildExploreQueryHref(pathname, filter, { difficulty: null }))}">All Tiers</a>`,
+    ...facets.difficulties.map((d) => {
+      const active = filter.difficulty === d.value;
+      const href = buildExploreQueryHref(pathname, filter, { difficulty: active ? null : d.value });
+      return `<a class="pill${active ? ' active' : ''}" href="${escapeHtml(href)}">${escapeHtml(d.label)}</a>`;
+    }),
+  ].join('\n');
+
+  const skillPills = facets.skills
+    .slice(0, 14)
+    .map((s) => {
+      const active = filter.skill === s.value;
+      const href = buildExploreQueryHref(pathname, filter, { skill: active ? null : s.value });
+      return `<a class="pill${active ? ' active' : ''}" href="${escapeHtml(href)}">#${escapeHtml(s.value)}</a>`;
+    })
+    .join('\n');
+
+  const zeroSetupHref = buildExploreQueryHref(pathname, filter, { zero_setup: !filter.zero_setup });
+  const hasOpenHref = buildExploreQueryHref(pathname, filter, { has_open: !filter.has_open });
+
+  return [
+    '<section class="filter-bar" aria-label="Filter Public Workspaces and Tasks">',
+    `  <form method="GET" action="${pathname}" class="search-row">`,
+    `    <input class="search-input" type="search" name="q" value="${escapeHtml(filter.q ?? '')}" placeholder="${pathname === '/explore/tasks' ? 'Search open tasks by skill, keyword, theorem, or workspace…' : 'Search public workspaces by title, skill, language, or pack…'}" aria-label="Search">`,
+    ...hiddenFields,
+    '    <button type="submit" class="btn-filter">Search</button>',
+    hasAnyFilter ? `    <a class="pill" href="${pathname}">Clear filters</a>` : '',
+    '  </form>',
+    '  <div class="pill-group">',
+    '    <span class="pill-label">Category:</span>',
+    categoryPills,
+    '  </div>',
+    '  <div class="pill-group">',
+    '    <span class="pill-label">Difficulty:</span>',
+    diffPills,
+    `    <a class="pill${filter.zero_setup ? ' active' : ''}" href="${escapeHtml(zeroSetupHref)}">⚡ Zero Setup Only</a>`,
+    pathname === '/explore'
+      ? `    <a class="pill${filter.has_open ? ' active' : ''}" href="${escapeHtml(hasOpenHref)}">Has Open Tasks</a>`
+      : '',
+    '  </div>',
+    skillPills
+      ? [
+          '  <div class="pill-group">',
+          '    <span class="pill-label">Skills:</span>',
+          skillPills,
+          '  </div>',
+        ].join('\n')
+      : '',
+    '</section>',
+  ].join('\n');
+}
+
 export function renderExplorerHomeHtml(
   db: Database.Database,
   baseUrl = 'https://caisson.tools',
+  filter: DiscoveryFilter = {},
 ): string {
   const trimmedBase = baseUrl.replace(/\/+$/, '');
-  const workspaces = db
-    .prepare(`
-      SELECT id, slug, title, problem_statement_md, domain_pack_ref, merge_target,
-             environment_version, environment_lock_hash, updated_at
-      FROM workspaces
-      WHERE visibility = 'public'
-      ORDER BY updated_at DESC, id ASC
-    `)
-    .all() as any[];
+  const discovery = queryPublicDiscovery(db, filter, trimmedBase);
+  const { workspaces, facets, summary } = discovery;
 
   const cards = workspaces.map((ws) => {
-    const counts = db
-      .prepare('SELECT status, COUNT(*) AS cnt FROM nodes WHERE workspace_id = ? GROUP BY status')
-      .all(ws.id) as Array<{ status: string; cnt: number }>;
-    const countOf = (st: string) => counts.find((c) => c.status === st)?.cnt ?? 0;
-    const artCount = (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM artifacts WHERE workspace_id = ? AND visibility = 'public' AND artifact_type <> 'dead_end'`,
-        )
-        .get(ws.id) as { cnt: number }
-    ).cnt;
-    const summaryLine = String(ws.problem_statement_md ?? '').split('\n')[0] || ws.title;
+    const skillChips = ws.skills
+      .slice(0, 6)
+      .map(
+        (sk) =>
+          `<a class="skill-tag" href="${escapeHtml(buildExploreQueryHref('/explore', filter, { skill: sk }))}">#${escapeHtml(sk)}</a>`,
+      )
+      .join(' ');
 
     return [
       `<div class="card">`,
-      `  <h2 style="margin:0 0 0.35rem;font-size:1.1rem"><a href="/explore/w/${encodeURIComponent(ws.slug)}">${escapeHtml(ws.title)}</a></h2>`,
-      `  <div class="mono muted" style="margin-bottom:0.5rem">${escapeHtml(ws.id)} · ${escapeHtml(ws.domain_pack_ref ?? 'generic-byov')}</div>`,
-      `  <p style="margin:0.4rem 0 0.8rem;font-size:0.9rem">${renderLatexProse(summaryLine.slice(0, 200))}</p>`,
-      `  <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin-bottom:0.7rem">`,
-      `    <span class="badge badge-open">${countOf('open')} open</span>`,
-      `    <span class="badge badge-verified">${countOf('verified')} verified</span>`,
-      `    <span class="badge badge-claimed">${countOf('claimed')} claimed</span>`,
-      `    <span class="badge badge-specialty">${artCount} artifacts</span>`,
+      `  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.5rem;flex-wrap:wrap">`,
+      `    <h2 style="margin:0 0 0.3rem;font-size:1.08rem"><a href="/explore/w/${encodeURIComponent(ws.slug)}">${escapeHtml(ws.title)}</a></h2>`,
+      `    <span class="badge badge-diff-${escapeHtml(ws.difficulty)}">${escapeHtml(formatDifficultyLabel(ws.difficulty))} · ~${ws.estimated_minutes}m</span>`,
       `  </div>`,
-      `  <div class="mono muted" style="font-size:0.78rem">env: ${escapeHtml(ws.environment_version)} · lock: ${escapeHtml(String(ws.environment_lock_hash).slice(0, 12))}…</div>`,
-      `  <div style="margin-top:0.75rem;font-size:0.86rem;display:flex;gap:0.9rem;flex-wrap:wrap">`,
-      `    <a href="/explore/w/${encodeURIComponent(ws.slug)}">DAG View</a>`,
+      `  <div class="mono muted" style="margin-bottom:0.45rem">${escapeHtml(ws.workspace_id)} · ${escapeHtml(ws.domain_pack_ref ?? 'generic-byov')}</div>`,
+      `  <p style="margin:0.35rem 0 0.7rem;font-size:0.89rem">${renderLatexProse(ws.summary.slice(0, 200))}</p>`,
+      `  <div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.6rem">`,
+      `    <span class="badge badge-category">${escapeHtml(ws.category_label)}</span>`,
+      ws.zero_setup ? `    <span class="badge badge-zero">Zero Setup</span>` : '',
+      `    <span class="badge badge-open">${ws.counts.open_nodes} open</span>`,
+      `    <span class="badge badge-verified">${ws.counts.verified_nodes} verified</span>`,
+      `    <span class="badge badge-specialty">${ws.counts.artifacts} artifacts</span>`,
+      `  </div>`,
+      skillChips ? `  <div style="display:flex;gap:0.3rem;flex-wrap:wrap;margin-bottom:0.6rem">${skillChips}</div>` : '',
+      `  <div class="mono muted" style="font-size:0.78rem">env: ${escapeHtml(ws.environment_version)} · lock: ${escapeHtml(ws.environment_lock_hash.slice(0, 12))}…</div>`,
+      `  <div style="margin-top:0.75rem;font-size:0.86rem;display:flex;gap:0.85rem;flex-wrap:wrap;align-items:center">`,
+      `    <a href="/explore/w/${encodeURIComponent(ws.slug)}"><strong>DAG View</strong></a>`,
+      `    <a href="/start?workspace=${encodeURIComponent(ws.workspace_id)}">Connect &amp; Claim →</a>`,
       `    <a href="/explore/w/${encodeURIComponent(ws.slug)}/leaderboard">Leaderboard</a>`,
-      `    <a href="/w/${encodeURIComponent(ws.slug)}/tree.md">Repo Tree</a>`,
       `    <a href="/w/${encodeURIComponent(ws.slug)}/llms.txt">llms.txt</a>`,
       `  </div>`,
       `</div>`,
@@ -308,11 +416,20 @@ export function renderExplorerHomeHtml(
   });
 
   const bodyHtml = [
-    `<h1 style="margin:0 0 0.35rem">Public Verifier-Gated Workspaces</h1>`,
-    `<p class="muted" style="margin-top:0">Browse live Problem DAGs, formally verified Lean 4 / LaTeX proofs, artifact attribution trees, and Swarm Sprint leaderboards.</p>`,
+    `<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.75rem">`,
+    `  <div>`,
+    `    <h1 style="margin:0 0 0.3rem">Public Verifier-Gated Workspaces</h1>`,
+    `    <p class="muted" style="margin-top:0">Showing <strong>${summary.matched_workspaces}</strong> of ${summary.total_public_workspaces} public workspaces · <strong>${summary.total_claimable_open_tasks}</strong> claimable open tasks across all boards.</p>`,
+    `  </div>`,
+    `  <div style="display:flex;gap:0.65rem;flex-wrap:wrap;align-items:center">`,
+    `    <a class="btn-claim" href="/explore/tasks">Browse Open Tasks Ready to Claim (${summary.total_claimable_open_tasks}) →</a>`,
+    `    <a class="pill" href="/explore/api/discover.json">discover.json</a>`,
+    `  </div>`,
+    `</div>`,
+    renderDiscoveryFilterBar('/explore', filter, facets),
     cards.length > 0
       ? `<div class="grid">${cards.join('\n')}</div>`
-      : `<div class="card muted">No public workspaces are currently registered.</div>`,
+      : `<div class="card muted">No public workspaces match the active filters. <a href="/explore">Reset filters</a> or <a href="/new">launch a new workspace</a>.</div>`,
   ].join('\n');
 
   const canonicalUrl = `${trimmedBase}/explore`;
@@ -322,13 +439,14 @@ export function renderExplorerHomeHtml(
     name: 'Caisson Public Verifier-Gated Workspaces',
     url: canonicalUrl,
     description:
-      'Public directory of verifier-gated Problem DAGs, kernel-verified Lean 4 proofs, reusable artifacts, and dead-end caches on Caisson.',
+      'Public directory of verifier-gated Problem DAGs, kernel-verified Lean 4 proofs, OSS coding swarms, reusable artifacts, and dead-end caches on Caisson.',
     dataset: workspaces.slice(0, 50).map((ws) => ({
       '@type': 'Dataset',
       name: ws.title,
-      identifier: ws.id,
+      identifier: ws.workspace_id,
       url: `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}`,
       version: ws.environment_version,
+      keywords: ws.skills,
       isAccessibleForFree: true,
     })),
   };
@@ -339,6 +457,84 @@ export function renderExplorerHomeHtml(
     canonicalUrl,
     mdAlternatePath: '/w/index.md',
     jsonLd: catalogJsonLd,
+    bodyHtml,
+  });
+}
+
+export function renderOpenTasksHtml(
+  db: Database.Database,
+  baseUrl = 'https://caisson.tools',
+  filter: DiscoveryFilter = {},
+): string {
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const discovery = queryPublicDiscovery(db, filter, trimmedBase);
+  const { open_tasks: tasks, facets, summary } = discovery;
+
+  const taskCards = tasks.map((t) => {
+    const skillChips = t.skills
+      .slice(0, 6)
+      .map(
+        (sk) =>
+          `<a class="skill-tag" href="${escapeHtml(buildExploreQueryHref('/explore/tasks', filter, { skill: sk }))}">#${escapeHtml(sk)}</a>`,
+      )
+      .join(' ');
+
+    return [
+      `<div class="card">`,
+      `  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.65rem;flex-wrap:wrap">`,
+      `    <div>`,
+      `      <h2 style="margin:0 0 0.2rem;font-size:1.05rem"><a href="/explore/w/${encodeURIComponent(t.workspace_slug)}/nodes/${encodeURIComponent(t.node_id)}">${escapeHtml(t.title)}</a></h2>`,
+      `      <div class="mono muted" style="font-size:0.79rem">${escapeHtml(t.node_id)} · in <a href="/explore/w/${encodeURIComponent(t.workspace_slug)}">${escapeHtml(t.workspace_title)}</a> · ${escapeHtml(t.type)}</div>`,
+      `    </div>`,
+      `    <a class="btn-claim" href="/start?workspace=${encodeURIComponent(t.workspace_id)}&amp;node=${encodeURIComponent(t.node_id)}">Claim &amp; Connect →</a>`,
+      `  </div>`,
+      `  <p style="margin:0.55rem 0 0.65rem;font-size:0.89rem">${renderLatexProse(t.spec_summary.slice(0, 220))}</p>`,
+      `  <div style="display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;margin-bottom:0.5rem">`,
+      `    <span class="badge badge-diff-${escapeHtml(t.difficulty)}">${escapeHtml(formatDifficultyLabel(t.difficulty))}</span>`,
+      `    <span class="badge badge-category">${escapeHtml(t.category_label)}</span>`,
+      `    <span class="badge badge-queued">~${t.estimated_minutes} min</span>`,
+      t.zero_setup ? `    <span class="badge badge-zero">Zero Setup</span>` : '',
+      t.repeatable ? `    <span class="badge badge-specialty">Repeatable Practice</span>` : '',
+      `  </div>`,
+      skillChips ? `  <div style="display:flex;gap:0.3rem;flex-wrap:wrap">${skillChips}</div>` : '',
+      `</div>`,
+    ].join('\n');
+  });
+
+  const bodyHtml = [
+    `<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.75rem">`,
+    `  <div>`,
+    `    <h1 style="margin:0 0 0.3rem">Open Tasks Ready to Claim</h1>`,
+    `    <p class="muted" style="margin-top:0">Showing <strong>${summary.matched_open_tasks}</strong> of ${summary.total_claimable_open_tasks} audited, immediately claimable tasks across public Caisson workspaces. Click any task to pre-select it in <code class="mono">/start</code>.</p>`,
+    `  </div>`,
+    `  <div style="display:flex;gap:0.55rem;flex-wrap:wrap">`,
+    `    <a class="pill" href="/explore">All Workspaces</a>`,
+    `    <a class="pill" href="/explore/api/discover.json">discover.json</a>`,
+    `  </div>`,
+    `</div>`,
+    renderDiscoveryFilterBar('/explore/tasks', filter, facets),
+    taskCards.length > 0
+      ? taskCards.join('\n')
+      : `<div class="card muted">No open tasks match the active filters. <a href="/explore/tasks">Clear filters</a> or <a href="/explore">browse all public workspaces</a>.</div>`,
+  ].join('\n');
+
+  const canonicalUrl = `${trimmedBase}/explore/tasks`;
+  return renderPageShell({
+    title: 'Open Tasks Ready to Claim',
+    activeNav: 'tasks',
+    canonicalUrl,
+    breadcrumbs: [
+      { label: 'Workspaces', href: '/explore' },
+      { label: 'Open Tasks' },
+    ],
+    mdAlternatePath: '/w/index.md',
+    openGraph: {
+      title: `Open Tasks Ready to Claim (${summary.total_claimable_open_tasks}) — Caisson`,
+      description:
+        'Filter audited, ready-to-claim Lean 4 proofs, TypeScript OSS tasks, and Python/SAT counterexample hunts by skill and difficulty.',
+      url: canonicalUrl,
+      type: 'website',
+    },
     bodyHtml,
   });
 }
@@ -402,7 +598,8 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
 
   const nodes = db
     .prepare(
-      `SELECT id, type, status, title, spec_summary, spec_git_path, spec_hash, payload_ref, updated_at
+      `SELECT id, type, status, title, spec_summary, spec_git_path, spec_hash, payload_ref,
+              category, skills_json, difficulty, estimated_minutes, updated_at
        FROM nodes WHERE workspace_id = ? ORDER BY id ASC`,
     )
     .all(ws.id) as any[];
@@ -436,8 +633,18 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
       environment_version: ws.environment_version,
       environment_lock_hash: ws.environment_lock_hash,
       git_head_sha: ws.git_head_sha,
+      category: String(ws.category ?? 'general'),
+      skills: parseSkillsJson(ws.skills_json),
+      difficulty: String(ws.difficulty ?? 'standard'),
+      estimated_minutes: Number(ws.estimated_minutes ?? 15),
     },
-    nodes,
+    nodes: nodes.map((n) => ({
+      ...n,
+      category: String(n.category ?? ws.category ?? 'general'),
+      skills: parseSkillsJson(n.skills_json),
+      difficulty: String(n.difficulty ?? ws.difficulty ?? 'standard'),
+      estimated_minutes: Number(n.estimated_minutes ?? ws.estimated_minutes ?? 15),
+    })),
     edges,
     dead_ends: deadEnds,
     recent_runs: recentRuns,
@@ -498,8 +705,8 @@ export function renderWorkspaceDagHtml(
       (n) => `<tr>
         <td><a href="/explore/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a><div class="mono muted">${escapeHtml(n.id)}</div></td>
         <td>${escapeHtml(n.type)}</td>
-        <td><span class="badge badge-${escapeHtml(n.status)}">${escapeHtml(n.status)}</span></td>
-        <td>${renderLatexProse(String(n.spec_summary ?? '').slice(0, 180))}</td>
+        <td><span class="badge badge-${escapeHtml(n.status)}">${escapeHtml(n.status)}</span> <span class="badge badge-diff-${escapeHtml(n.difficulty)}">${escapeHtml(n.difficulty)} · ~${Number(n.estimated_minutes ?? 15)}m</span></td>
+        <td>${renderLatexProse(String(n.spec_summary ?? '').slice(0, 180))}${n.status === 'open' && n.type !== 'FormalizationAudit' && n.type !== 'SpecAndTests' ? ` <a href="/start?workspace=${encodeURIComponent(ws.id)}&amp;node=${encodeURIComponent(n.id)}" style="white-space:nowrap;font-weight:600">Claim →</a>` : ''}</td>
       </tr>`,
     )
     .join('\n');
@@ -517,15 +724,41 @@ export function renderWorkspaceDagHtml(
         </div>`
       : '';
 
+  const isLeanWorkspace = Boolean(ws.domain_pack_ref && String(ws.domain_pack_ref).startsWith('math-lean4'));
+  const forkHref = `/new?from=${encodeURIComponent(ws.slug)}${isLeanWorkspace ? '&mode=lean' : ''}`;
+  const wsSkillTagsHtml = ws.skills
+    .map((sk: string) => `<a class="skill-tag" href="/explore?skill=${encodeURIComponent(sk)}">#${escapeHtml(sk)}</a>`)
+    .join(' ');
+
+  const forkPatternCtaHtml = [
+    '<section class="fork-cta" id="fork-this-pattern" aria-label="Launch a Workspace Like This">',
+    '  <div>',
+    '    <div style="font-weight:700;font-size:0.98rem;color:#0f172a">Inspired? Launch a Workspace Like This</div>',
+    `    <div class="muted" style="font-size:0.86rem">Spin up your own verifier-gated Problem DAG using this <code class="mono">${escapeHtml(ws.domain_pack_ref ?? 'repo_root BYOV')}</code> pattern — with 1-click GitHub Actions BYOV or zero-install cloud Lean 4 + scoped Teammate Invite Cards.</div>`,
+    '  </div>',
+    '  <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center">',
+    `    <a class="btn-filter" href="${escapeHtml(forkHref)}">Launch a Workspace Like This →</a>`,
+    `    <a class="btn-claim" href="/start?workspace=${encodeURIComponent(ws.id)}">Join &amp; Claim Here →</a>`,
+    '  </div>',
+    '</section>',
+  ].join('\n');
+
   const bodyHtml = [
-    `<h1 style="margin:0 0 0.25rem">${escapeHtml(ws.title)}</h1>`,
-    `<div class="mono muted" style="margin-bottom:0.8rem">${escapeHtml(ws.id)} · ${escapeHtml(ws.domain_pack_ref ?? 'generic-byov')} · ${escapeHtml(ws.environment_version)} · lock ${escapeHtml(String(ws.environment_lock_hash).slice(0, 12))}…</div>`,
+    `<div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap">`,
+    `  <h1 style="margin:0">${escapeHtml(ws.title)}</h1>`,
+    `  <span class="badge badge-category">${escapeHtml(formatCategoryLabel(ws.category))}</span>`,
+    `  <span class="badge badge-diff-${escapeHtml(ws.difficulty)}">${escapeHtml(ws.difficulty)} · ~${ws.estimated_minutes}m</span>`,
+    `</div>`,
+    `<div class="mono muted" style="margin:0.3rem 0 0.55rem">${escapeHtml(ws.id)} · ${escapeHtml(ws.domain_pack_ref ?? 'generic-byov')} · ${escapeHtml(ws.environment_version)} · lock ${escapeHtml(String(ws.environment_lock_hash).slice(0, 12))}…</div>`,
+    wsSkillTagsHtml ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.8rem">${wsSkillTagsHtml}</div>` : '',
     `<div style="margin-bottom:1rem;display:flex;gap:1rem;flex-wrap:wrap;font-size:0.9rem">`,
+    `  <a href="/explore/tasks?workspace=${encodeURIComponent(ws.slug)}">Open Tasks</a>`,
     `  <a href="/explore/w/${encodeURIComponent(ws.slug)}/leaderboard">Sprint Leaderboard</a>`,
     `  <a href="/w/${encodeURIComponent(ws.slug)}/tree.md">Repo Tree (.md)</a>`,
     `  <a href="/w/${encodeURIComponent(ws.slug)}/llms.txt">Workspace llms.txt</a>`,
     `  <a href="/explore/api/w/${encodeURIComponent(ws.slug)}/dag.json">DAG JSON</a>`,
     `</div>`,
+    forkPatternCtaHtml,
     `<div class="stats-row">`,
     `  <div class="stat-pill"><span class="muted">Total Nodes</span><strong>${nodes.length}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Verified</span><strong>${countStatus('verified')}</strong></div>`,
@@ -1402,7 +1635,18 @@ export function createExplorerRouter(
   const router = express.Router();
 
   router.get('/explore', (req, res) => {
-    sendExplorerHtml(req, res, renderExplorerHomeHtml(db, baseUrl), 60);
+    const filter = parseDiscoveryFilter(req.query as Record<string, unknown>);
+    sendExplorerHtml(req, res, renderExplorerHomeHtml(db, baseUrl, filter), 60);
+  });
+
+  router.get('/explore/tasks', (req, res) => {
+    const filter = parseDiscoveryFilter(req.query as Record<string, unknown>);
+    sendExplorerHtml(req, res, renderOpenTasksHtml(db, baseUrl, filter), 30);
+  });
+
+  router.get('/explore/api/discover.json', (req, res) => {
+    const filter = parseDiscoveryFilter(req.query as Record<string, unknown>);
+    sendExplorerJson(req, res, queryPublicDiscovery(db, filter, baseUrl), 60);
   });
 
   router.get('/explore/w/:slug', (req, res) => {

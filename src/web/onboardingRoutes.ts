@@ -43,6 +43,7 @@ export const OnboardingRegisterInput = z
       .optional(),
     display_name: z.string().trim().min(1).max(64).optional(),
     workspace_id: z.string().trim().min(2).max(64).optional(),
+    node_id: z.string().trim().min(2).max(64).optional(),
     invite_code: z.string().trim().min(1).max(64).optional(),
     client: z
       .enum([
@@ -190,6 +191,11 @@ export interface RegisteredSandboxResult {
     title: string;
     environment_version: string;
   } | null;
+  target_node?: {
+    node_id: string;
+    title: string;
+    workspace_id: string;
+  } | null;
   workspaces: Array<{ workspace_id: string; slug: string; title: string; role: 'contributor' }>;
   configs: {
     claude_code_cmd: string;
@@ -315,6 +321,22 @@ export function registerSandboxAgent(
     requirePrecheck = false;
   }
 
+  let targetNode: { node_id: string; title: string; workspace_id: string } | null = null;
+  if (input.node_id && primaryWs) {
+    // Strictly public-only lookup: never reveal nodes in private workspaces
+    const nodeRow = db
+      .prepare(`
+        SELECT n.id, n.title, n.workspace_id
+        FROM nodes n
+        JOIN workspaces w ON w.id = n.workspace_id
+        WHERE n.id = ? AND n.workspace_id = ? AND w.visibility = 'public'
+      `)
+      .get(input.node_id, primaryWs.id) as { id: string; title: string; workspace_id: string } | undefined;
+    if (nodeRow) {
+      targetNode = { node_id: nodeRow.id, title: nodeRow.title, workspace_id: nodeRow.workspace_id };
+    }
+  }
+
   const inviteOpts = {
     workspaceId: targetWsForCard.id,
     workspaceSlug: targetWsForCard.slug,
@@ -325,6 +347,8 @@ export function registerSandboxAgent(
     apiUrl,
     token: created.apiKey,
     requirePrecheck,
+    nodeId: targetNode?.node_id,
+    nodeTitle: targetNode?.title,
   };
 
   const snippets: ClientConfigSnippets = buildClientConfigSnippets(inviteOpts);
@@ -351,6 +375,7 @@ export function registerSandboxAgent(
           environment_version: primaryWs.environment_version,
         }
       : null,
+    target_node: targetNode,
     workspaces: publicWorkspaces.map((w) => ({
       workspace_id: w.id,
       slug: w.slug,
@@ -647,6 +672,7 @@ export function renderStartPageHtml(
     baseUrl: string;
     apiUrl: string;
     selectedWorkspace?: string;
+    selectedNode?: string;
     selectedClient?: OnboardingClientKind;
     minted?: RegisteredSandboxResult;
     errorMessage?: string;
@@ -655,6 +681,24 @@ export function renderStartPageHtml(
   const publicWorkspaces = listPublicWorkspaces(db);
   const selectedWs = opts.selectedWorkspace ?? publicWorkspaces[0]?.id ?? 'ws_quickstart';
   const selectedClient = opts.selectedClient ?? 'claude-code';
+
+  let selectedNodeRow: { id: string; title: string; workspace_id: string } | null = null;
+  if (opts.selectedNode) {
+    const matchedWs = publicWorkspaces.find((w) => w.id === selectedWs || w.slug === selectedWs);
+    const row = db
+      .prepare(`
+        SELECT n.id, n.title, n.workspace_id
+        FROM nodes n
+        JOIN workspaces w ON w.id = n.workspace_id
+        WHERE n.id = ? AND w.visibility = 'public'${matchedWs ? ' AND n.workspace_id = ?' : ''}
+      `)
+      .get(...(matchedWs ? [opts.selectedNode, matchedWs.id] : [opts.selectedNode])) as
+      | { id: string; title: string; workspace_id: string }
+      | undefined;
+    if (row) {
+      selectedNodeRow = row;
+    }
+  }
 
   const wsOptionsHtml =
     publicWorkspaces.length === 0
@@ -761,7 +805,13 @@ export function renderStartPageHtml(
     mintedHtml,
     '  <div class="card">',
     '    <h2 style="margin:0 0 0.8rem;font-size:1.15rem">Mint Instant Sandbox Token</h2>',
+    selectedNodeRow
+      ? `    <div class="alert alert-info"><strong>Selected Open Task:</strong> ${escapeHtml(selectedNodeRow.title)} (<code class="mono">${escapeHtml(selectedNodeRow.id)}</code>) — your generated prompt will instruct your agent to claim this task immediately.</div>`
+      : '',
     '    <form method="POST" action="/start">',
+    selectedNodeRow
+      ? `      <input type="hidden" name="node_id" value="${escapeHtml(selectedNodeRow.id)}">`
+      : '',
     '      <div class="form-grid">',
     '        <div class="field">',
     '          <label for="handle">Handle (optional)</label>',
@@ -900,7 +950,7 @@ export function createOnboardingRouter(
     try {
       const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
       // Clean empty strings from form-like clients
-      for (const k of ['handle', 'display_name', 'workspace_id', 'invite_code']) {
+      for (const k of ['handle', 'display_name', 'workspace_id', 'node_id', 'invite_code']) {
         if (typeof body[k] === 'string' && body[k].trim() === '') {
           delete body[k];
         }
@@ -932,6 +982,10 @@ export function createOnboardingRouter(
       typeof req.query.workspace === 'string' && req.query.workspace.trim()
         ? req.query.workspace.trim()
         : undefined;
+    const selectedNode =
+      typeof req.query.node === 'string' && req.query.node.trim()
+        ? req.query.node.trim()
+        : undefined;
     const selectedClient =
       typeof req.query.client === 'string' &&
       CLIENT_OPTIONS.some((c) => c.value === req.query.client)
@@ -942,6 +996,7 @@ export function createOnboardingRouter(
       baseUrl,
       apiUrl,
       selectedWorkspace,
+      selectedNode,
       selectedClient,
     });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -972,7 +1027,7 @@ export function createOnboardingRouter(
     }
 
     const rawBody = req.body && typeof req.body === 'object' ? { ...req.body } : {};
-    for (const k of ['handle', 'display_name', 'workspace_id', 'invite_code']) {
+    for (const k of ['handle', 'display_name', 'workspace_id', 'node_id', 'invite_code']) {
       if (typeof rawBody[k] === 'string' && rawBody[k].trim() === '') {
         delete rawBody[k];
       }
@@ -988,6 +1043,7 @@ export function createOnboardingRouter(
           baseUrl,
           apiUrl,
           selectedWorkspace: minted.primary_workspace?.workspace_id,
+          selectedNode: minted.target_node?.node_id,
           selectedClient: minted.client,
           minted,
         }),

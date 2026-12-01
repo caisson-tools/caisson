@@ -24,6 +24,7 @@ import { SwarmError } from '../types/errors.js';
 import { getArtifactLineage, lookupByContentHash } from '../memo/artifactIndex.js';
 import { hybridSearchArtifactsSync, indexArtifactEmbeddingSync } from '../memo/embeddings.js';
 import { defaultDomainPackRegistry, type DomainPackRegistry } from '../packs/index.js';
+import { queryPublicDiscovery } from '../web/explorer/discovery.js';
 import {
   ClaimNodeInput,
   LogDeadEndInput,
@@ -1298,6 +1299,16 @@ export class SwarmToolHandlers {
         };
       }),
     };
+  }
+
+  /**
+   * G2-3 Read-Only Resource helper (`caisson://discover`):
+   * Returns strictly public-only workspaces, skill/difficulty taxonomy facets, and claimable
+   * open tasks with 1-click claim deep-links. Never exposes private workspaces or private nodes,
+   * even when invoked by a member of a private workspace.
+   */
+  getPublicDiscoveryCatalog(baseUrl = process.env.CAISSON_WEB_BASE_URL ?? 'https://caisson.tools') {
+    return queryPublicDiscovery(this.db, { limit: 100 }, baseUrl);
   }
 
   /**

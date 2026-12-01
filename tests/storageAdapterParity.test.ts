@@ -84,7 +84,9 @@ class InProcessPgHarness implements PgPoolLike {
       /sc_ledger_lines/i.test(trimmed) ||
       /usd_ledger_lines/i.test(trimmed) ||
       /node_practice_leases/i.test(trimmed) ||
-      /onboarding_rate_limit_events/i.test(trimmed)
+      /onboarding_rate_limit_events/i.test(trimmed) ||
+      /idx_workspaces_discovery/i.test(trimmed) ||
+      /chk_workspaces_difficulty/i.test(trimmed)
     ) {
       // Schema already initialized via SQLite parity tables; accept PG DDL cleanly
       return { rows: [], rowCount: 0 };
@@ -246,6 +248,7 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
     const pgDir = path.resolve('./migrations_pg');
     const initSql = fs.readFileSync(path.join(pgDir, '001_init.sql'), 'utf8');
     const rlsSql = fs.readFileSync(path.join(pgDir, '002_multitenant_rls.sql'), 'utf8');
+    const discSql = fs.readFileSync(path.join(pgDir, '006_discovery_and_retention.sql'), 'utf8');
 
     expect(initSql).toContain('CREATE EXTENSION IF NOT EXISTS vector');
     expect(initSql).toContain('USING hnsw (embedding vector_cosine_ops)');
@@ -257,6 +260,10 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
     expect(rlsSql).toContain('ENABLE ROW LEVEL SECURITY');
     expect(rlsSql).toContain('artifacts_tenant_airlock');
     expect(rlsSql).toContain('nodes_tenant_airlock');
+    expect(discSql).toContain('skills_json');
+    expect(discSql).toContain('estimated_minutes');
+    expect(discSql).toContain('chk_workspaces_difficulty');
+    expect(discSql).toContain('idx_workspaces_discovery');
   });
 
   it('converts positional ? placeholders to PostgreSQL $1..$N safely while ignoring literals & comments', () => {
@@ -478,6 +485,7 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
         '003_swarm_credits.sql',
         '004_usd_bounties.sql',
         '005_launch_readiness.sql',
+        '006_discovery_and_retention.sql',
       ]);
       await runParitySuite(pgAdapter, pgHarness);
     } finally {

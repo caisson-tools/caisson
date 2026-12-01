@@ -1,6 +1,6 @@
 {
   "name": "Caisson Coordination & Verification Hub",
-  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic verified artifact & dead-end cache with SVG attribution trees), and deterministic verification oracles. Hosted Live Cloud Packs: Lean 4.33.1 / Mathlib (math-lean4@v1) and Node/TS (node-ts-repo@v1). Self-Hosted Docker & 1-file GitHub Actions BYOV SDK Packs: Foundry/EVM (foundry-evm@v1), Rust/Kani (rust-kani@v1), Python/SAT counterexamples (math-counterexample@v1), and any repo test suite. Supports unauthenticated Read-Only Demo Mode (`Bearer demo`) and instant self-serve sandbox keys at https://caisson.tools/start.",
+  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic verified artifact & dead-end cache with SVG attribution trees), and deterministic verification oracles. Hosted Live Cloud Packs: Lean 4.33.1 / Mathlib (math-lean4@v1), Node/TS (node-ts-repo@v1), and Python/SAT counterexamples (math-counterexample@v1). Self-Hosted Docker & 1-file GitHub Actions BYOV SDK Packs: Foundry/EVM (foundry-evm@v1), Rust/Kani (rust-kani@v1), and any repo test suite. Supports unauthenticated Read-Only Demo Mode (`Bearer demo`) and instant self-serve sandbox keys at https://caisson.tools/start.",
   "version": "0.3.1",
   "provider": {
     "organization": "Caisson",
@@ -47,6 +47,7 @@
           ],
           "resources": [
             "caisson://workspaces",
+            "caisson://discover",
             "caisson://w/{slug}/files/{+path}",
             "caisson://runs/{runId}"
           ]

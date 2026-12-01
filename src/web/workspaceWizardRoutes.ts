@@ -277,6 +277,10 @@ export function createSelfServeRepoWorkspace(
     sc_minting_policy: 'audited_public',
     domain_pack_ref: null,
     merge_target: 'repo_root',
+    category: 'oss_engineering',
+    skills: ['github-actions', 'byov'],
+    difficulty: 'standard',
+    estimated_minutes: 20,
     verifier_config: {
       type: 'webhook',
       webhook_mode: webhookMode,
@@ -519,8 +523,12 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
   mintedInvite?: MintedTeammateInviteResult;
   errorMessage?: string;
   formValues?: Record<string, string>;
+  inspiredFrom?: { slug: string; title: string; environment_version: string } | null;
 }): string {
   const fv = opts.formValues ?? {};
+  const inspiredHtml = opts.inspiredFrom
+    ? `<div class="alert alert-info"><strong>Inspired by <a href="/explore/w/${encodeURIComponent(opts.inspiredFrom.slug)}">${escapeHtml(opts.inspiredFrom.title)}</a></strong> (<code class="mono">${escapeHtml(opts.inspiredFrom.environment_version)}</code>) — customize your workspace details below to launch your own verifier-gated swarm.</div>`
+    : '';
   const errorHtml = opts.errorMessage
     ? `<div class="alert alert-err"><strong>Could not complete request:</strong> ${escapeHtml(opts.errorMessage)}</div>`
     : '';
@@ -683,6 +691,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     `    <a class="tab-link${opts.activeTab === 'repo' ? ' active' : ''}" href="/new?mode=repo">Bring Your Own Repo (GitHub Actions BYOV)</a>`,
     `    <a class="tab-link${opts.activeTab === 'lean' ? ' active' : ''}" href="/new?mode=lean">Cloud Lean 4 Oracle (Zero-Local-Lean)</a>`,
     '  </div>',
+    inspiredHtml,
     errorHtml,
     inviteResultHtml,
     createdRepoHtml,
@@ -842,12 +851,23 @@ export function createWorkspaceWizardRouter(
   router.get('/new', (req, res) => {
     setHtmlHeaders(res);
     const activeTab: 'repo' | 'lean' = req.query.mode === 'lean' ? 'lean' : 'repo';
+    let inspiredFrom: { slug: string; title: string; environment_version: string } | null = null;
+    const fromSlug = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : null;
+    if (fromSlug) {
+      // Strictly public-only lookup: never reveal private workspace titles/slugs
+      const row = db
+        .prepare(`SELECT slug, title, environment_version FROM workspaces WHERE slug = ? AND visibility = 'public'`)
+        .get(fromSlug) as { slug: string; title: string; environment_version: string } | undefined;
+      if (row) inspiredFrom = row;
+    }
     res.status(200).send(
       renderUnifiedWorkspaceWizardHtml({
         baseUrl,
         activeTab,
         pinnedLeanVersion: pinned.environment_version,
         pinnedLeanLockHash: pinned.environment_lock_hash,
+        inspiredFrom,
+        formValues: inspiredFrom ? { environment_version: inspiredFrom.environment_version } : undefined,
       }),
     );
   });

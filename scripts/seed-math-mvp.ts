@@ -198,13 +198,18 @@ function main(): void {
         id, slug, owner_operator_id, title, problem_statement_md, visibility,
         domain_pack_ref, merge_target, verifier_config, environment_version,
         environment_lock_hash, git_repo_uri, git_head_sha, data_licensing_opt_in,
+        category, skills_json, difficulty, estimated_minutes,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'public', 'math-lean4@v1', 'node_dir', ?, ?, ?, ?, ?, 0, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, 'public', 'math-lean4@v1', 'node_dir', ?, ?, ?, ?, ?, 0, 'formal_math', '["lean4","mathlib","analytic-number-theory","complex-analysis"]', 'hard', 30, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         verifier_config = excluded.verifier_config,
         environment_version = excluded.environment_version,
         environment_lock_hash = excluded.environment_lock_hash,
         git_head_sha = excluded.git_head_sha,
+        category = excluded.category,
+        skills_json = excluded.skills_json,
+        difficulty = excluded.difficulty,
+        estimated_minutes = excluded.estimated_minutes,
         updated_at = excluded.updated_at
     `).run(
       WORKSPACE_ID,
@@ -229,9 +234,13 @@ function main(): void {
     const upsertNode = db.prepare(`
       INSERT INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path, spec_hash,
-        verifier_result, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
+        verifier_result, category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'formal_math', ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        category = excluded.category,
+        skills_json = excluded.skills_json,
+        difficulty = excluded.difficulty,
+        estimated_minutes = excluded.estimated_minutes
     `);
 
     const upsertEdge = db.prepare(`
@@ -243,6 +252,14 @@ function main(): void {
       const receipt = receipts.get(meta.nodeId)!;
       const draftGitPath = `spec/audit_drafts/${meta.nodeId}.audit_receipt.json`;
       const targetGitPath = `spec/target_statements/${meta.nodeId}.lean`;
+
+      const lemmaSkillsJson = JSON.stringify(Array.from(new Set(['lean4', 'mathlib', ...meta.tags])));
+      const lemmaDifficulty = meta.nodeId.includes('math09') || meta.nodeId.includes('math10')
+        ? 'frontier'
+        : meta.nodeId.includes('math01') || meta.nodeId.includes('math02') || meta.nodeId.includes('math03')
+          ? 'standard'
+          : 'hard';
+      const lemmaMinutes = lemmaDifficulty === 'standard' ? 15 : lemmaDifficulty === 'hard' ? 30 : 45;
 
       // 1. FormalizationAudit node (starts 'open' until Stage C freeze runs via npm run freeze:math-mvp)
       upsertNode.run(
@@ -260,6 +277,9 @@ function main(): void {
           metrics: { stage_a: 'pass', stage_b: 'drafted', stage_c: 'pending_human_signoff' },
           logs: 'Stage A purity passed; awaiting Stage C sign-off and target_hash freeze.',
         }),
+        lemmaSkillsJson,
+        lemmaDifficulty,
+        lemmaMinutes,
         ts,
         ts,
       );
@@ -275,6 +295,9 @@ function main(): void {
         targetGitPath,
         receipt.target_sha256,
         null,
+        lemmaSkillsJson,
+        lemmaDifficulty,
+        lemmaMinutes,
         ts,
         ts,
       );

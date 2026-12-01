@@ -215,12 +215,16 @@ export function seedTrack2Workspace(
     | { id: string; slug: string; git_repo_uri: string; git_head_sha: string }
     | undefined;
   if (existing) {
-    // L2-2 idempotent upgrade: align lock hash & require_precheck=false and freeze any open audit gates
+    // L2-2 + G2-3 idempotent upgrade: align lock hash, require_precheck=false, taxonomy & freeze open audit gates
     db.prepare(`
       UPDATE workspaces
       SET verifier_config = ?,
           environment_version = ?,
           environment_lock_hash = ?,
+          category = 'formal_math',
+          skills_json = '["lean4","mathlib","proof-audit","refactoring"]',
+          difficulty = 'standard',
+          estimated_minutes = 20,
           updated_at = ?
       WHERE id = ?
     `).run(
@@ -230,6 +234,14 @@ export function seedTrack2Workspace(
       ts,
       TRACK2_WORKSPACE_ID,
     );
+    db.prepare(`
+      UPDATE nodes
+      SET category = 'formal_math',
+          skills_json = '["lean4","mathlib","proof-audit","refactoring"]',
+          difficulty = 'standard',
+          estimated_minutes = 20
+      WHERE workspace_id = ?
+    `).run(TRACK2_WORKSPACE_ID);
     const openAudit = db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM nodes WHERE workspace_id = ? AND type = 'FormalizationAudit' AND status <> 'verified'`,
@@ -306,6 +318,10 @@ export function seedTrack2Workspace(
     environment_lock_hash: pinned.environment_lock_hash,
     lean_toolchain: pinned.lean_toolchain_raw,
     lake_manifest: pinned.lake_manifest_raw,
+    category: 'formal_math',
+    skills: ['lean4', 'mathlib', 'proof-audit', 'refactoring'],
+    difficulty: 'standard',
+    estimated_minutes: 20,
     initial_files: initialFiles,
     owner_agent_id: SEEDER_AGENT_ID,
   });

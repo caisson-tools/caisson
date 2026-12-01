@@ -379,6 +379,10 @@ export function createSelfServeLeanWorkspace(
     environment_lock_hash: pinned.environment_lock_hash,
     lean_toolchain: pinned.lean_toolchain_raw,
     lake_manifest: pinned.lake_manifest_raw,
+    category: 'formal_math',
+    skills: Array.from(new Set(['lean4', 'mathlib', ...(input.tags ?? [])])),
+    difficulty: 'standard',
+    estimated_minutes: 20,
     initial_files: initialFiles,
   });
 

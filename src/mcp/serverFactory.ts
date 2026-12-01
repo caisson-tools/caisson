@@ -144,6 +144,27 @@ export function createScopedMcpServer(handlers: SwarmToolHandlers, agent: AgentC
     }),
   );
 
+  // 1b. Static resource: caisson://discover (strictly public-only skill/difficulty discovery catalog — G2-3)
+  server.registerResource(
+    'discover',
+    'caisson://discover',
+    {
+      title: 'Public Caisson Skill & Open-Task Discovery Catalog',
+      description:
+        'Strictly public-only discovery JSON of public workspaces, skill/difficulty taxonomy facets, and immediately claimable open tasks (same schema as GET /explore/api/discover.json). Never exposes private workspaces.',
+      mimeType: 'application/json',
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(handlers.getPublicDiscoveryCatalog(), null, 2),
+        },
+      ],
+    }),
+  );
+
   // 2. Template resource: caisson://w/{slug}/files/{+path} (zero-clone file reads at git_head_sha)
   //    Uses RFC 6570 `{+path}` so nested paths like `src/slugDeduper.ts` match cleanly.
   server.registerResource(

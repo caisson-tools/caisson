@@ -355,6 +355,118 @@ main.container { max-width: 1120px; margin: 1.5rem auto 3rem; padding: 0 1.25rem
 .badge-dead_end, .badge-fail { background: #fee2e2; color: #991b1b; }
 .badge-disputed, .badge-error, .badge-insufficient_data { background: #ffedd5; color: #9a3412; }
 .badge-specialty { background: #e0e7ff; color: #3730a3; margin-right: 0.25rem; }
+.badge-diff-warmup { background: #dcfce7; color: #166534; }
+.badge-diff-standard { background: #dbeafe; color: #1e40af; }
+.badge-diff-hard { background: #fef3c7; color: #92400e; }
+.badge-diff-frontier { background: #fae8ff; color: #86198f; }
+.badge-category { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+.badge-zero { background: #d1fae5; color: #065f46; }
+.filter-bar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem 1.15rem;
+  margin-bottom: 1.15rem;
+}
+.search-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  align-items: center;
+  margin-bottom: 0.75rem;
+}
+.search-input {
+  flex: 1 1 240px;
+  padding: 0.52rem 0.75rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  font-size: 0.92rem;
+  color: var(--text);
+  background: #ffffff;
+}
+.btn-filter {
+  background: var(--accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 7px;
+  padding: 0.54rem 1rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.btn-filter:hover { background: #1d4ed8; text-decoration: none; color: #ffffff; }
+.btn-claim {
+  background: #059669;
+  color: #ffffff;
+  border-radius: 7px;
+  padding: 0.36rem 0.78rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.btn-claim:hover { background: #047857; text-decoration: none; color: #ffffff; }
+.pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+}
+.pill-label {
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-right: 0.25rem;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-decoration: none;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+.pill:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+.pill.active { background: #2563eb; color: #ffffff; border-color: #2563eb; }
+.skill-tag {
+  display: inline-block;
+  padding: 0.1rem 0.45rem;
+  border-radius: 5px;
+  font-size: 0.74rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #f8fafc;
+  color: #334155;
+  border: 1px solid #e2e8f0;
+  text-decoration: none;
+}
+.skill-tag:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+.fork-cta {
+  background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%);
+  border: 1px solid #93c5fd;
+  border-left: 4px solid #2563eb;
+  border-radius: 10px;
+  padding: 0.95rem 1.2rem;
+  margin-bottom: 1.15rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
 .run-strip {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -637,7 +749,7 @@ export interface OpenGraphMeta {
 
 export function renderPageShell(opts: {
   title: string;
-  activeNav: 'workspaces' | 'leaderboard';
+  activeNav: 'workspaces' | 'tasks' | 'leaderboard';
   breadcrumbs?: Array<{ label: string; href?: string }>;
   mdAlternatePath?: string;
   canonicalUrl?: string;
@@ -725,8 +837,9 @@ export function renderPageShell(opts: {
     '  <nav class="topnav">',
     '    <a href="/">Home</a>',
     `    <a href="/explore" class="${opts.activeNav === 'workspaces' ? 'active' : ''}">Workspaces</a>`,
+    `    <a href="/explore/tasks" class="${opts.activeNav === 'tasks' ? 'active' : ''}">Open Tasks</a>`,
     `    <a href="/explore/leaderboard" class="${opts.activeNav === 'leaderboard' ? 'active' : ''}">Sprint Leaderboard</a>`,
-    '    <a href="/new/lean">Post Lean Theorem</a>',
+    '    <a href="/new">Launch Workspace</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/llms.txt">llms.txt</a>',
     '    <a href="/start" style="color:#93c5fd;font-weight:700">Get API Key</a>',

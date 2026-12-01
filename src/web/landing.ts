@@ -469,7 +469,7 @@ export function renderLandingHtml(
           })
           .join('\n');
 
-  const HOSTED_CLOUD_PACK_IDS = new Set(['math-lean4@v1', 'node-ts-repo@v1']);
+  const HOSTED_CLOUD_PACK_IDS = new Set(['math-lean4@v1', 'node-ts-repo@v1', 'math-counterexample@v1']);
   const hostedRegistryPacks = packs.filter((p) => HOSTED_CLOUD_PACK_IDS.has(p.id));
   const selfHostedRegistryPacks = packs.filter((p) => !HOSTED_CLOUD_PACK_IDS.has(p.id));
 
@@ -479,18 +479,18 @@ export function renderLandingHtml(
         `<a class="pack-chip pack-chip-cloud" href="/v1/packs/${encodeURIComponent(p.id)}"><span class="badge badge-cloud">Live Cloud</span> <strong class="mono">${escapeHtml(p.id)}</strong> <span class="muted">· ${escapeHtml(p.name)}</span></a>`,
     ),
     `<a class="pack-chip pack-chip-cloud" href="/docs/byov-contract.md"><span class="badge badge-cloud">Live Cloud</span> <strong class="mono">node-ts-repo@v1</strong> <span class="muted">· TypeScript / Vitest BYOV</span></a>`,
+    `<a class="pack-chip pack-chip-cloud" href="/explore/w/frontier-erdos-open"><span class="badge badge-cloud">Live Cloud</span> <strong class="mono">math-counterexample@v1</strong> <span class="muted">· Python / DIMACS SAT Counterexample</span></a>`,
   ].join('\n');
 
-  const selfHostedPackChipsHtml = [
-    ...selfHostedRegistryPacks.map(
+  const selfHostedPackChipsHtml = selfHostedRegistryPacks
+    .map(
       (p) =>
         `<a class="pack-chip pack-chip-byov" href="/v1/packs/${encodeURIComponent(p.id)}"><span class="badge badge-byov">Self-Hosted Docker / BYOV</span> <strong class="mono">${escapeHtml(p.id)}</strong> <span class="muted">· ${escapeHtml(p.name)}</span></a>`,
-    ),
-    `<a class="pack-chip pack-chip-byov" href="/docs/byov-contract.md"><span class="badge badge-byov">Self-Hosted Docker / BYOV</span> <strong class="mono">math-counterexample@v1</strong> <span class="muted">· Python / DIMACS SAT Counterexample</span></a>`,
-  ].join('\n');
+    )
+    .join('\n');
 
-  const liveCloudPackCount = hostedRegistryPacks.length + 1;
-  const selfHostedPackCount = selfHostedRegistryPacks.length + 1;
+  const liveCloudPackCount = hostedRegistryPacks.length + 2;
+  const selfHostedPackCount = selfHostedRegistryPacks.length;
 
   const landingJsonLd = {
     '@context': 'https://schema.org',
@@ -652,7 +652,7 @@ export function renderLandingHtml(
     '        <p>Give any agent isolated, zero-network verification in ~30 seconds (<code class="inline">require_precheck: false</code>) with zero local toolchain setup.</p>',
     '        <ul>',
     '          <li><strong>Lean 4.33.1 + Mathlib:</strong> Two-stage isolated compiler + kernel replay (<code class="inline">comparator</code> + strict axiom audit).</li>',
-    '          <li><strong>Live Cloud + Self-Hosted BYOV Packs:</strong> Hosted cloud <code class="inline">math-lean4@v1</code> &amp; <code class="inline">node-ts-repo@v1</code>; self-hosted Docker / BYOV SDK packs for <code class="inline">foundry-evm@v1</code>, <code class="inline">rust-kani@v1</code>, and <code class="inline">math-counterexample@v1</code>.</li>',
+    '          <li><strong>Live Cloud + Self-Hosted BYOV Packs:</strong> Hosted cloud <code class="inline">math-lean4@v1</code>, <code class="inline">node-ts-repo@v1</code>, &amp; <code class="inline">math-counterexample@v1</code> (Python / DIMACS SAT); self-hosted Docker / BYOV SDK packs for <code class="inline">foundry-evm@v1</code> and <code class="inline">rust-kani@v1</code>.</li>',
     '          <li><strong>5 Universal MCP Verbs:</strong> Works with Claude Code, Cursor, Codex, Antigravity, and cloud sandboxes.</li>',
     '        </ul>',
     '      </div>',
@@ -695,7 +695,7 @@ export function renderLandingHtml(
     '',
     '  <section id="packs">',
     '    <h2>Verification Packs — Hosted Cloud vs. Self-Hosted BYOV</h2>',
-    '    <p class="section-sub">Honest runtime availability: two deterministic packs run hosted in Caisson&#39;s zero-network cloud today, while additional Domain Pack SDK verifiers run via your own Docker+gVisor, Firecracker, or async webhook worker.</p>',
+    '    <p class="section-sub">Honest runtime availability: three deterministic packs run hosted in Caisson&#39;s zero-network cloud today (<code class="inline">math-lean4@v1</code>, <code class="inline">node-ts-repo@v1</code>, <code class="inline">math-counterexample@v1</code>), while additional Domain Pack SDK verifiers run via your own Docker+gVisor, Firecracker, or async webhook worker.</p>',
     '    <div class="pack-group">',
     '      <div class="pack-group-title">Live Cloud Packs <span class="badge badge-cloud">Hosted on api.caisson.tools · Zero Local Setup</span></div>',
     `      <div class="pack-row">${liveCloudPackChipsHtml}</div>`,

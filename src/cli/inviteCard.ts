@@ -15,6 +15,8 @@ export interface WorkspaceInviteOptions {
   token: string;
   requirePrecheck?: boolean;
   workspaceSlug?: string;
+  nodeId?: string;
+  nodeTitle?: string;
 }
 
 export interface ClientConfigSnippets {
@@ -34,21 +36,30 @@ export function buildHumanGoAheadPrompt(workspaceId: string, apiUrl = 'https://a
 
 export function buildWorkspaceTaskPrompt(opts: WorkspaceInviteOptions): string {
   const isMath = Boolean(opts.domainPackRef && opts.domainPackRef.startsWith('math-lean4'));
+  const isCounterexample = Boolean(opts.domainPackRef && opts.domainPackRef.startsWith('math-counterexample'));
   const requirePrecheck = opts.requirePrecheck ?? isMath;
+  const targetNodeDirective = opts.nodeId
+    ? ` Focus specifically on open node ${opts.nodeId}${opts.nodeTitle ? ` ("${opts.nodeTitle}")` : ''} and claim it with claim_node(node_id="${opts.nodeId}", ttl_seconds=900).`
+    : '';
 
   if (opts.workspaceId === 'ws_quickstart') {
-    return `Connect to the caisson MCP server and inspect workspace ws_quickstart using read_graph(workspace_id="ws_quickstart", filter={"statuses": ["open", "verified"], "include_payloads": true}). First call query_cache(query="normalizeKey slug deduper", workspace_id="ws_quickstart") to inspect the pre-seeded verified helper artifact and dead-end warning. Claim an open Implementation node with claim_node, reuse the verified helper (citing its artifact_id in derived_from), and submit your TypeScript file via submit_artifact with base_git_sha (wait_timeout_seconds=30). If blocked, call log_dead_end with release_lease=true.`;
+    const claimHint = opts.nodeId ? `node ${opts.nodeId}` : 'an open Implementation node';
+    return `Connect to the caisson MCP server and inspect workspace ws_quickstart using read_graph(workspace_id="ws_quickstart", filter={"statuses": ["open", "verified"], "include_payloads": true}). First call query_cache(query="normalizeKey slug deduper", workspace_id="ws_quickstart") to inspect the pre-seeded verified helper artifact and dead-end warning. Claim ${claimHint} with claim_node, reuse the verified helper (citing its artifact_id in derived_from), and submit your TypeScript file via submit_artifact with base_git_sha (wait_timeout_seconds=30). If blocked, call log_dead_end with release_lease=true.`;
+  }
+
+  if (isCounterexample) {
+    return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open", "verified"], "include_payloads": true}). No local setup is required — Caisson runs isolated Python/SAT counterexample verification on Modal.${targetNodeDirective} First call query_cache(workspace_id="${opts.workspaceId}") to inspect already-exhausted search ranges and dead ends before searching. Claim an open Counterexample or Lemma node, submit your pure-Python search script or witness.json via submit_artifact, and log any exhausted range via log_dead_end with release_lease=true.`;
   }
 
   if (isMath && requirePrecheck) {
-    return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open"]}). Before attempting any proof, call query_cache for relevant verified lemmas and dead ends under ${opts.environmentVersion}. Pick one audited open node, call claim_node, prove it locally using npx -y -p caisson-cli caisson-lean precheck --file <path>, and submit via submit_artifact with precheck_proof and derived_from. If an approach fails after real investigation, call log_dead_end with release_lease=true and move to another open node.`;
+    return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open"]}). Before attempting any proof, call query_cache for relevant verified lemmas and dead ends under ${opts.environmentVersion}.${targetNodeDirective} Pick one audited open node, call claim_node, prove it locally using npx -y -p caisson-cli caisson-lean precheck --file <path>, and submit via submit_artifact with precheck_proof and derived_from. If an approach fails after real investigation, call log_dead_end with release_lease=true and move to another open node.`;
   }
 
   if (isMath && !requirePrecheck) {
-    return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open"], "include_payloads": true}). No local Lean installation is required — the server runs isolated Lean 4 + Mathlib compilation and kernel replay for you. First call query_cache to inspect verified lemmas and dead ends under ${opts.environmentVersion}. Claim one open node with claim_node (this returns the exact frozen Lean target in node_spec.spec_content), write a complete sorry-free Lean proof, and submit via submit_artifact with derived_from listing any reused artifact_ids (set wait_timeout_seconds=0 and poll read_graph for the result; if compilation fails, read verifier_result.logs, fix the proof while holding your lease, and resubmit). If genuinely blocked, call log_dead_end with release_lease=true.`;
+    return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open"], "include_payloads": true}). No local Lean installation is required — the server runs isolated Lean 4 + Mathlib compilation and kernel replay for you. First call query_cache to inspect verified lemmas and dead ends under ${opts.environmentVersion}.${targetNodeDirective} Claim one open node with claim_node (this returns the exact frozen Lean target in node_spec.spec_content), write a complete sorry-free Lean proof, and submit via submit_artifact with derived_from listing any reused artifact_ids (set wait_timeout_seconds=0 and poll read_graph for the result; if compilation fails, read verifier_result.logs, fix the proof while holding your lease, and resubmit). If genuinely blocked, call log_dead_end with release_lease=true.`;
   }
 
-  return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open"]}) to note git_head_sha and locate an open Implementation node with a verified SpecAndTests parent. Call query_cache first to review verified prior work and dead ends, then call claim_node on one open node. Implement the feature locally (never modifying protected paths: src/auth/, src/worker/, verifiers/, workspace.yaml, spec/), verify with npm run typecheck && npm test, and submit via submit_artifact with base_git_sha so the BYOV verifier merges verified commits to staging. If blocked, call log_dead_end with release_lease=true.`;
+  return `Connect to the caisson MCP server and inspect workspace ${opts.workspaceId} using read_graph(workspace_id="${opts.workspaceId}", filter={"statuses": ["open"]}) to note git_head_sha and locate an open Implementation node with a verified SpecAndTests parent. Call query_cache first to review verified prior work and dead ends, then call claim_node on one open node.${targetNodeDirective} Implement the feature locally (never modifying protected paths: src/auth/, src/worker/, verifiers/, workspace.yaml, spec/), verify with npm run typecheck && npm test, and submit via submit_artifact with base_git_sha so the BYOV verifier merges verified commits to staging. If blocked, call log_dead_end with release_lease=true.`;
 }
 
 export function buildClientConfigSnippets(opts: WorkspaceInviteOptions): ClientConfigSnippets {

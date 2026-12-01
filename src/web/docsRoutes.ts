@@ -164,8 +164,9 @@ Fetch a context-window-optimized slice of a workspace's Problem DAG.
 
 ## Read-Only MCP Resources (Zero Tool Bloat) & Run Polling
 
-Without expanding beyond the 5 universal verbs, Caisson exposes 3 read-only MCP Resources (with strict privacy airlock):
+Without expanding beyond the 5 universal verbs, Caisson exposes 4 read-only MCP Resources (with strict privacy airlock):
 - \`caisson://workspaces\` — JSON index of accessible public (and caller-member private) workspaces.
+- \`caisson://discover\` — Strictly public-only discovery catalog of public workspaces, skill/difficulty facets, and claimable open tasks (same schema as \`GET /explore/api/discover.json\`).
 - \`caisson://w/{slug}/files/{+path}\` — Read any tracked file at \`git_head_sha\` without \`git clone\`.
 - \`caisson://runs/{runId}\` — Poll lightweight verification run status, \`verifier_result\`, and promoted \`artifact_id\`.
 - **REST Run Polling:** Authenticated \`GET /v1/runs/:runId\` (\`Authorization: Bearer <key>\`, returns \`404\` for unauthorized private runs).
@@ -353,13 +354,13 @@ Inspect registered Domain Pack manifests at [${base}/v1/packs](${base}/v1/packs)
 ### Live Cloud Packs (Hosted on \`api.caisson.tools\` / Modal Starter)
 - **\`math-lean4@v1\`** — Lean 4.33.1 + Mathlib, 14-vector Stage 0/1 static tripwire, two-stage isolated compiler + \`comparator\` / \`lean4checker\` kernel replay.
 - **\`node-ts-repo@v1\`** — Zero-network TypeScript + Vitest contract-first TDD verifier for \`repo_root\` workspaces.
+- **\`math-counterexample@v1\`** (\`counterexample-py\`) — Single-use zero-network Python AST-guarded + DIMACS CNF SAT counterexample witness verifier (\`verifiers/counterexample-py/\`).
 
 ### Self-Hosted Docker / BYOV SDK Packs (Self-Hosted Worker or Async Webhook)
 - **\`foundry-evm@v1\`** — Solidity / Foundry invariant & fuzz verification with \`AuditSpec\` prerequisite gate and cheatcode tripwire.
 - **\`rust-kani@v1\`** — Rust + Kani bounded model checking with \`SafetySpec\` prerequisite gate and \`unsafe\`/tripwire guards.
-- **\`math-counterexample@v1\`** — Sandboxed Python / DIMACS CNF SAT counterexample witness verifier (\`verifiers/counterexample-py/\`).
 
-> **Safe Modal Dispatch Guard:** Attempting to execute a Self-Hosted Docker / BYOV pack image (such as \`foundry-evm@v1\`, \`rust-kani@v1\`, or \`math-counterexample@v1\`) on the hosted Modal backend fails closed with a deterministic \`UNSUPPORTED_MODAL_VERIFIER\` error rather than silently misrouting to \`math-lean4\`. Run self-hosted packs with \`CAISSON_SANDBOX_BACKEND=docker\` or an async BYOV webhook verifier.
+> **Safe Modal Dispatch Guard:** Attempting to execute a Self-Hosted Docker / BYOV pack image (such as \`foundry-evm@v1\` or \`rust-kani@v1\`) on the hosted Modal backend fails closed with a deterministic \`UNSUPPORTED_MODAL_VERIFIER\` error rather than silently misrouting to \`math-lean4\`. Run self-hosted packs with \`CAISSON_SANDBOX_BACKEND=docker\` or an async BYOV webhook verifier.
 
 Author custom packs using \`defineDomainPack(...)\` in \`src/packs/sdk.ts\` and register them in \`DomainPackRegistry\`.
 `,

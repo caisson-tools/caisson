@@ -26,6 +26,46 @@ const WsIdSchema = z.string().regex(/^ws_[a-zA-Z0-9_-]{4,48}$/);
 const NdIdSchema = z.string().regex(/^nd_[a-zA-Z0-9_-]{4,48}$/);
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 
+export const DifficultyTierSchema = z.enum(['warmup', 'standard', 'hard', 'frontier']);
+export type DifficultyTier = z.infer<typeof DifficultyTierSchema>;
+
+export const CategorySlugSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9][a-z0-9_-]*$/, 'Category must be lowercase alphanumeric with hyphens or underscores');
+
+export function normalizeSkillsList(raw: ReadonlyArray<string> | undefined | null): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = String(item ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._+-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function parseSkillsJson(raw: unknown): string[] {
+  if (Array.isArray(raw)) return normalizeSkillsList(raw.map(String));
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? normalizeSkillsList(parsed.map(String)) : [];
+  } catch {
+    return [];
+  }
+}
+
 export const VerifierConfigSchema = z
   .object({
     type: z.enum(['oci_container', 'webhook', 'peer_review', 'owner_signoff']),
@@ -55,6 +95,10 @@ export const CreateWorkspaceInputSchema = z.object({
   lean_toolchain: z.string().optional(),
   lake_manifest: z.string().optional(),
   data_licensing_opt_in: z.boolean().default(false),
+  category: CategorySlugSchema.default('general'),
+  skills: z.array(z.string().trim().min(1).max(48)).max(20).default([]),
+  difficulty: DifficultyTierSchema.default('standard'),
+  estimated_minutes: z.number().int().min(1).max(10080).default(15),
   initial_files: z
     .array(
       z.object({
@@ -95,6 +139,10 @@ export const AddNodeInputSchema = z.object({
   create_audit_pair: z.boolean().default(false),
   audit_node_id: NdIdSchema.optional(),
   bounty_config: z.record(z.unknown()).nullable().optional(),
+  category: CategorySlugSchema.optional(),
+  skills: z.array(z.string().trim().min(1).max(48)).max(20).optional(),
+  difficulty: DifficultyTierSchema.optional(),
+  estimated_minutes: z.number().int().min(1).max(10080).optional(),
 });
 
 export type AddNodeInput = z.input<typeof AddNodeInputSchema>;
@@ -272,6 +320,8 @@ export function createWorkspace(
 
   const scMintingPolicy =
     input.visibility === 'private' ? 'zero_sum_only' : (input.sc_minting_policy ?? 'audited_public');
+  const normalizedSkills = normalizeSkillsList(input.skills);
+  const skillsJson = JSON.stringify(normalizedSkills);
 
   db.transaction(() => {
     db.prepare(`
@@ -279,8 +329,9 @@ export function createWorkspace(
         id, slug, owner_operator_id, title, problem_statement_md, visibility, sc_minting_policy,
         domain_pack_ref, merge_target, verifier_config, environment_version,
         environment_lock_hash, git_repo_uri, git_head_sha, data_licensing_opt_in,
+        category, skills_json, difficulty, estimated_minutes,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       workspaceId,
       input.slug,
@@ -297,6 +348,10 @@ export function createWorkspace(
       repoDir,
       commitSha,
       input.data_licensing_opt_in ? 1 : 0,
+      input.category,
+      skillsJson,
+      input.difficulty,
+      input.estimated_minutes,
       ts,
       ts,
     );
@@ -333,6 +388,10 @@ export function createWorkspace(
       environment_lock_hash: envLockHash,
       git_repo_uri: repoDir,
       git_head_sha: commitSha,
+      category: input.category,
+      skills: normalizedSkills,
+      difficulty: input.difficulty,
+      estimated_minutes: input.estimated_minutes,
       created_at: ts,
     },
     owner_agent: provisionedOwner,
@@ -360,6 +419,7 @@ export function listWorkspaces(
       SELECT
         w.id, w.slug, w.owner_operator_id, w.title, w.visibility,
         w.domain_pack_ref, w.merge_target, w.environment_version, w.git_head_sha,
+        w.category, w.skills_json, w.difficulty, w.estimated_minutes,
         w.created_at, w.updated_at,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id) AS total_nodes,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
@@ -381,6 +441,10 @@ export function listWorkspaces(
     merge_target: r.merge_target,
     environment_version: r.environment_version,
     git_head_sha: r.git_head_sha,
+    category: r.category ?? 'general',
+    skills: parseSkillsJson(r.skills_json),
+    difficulty: (r.difficulty ?? 'standard') as DifficultyTier,
+    estimated_minutes: Number(r.estimated_minutes ?? 15),
     counts: {
       total_nodes: Number(r.total_nodes),
       open_nodes: Number(r.open_nodes),
@@ -469,6 +533,17 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
   }
 
   const ts = nowIso();
+  const nodeCategory = input.category ?? (typeof ws.category === 'string' && ws.category ? ws.category : 'general');
+  const nodeSkills = input.skills !== undefined ? normalizeSkillsList(input.skills) : parseSkillsJson(ws.skills_json);
+  const nodeSkillsJson = JSON.stringify(nodeSkills);
+  const nodeDifficulty: DifficultyTier =
+    input.difficulty ?? (DifficultyTierSchema.safeParse(ws.difficulty).success ? ws.difficulty : 'standard');
+  const nodeEstimatedMinutes =
+    input.estimated_minutes ??
+    (Number.isFinite(Number(ws.estimated_minutes)) && Number(ws.estimated_minutes) >= 1
+      ? Number(ws.estimated_minutes)
+      : 15);
+
   db.transaction(() => {
     if (nextHeadSha !== ws.git_head_sha) {
       db.prepare('UPDATE workspaces SET git_head_sha = ?, updated_at = ? WHERE id = ?').run(
@@ -481,8 +556,8 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
     db.prepare(`
       INSERT INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path, spec_hash,
-        bounty_config, created_at, updated_at
-      ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)
+        bounty_config, category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+      ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       nodeId,
       ws.id,
@@ -492,6 +567,10 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
       specGitPath,
       specHash,
       input.bounty_config ? JSON.stringify(input.bounty_config) : null,
+      nodeCategory,
+      nodeSkillsJson,
+      nodeDifficulty,
+      nodeEstimatedMinutes,
       ts,
       ts,
     );
@@ -508,8 +587,8 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
       db.prepare(`
         INSERT INTO nodes (
           id, workspace_id, type, status, title, spec_summary, spec_git_path, spec_hash,
-          created_at, updated_at
-        ) VALUES (?, ?, 'FormalizationAudit', 'open', ?, ?, ?, ?, ?, ?)
+          category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+        ) VALUES (?, ?, 'FormalizationAudit', 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         auditNodeId,
         ws.id,
@@ -517,6 +596,10 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
         `FormalizationAudit gate for ${nodeId} (${specGitPath}). Must reach status='verified' before Lemma submissions unlock.`,
         auditSpecPath,
         specHash,
+        nodeCategory,
+        nodeSkillsJson,
+        nodeDifficulty,
+        nodeEstimatedMinutes,
         ts,
         ts,
       );
@@ -539,6 +622,10 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
     git_head_sha: nextHeadSha,
     audit_node_id: auditNodeId,
     parents: input.parents,
+    category: nodeCategory,
+    skills: nodeSkills,
+    difficulty: nodeDifficulty,
+    estimated_minutes: nodeEstimatedMinutes,
   };
 }
 

@@ -289,14 +289,20 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
       INSERT INTO workspaces (
         id, slug, owner_operator_id, title, problem_statement_md, visibility,
         domain_pack_ref, merge_target, verifier_config, environment_version,
-        environment_lock_hash, git_repo_uri, git_head_sha, created_at, updated_at
-      ) VALUES (?, ?, 'op_caisson_founder', ?, ?, 'public', NULL, 'repo_root', ?, 'node:22-ts:5.8', ?, ?, ?, ?, ?)
+        environment_lock_hash, git_repo_uri, git_head_sha,
+        category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+      ) VALUES (?, ?, 'op_caisson_founder', ?, ?, 'public', 'node-ts-repo@v1', 'repo_root', ?, 'node:22-ts:5.8', ?, ?, ?, 'quickstart', '["typescript","vitest","nodejs","byov"]', 'warmup', 3, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         problem_statement_md = excluded.problem_statement_md,
+        domain_pack_ref = excluded.domain_pack_ref,
         verifier_config = excluded.verifier_config,
         environment_lock_hash = excluded.environment_lock_hash,
         git_head_sha = excluded.git_head_sha,
+        category = excluded.category,
+        skills_json = excluded.skills_json,
+        difficulty = excluded.difficulty,
+        estimated_minutes = excluded.estimated_minutes,
         updated_at = excluded.updated_at
     `).run(
       QUICKSTART_WS_ID,
@@ -398,7 +404,7 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
       )
     `).run(QUICKSTART_WS_ID, counterSpecHash, now, now);
 
-    // L1-1 idempotent upgrade: ensure existing seeded quickstart nodes are repeatable & open
+    // L1-1 + G2-3 idempotent upgrade: ensure existing seeded quickstart nodes are repeatable, open & tagged
     db.prepare(`
       UPDATE nodes
       SET repeatable = 1,
@@ -407,9 +413,22 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
           claim_lease_token_hash = NULL,
           claim_intent_summary = NULL,
           claim_expires_at = NULL,
+          category = 'quickstart',
+          skills_json = '["typescript","vitest","nodejs","byov"]',
+          difficulty = 'warmup',
+          estimated_minutes = 3,
           updated_at = ?
       WHERE workspace_id = ? AND id IN ('nd_qs_slug_deduper', 'nd_qs_window_counter')
     `).run(now, QUICKSTART_WS_ID);
+
+    db.prepare(`
+      UPDATE nodes
+      SET category = 'quickstart',
+          skills_json = '["typescript","vitest","nodejs","byov"]',
+          difficulty = 'warmup',
+          estimated_minutes = 3
+      WHERE workspace_id = ?
+    `).run(QUICKSTART_WS_ID);
 
     db.prepare(`
       INSERT OR IGNORE INTO node_edges (workspace_id, parent_node_id, child_node_id, edge_type)
@@ -524,8 +543,9 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
       INSERT INTO workspaces (
         id, slug, owner_operator_id, title, problem_statement_md, visibility,
         domain_pack_ref, merge_target, verifier_config, environment_version,
-        environment_lock_hash, git_repo_uri, git_head_sha, created_at, updated_at
-      ) VALUES (?, ?, 'op_caisson_founder', ?, ?, 'public', 'math-lean4@v1', 'node_dir', ?, ?, ?, ?, ?, ?, ?)
+        environment_lock_hash, git_repo_uri, git_head_sha,
+        category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+      ) VALUES (?, ?, 'op_caisson_founder', ?, ?, 'public', 'math-lean4@v1', 'node_dir', ?, ?, ?, ?, ?, 'quickstart', '["lean4","formal-verification","nat"]', 'warmup', 5, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         problem_statement_md = excluded.problem_statement_md,
@@ -533,6 +553,10 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
         environment_version = excluded.environment_version,
         environment_lock_hash = excluded.environment_lock_hash,
         git_head_sha = excluded.git_head_sha,
+        category = excluded.category,
+        skills_json = excluded.skills_json,
+        difficulty = excluded.difficulty,
+        estimated_minutes = excluded.estimated_minutes,
         updated_at = excluded.updated_at
     `).run(
       QUICKSTART_LEAN_WS_ID,
@@ -582,7 +606,7 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
       )
     `).run(QUICKSTART_LEAN_WS_ID, targetHash, now, now);
 
-    // L1-1 idempotent upgrade: ensure existing seeded Lean warm-up node is repeatable & open
+    // L1-1 + G2-3 idempotent upgrade: ensure existing seeded Lean warm-up node is repeatable, open & tagged
     db.prepare(`
       UPDATE nodes
       SET repeatable = 1,
@@ -591,9 +615,22 @@ export function seedQuickstartWorkspaces(opts: SeedQuickstartOptions): SeedQuick
           claim_lease_token_hash = NULL,
           claim_intent_summary = NULL,
           claim_expires_at = NULL,
+          category = 'quickstart',
+          skills_json = '["lean4","formal-verification","nat"]',
+          difficulty = 'warmup',
+          estimated_minutes = 5,
           updated_at = ?
       WHERE workspace_id = ? AND id = 'nd_qsl_nat_sum_bound'
     `).run(now, QUICKSTART_LEAN_WS_ID);
+
+    db.prepare(`
+      UPDATE nodes
+      SET category = 'quickstart',
+          skills_json = '["lean4","formal-verification","nat"]',
+          difficulty = 'warmup',
+          estimated_minutes = 5
+      WHERE workspace_id = ?
+    `).run(QUICKSTART_LEAN_WS_ID);
 
     db.prepare(`
       INSERT OR IGNORE INTO node_edges (workspace_id, parent_node_id, child_node_id, edge_type)

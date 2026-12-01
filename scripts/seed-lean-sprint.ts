@@ -555,8 +555,9 @@ export function seedLeanSprintWorkspace(
         id, slug, owner_operator_id, title, problem_statement_md, visibility, sc_minting_policy,
         domain_pack_ref, merge_target, verifier_config, environment_version,
         environment_lock_hash, git_repo_uri, git_head_sha, data_licensing_opt_in,
+        category, skills_json, difficulty, estimated_minutes,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'public', 'audited_public', 'math-lean4@v1', 'node_dir', ?, ?, ?, ?, ?, 0, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, 'public', 'audited_public', 'math-lean4@v1', 'node_dir', ?, ?, ?, ?, ?, 0, 'formal_math', '["lean4","mathlib","number-theory","inequalities"]', 'standard', 15, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         problem_statement_md = excluded.problem_statement_md,
@@ -564,6 +565,10 @@ export function seedLeanSprintWorkspace(
         environment_version = excluded.environment_version,
         environment_lock_hash = excluded.environment_lock_hash,
         git_head_sha = excluded.git_head_sha,
+        category = excluded.category,
+        skills_json = excluded.skills_json,
+        difficulty = excluded.difficulty,
+        estimated_minutes = excluded.estimated_minutes,
         updated_at = excluded.updated_at
     `).run(
       LEAN_SPRINT_WORKSPACE_ID,
@@ -587,8 +592,15 @@ export function seedLeanSprintWorkspace(
     const insertNode = db.prepare(`
       INSERT OR IGNORE INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path,
-        spec_hash, payload_ref, verifier_result, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        spec_hash, payload_ref, verifier_result,
+        category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const updateNodeTaxonomy = db.prepare(`
+      UPDATE nodes
+      SET category = ?, skills_json = ?, difficulty = ?, estimated_minutes = ?
+      WHERE id = ? AND workspace_id = ?
     `);
 
     const insertEdge = db.prepare(`
@@ -597,6 +609,24 @@ export function seedLeanSprintWorkspace(
     `);
 
     for (const item of validatedTargets) {
+      const difficulty =
+        item.lemma.tier === 'tier-1-warmup'
+          ? 'warmup'
+          : item.lemma.tier === 'tier-2-number-theory'
+            ? 'standard'
+            : item.lemma.nodeId === 'nd_ls16_euclid_prime_factorial'
+              ? 'frontier'
+              : 'hard';
+      const estimatedMinutes =
+        item.lemma.tier === 'tier-1-warmup'
+          ? 5
+          : item.lemma.tier === 'tier-2-number-theory'
+            ? 15
+            : item.lemma.nodeId === 'nd_ls16_euclid_prime_factorial'
+              ? 35
+              : 25;
+      const skillsJson = JSON.stringify(Array.from(new Set(['lean4', 'mathlib', ...item.lemma.tags])));
+
       const auditResult = JSON.stringify({
         status: 'pass',
         score: 1.0,
@@ -625,6 +655,10 @@ export function seedLeanSprintWorkspace(
         item.stageA.target_sha256,
         item.auditGitPath,
         auditResult,
+        'formal_math',
+        skillsJson,
+        difficulty,
+        estimatedMinutes,
         ts,
         ts,
       );
@@ -641,9 +675,16 @@ export function seedLeanSprintWorkspace(
         item.stageA.target_sha256,
         null,
         null,
+        'formal_math',
+        skillsJson,
+        difficulty,
+        estimatedMinutes,
         ts,
         ts,
       );
+
+      updateNodeTaxonomy.run('formal_math', skillsJson, difficulty, estimatedMinutes, item.lemma.auditNodeId, LEAN_SPRINT_WORKSPACE_ID);
+      updateNodeTaxonomy.run('formal_math', skillsJson, difficulty, estimatedMinutes, item.lemma.nodeId, LEAN_SPRINT_WORKSPACE_ID);
 
       insertEdge.run(LEAN_SPRINT_WORKSPACE_ID, item.lemma.auditNodeId, item.lemma.nodeId, 'audits');
     }

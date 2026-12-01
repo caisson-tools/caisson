@@ -531,14 +531,20 @@ function main() {
       INSERT INTO workspaces (
         id, slug, owner_operator_id, title, problem_statement_md, visibility,
         domain_pack_ref, merge_target, verifier_config, environment_version,
-        environment_lock_hash, git_repo_uri, git_head_sha, created_at, updated_at
-      ) VALUES (?, ?, 'op_caisson_founder', ?, ?, 'public', NULL, 'repo_root', ?, 'node:22-ts:5.8', ?, ?, ?, ?, ?)
+        environment_lock_hash, git_repo_uri, git_head_sha,
+        category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+      ) VALUES (?, ?, 'op_caisson_founder', ?, ?, 'public', 'node-ts-repo@v1', 'repo_root', ?, 'node:22-ts:5.8', ?, ?, ?, 'oss_engineering', '["typescript","nodejs","vitest","sqlite","mcp"]', 'hard', 30, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title,
         problem_statement_md = excluded.problem_statement_md,
+        domain_pack_ref = excluded.domain_pack_ref,
         verifier_config = excluded.verifier_config,
         environment_lock_hash = excluded.environment_lock_hash,
         git_head_sha = excluded.git_head_sha,
+        category = excluded.category,
+        skills_json = excluded.skills_json,
+        difficulty = excluded.difficulty,
+        estimated_minutes = excluded.estimated_minutes,
         updated_at = excluded.updated_at
     `).run(
       WORKSPACE_ID,
@@ -572,8 +578,9 @@ function main() {
       db.prepare(`
         INSERT OR IGNORE INTO nodes (
           id, workspace_id, type, status, title, spec_summary, spec_git_path,
-          spec_hash, payload_ref, verifier_result, created_at, updated_at
-        ) VALUES (?, ?, 'SpecAndTests', 'verified', ?, ?, ?, ?, ?, ?, ?, ?)
+          spec_hash, payload_ref, verifier_result,
+          category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+        ) VALUES (?, ?, 'SpecAndTests', 'verified', ?, ?, ?, ?, ?, ?, 'oss_engineering', '["typescript","nodejs","vitest","sqlite","mcp"]', 'hard', 30, ?, ?)
       `).run(
         feat.specNodeId, WORKSPACE_ID, feat.specTitle, feat.specSummary,
         feat.specFilePath, specHash, feat.specFilePath, ownerSignoff, now, now,
@@ -582,8 +589,8 @@ function main() {
       db.prepare(`
         INSERT OR IGNORE INTO nodes (
           id, workspace_id, type, status, title, spec_summary, spec_git_path,
-          spec_hash, created_at, updated_at
-        ) VALUES (?, ?, 'Implementation', 'open', ?, ?, ?, ?, ?, ?)
+          spec_hash, category, skills_json, difficulty, estimated_minutes, created_at, updated_at
+        ) VALUES (?, ?, 'Implementation', 'open', ?, ?, ?, ?, 'oss_engineering', '["typescript","nodejs","vitest","sqlite","mcp"]', 'hard', 30, ?, ?)
       `).run(
         feat.implNodeId, WORKSPACE_ID, feat.implTitle, feat.implSummary,
         feat.specFilePath, specHash, now, now,

@@ -95,6 +95,18 @@ if Path("package.json").exists() and modal.is_local():
         "USER 65532:65532",
     )
 
+counterexample_py_image = (
+    modal.Image.from_dockerfile(
+        "verifiers/counterexample-py/Dockerfile",
+        context_dir="verifiers/counterexample-py",
+        add_python="3.12",
+    ).entrypoint([])
+    if Path("verifiers/counterexample-py/Dockerfile").exists()
+    else modal.Image.debian_slim(python_version="3.12").add_local_file(
+        "verifiers/counterexample-py/run.py", "/verifier/run.py", copy=True
+    )
+)
+
 
 def _extract_bundle_safely(bundle_tar_b64: str, dest_dir: Path) -> None:
     raw = base64.b64decode(bundle_tar_b64)
@@ -276,6 +288,29 @@ def verify_node_ts_repo(bundle_tar_b64: str) -> dict:
 
 
 @app.function(
+    image=counterexample_py_image,
+    cpu=2.0,
+    memory=2048,
+    timeout=120,
+    block_network=True,
+    restrict_modal_access=True,
+    single_use_containers=True,
+)
+def verify_counterexample_py(bundle_tar_b64: str) -> dict:
+    return _run_verifier_subprocess(["python3", "/verifier/run.py"], bundle_tar_b64, timeout_sec=90)
+
+
+SUPPORTED_MODAL_VERIFIERS = ("math-lean4", "node-ts-repo", "counterexample-py")
+
+
+def _normalize_verifier_kind(raw_kind: str) -> str:
+    kind = (raw_kind or "").strip().lower()
+    if kind in ("counterexample-py", "math-counterexample", "math-counterexample@v1"):
+        return "counterexample-py"
+    return kind
+
+
+@app.function(
     image=modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]"),
     secrets=[modal.Secret.from_name("caisson-modal-secret")],
     timeout=600,
@@ -291,17 +326,19 @@ def dispatch_verification():
         expected = os.environ.get("CAISSON_MODAL_AUTH_TOKEN", "")
         if not expected or not hmac.compare_digest(authorization.encode(), f"Bearer {expected}".encode()):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        kind = str(payload.get("verifier_kind") or "").strip().lower()
+        kind = _normalize_verifier_kind(str(payload.get("verifier_kind") or ""))
         bundle_b64 = payload["bundle_tar_b64"]
         if kind == "node-ts-repo":
             return verify_node_ts_repo.remote(bundle_b64)
         if kind == "math-lean4":
             return check_math_bundle(bundle_b64)
+        if kind == "counterexample-py":
+            return verify_counterexample_py.remote(bundle_b64)
         raise HTTPException(
             status_code=400,
             detail=(
                 f"UNSUPPORTED_MODAL_VERIFIER: Unsupported verifier_kind '{kind or '(empty)'}'. "
-                "Hosted Modal only supports: math-lean4, node-ts-repo. "
+                f"Hosted Modal only supports: {', '.join(SUPPORTED_MODAL_VERIFIERS)}. "
                 "Use self-hosted Docker/gVisor or a BYOV webhook verifier for other packs."
             ),
         )
@@ -311,11 +348,13 @@ def dispatch_verification():
 
 @app.local_entrypoint()
 def run_verification_cli(verifier_kind: str = "", bundle_b64: str = "") -> None:
-    kind = (verifier_kind or "").strip().lower()
+    kind = _normalize_verifier_kind(verifier_kind)
     if kind == "node-ts-repo":
         res = verify_node_ts_repo.remote(bundle_b64)
     elif kind == "math-lean4":
         res = check_math_bundle(bundle_b64)
+    elif kind == "counterexample-py":
+        res = verify_counterexample_py.remote(bundle_b64)
     else:
         res = {
             "status": "error",
@@ -325,11 +364,11 @@ def run_verification_cli(verifier_kind: str = "", bundle_b64: str = "") -> None:
                 "backend": "modal_cli",
                 "error_code": "UNSUPPORTED_MODAL_VERIFIER",
                 "requested_verifier": kind or "(empty)",
-                "supported_modal_verifiers": ["math-lean4", "node-ts-repo"],
+                "supported_modal_verifiers": list(SUPPORTED_MODAL_VERIFIERS),
             },
             "logs": (
                 f"UNSUPPORTED_MODAL_VERIFIER: Unsupported verifier_kind '{kind or '(empty)'}'. "
-                "Hosted Modal only supports: math-lean4, node-ts-repo."
+                f"Hosted Modal only supports: {', '.join(SUPPORTED_MODAL_VERIFIERS)}."
             ),
         }
     print(json.dumps(res))

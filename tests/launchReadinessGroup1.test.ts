@@ -452,16 +452,18 @@ describe('Epic 8 Group 1 — Launch Blockers & Cost Safety (L1-1 through L1-4)',
     const db = openDatabase(path.join(tmp, 'test.db'), path.resolve('./migrations'));
     const git = new BareGitStore(path.join(tmp, 'repos'));
 
-    // 1. Safe Modal Dispatch Guard unit & adapter tests
+    // 1. Safe Modal Dispatch Guard unit & adapter tests (updated for G2-1 counterexample-py)
     expect(resolveModalVerifierKind('modal:math-lean4/v1')).toEqual({ ok: true, kind: 'math-lean4' });
     expect(resolveModalVerifierKind('caisson/math-lean4:v1')).toEqual({ ok: true, kind: 'math-lean4' });
     expect(resolveModalVerifierKind('modal:node-ts-repo/v1')).toEqual({ ok: true, kind: 'node-ts-repo' });
+    expect(resolveModalVerifierKind('modal:counterexample-py/v1')).toEqual({ ok: true, kind: 'counterexample-py' });
+    expect(resolveModalVerifierKind('caisson/math-counterexample:v1')).toEqual({ ok: true, kind: 'counterexample-py' });
     expect(resolveModalVerifierKind('custom/any', 'node-ts-repo')).toEqual({ ok: true, kind: 'node-ts-repo' });
+    expect(resolveModalVerifierKind('custom/any', 'counterexample-py')).toEqual({ ok: true, kind: 'counterexample-py' });
 
     for (const unsupportedImg of [
       'caisson/foundry-evm:v1',
       'caisson/rust-kani:v1',
-      'caisson/math-counterexample:v1',
       'ghcr.io/custom/python-verifier:latest',
       '',
     ]) {
@@ -485,7 +487,7 @@ describe('Epic 8 Group 1 — Launch Blockers & Cost Safety (L1-1 through L1-4)',
       expect(guardRes.deterministic).toBe(true);
       expect(guardRes.metrics.error_code).toBe('UNSUPPORTED_MODAL_VERIFIER');
       expect(guardRes.metrics.requested_verifier).toBe('caisson/foundry-evm:v1');
-      expect(guardRes.metrics.supported_modal_verifiers).toEqual(['math-lean4', 'node-ts-repo']);
+      expect(guardRes.metrics.supported_modal_verifiers).toEqual(['math-lean4', 'node-ts-repo', 'counterexample-py']);
       expect(guardRes.logs).toContain('UNSUPPORTED_MODAL_VERIFIER');
       expect(guardRes.logs).toContain('CAISSON_SANDBOX_BACKEND=docker');
     } finally {

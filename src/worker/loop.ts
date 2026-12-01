@@ -160,6 +160,7 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
         timeoutSec: verifierCfg.timeout_seconds ?? 120,
         ociRuntime: cfg.ociRuntime,
         allowTmpExec: verifierCfg.allow_tmp_exec,
+        verifierKind: typeof verifierCfg.verifier_kind === 'string' ? verifierCfg.verifier_kind : undefined,
       });
 
       // Retry transient non-deterministic errors with exponential backoff when queue retries are enabled
