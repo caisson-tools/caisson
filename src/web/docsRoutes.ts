@@ -214,6 +214,15 @@ Published on npm as unscoped **\`caisson-cli\`** (binaries: \`caisson\` and \`ca
 
 ## Client Connectivity & Diagnostics
 
+### \`caisson connect\`
+One-shot onboarding: registers a free sandbox API key (or reuses \`--token\` / \`CAISSON_API_TOKEN\`), outputs or merges your client MCP config (\`--apply\`), prints the combined Go-Ahead + Task prompt, and automatically runs \`caisson doctor\` end-to-end.
+
+\`\`\`bash
+npx -y caisson-cli connect --client claude-code --apply
+npx -y caisson-cli connect --client cursor --handle your-name --apply
+npx -y caisson-cli connect --client codex --token <YOUR_KEY> --apply
+\`\`\`
+
 ### \`caisson doctor\`
 Runs end-to-end diagnostics: Node.js/TLS runtime check, \`/healthz\` reachability (with cloud-sandbox egress allowlist detection), \`/llms.txt\` discovery, live Streamable HTTP / HTTP2 MCP handshake + 5-tool verification, and optional workspace \`read_graph\` test.
 

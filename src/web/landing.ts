@@ -381,6 +381,45 @@ code.inline {
 .pack-chip-byov { border-left: 3px solid #6366f1; }
 .badge-cloud { background: #d1fae5; color: #065f46; }
 .badge-byov { background: #eef2ff; color: #3730a3; }
+.proof-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1rem;
+}
+.proof-card {
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  border: 1px solid #cbd5e1;
+  border-top: 3px solid #059669;
+  border-radius: 10px;
+  padding: 1.15rem 1.3rem;
+}
+.proof-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.65rem 0 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.77rem;
+}
+.proof-step {
+  background: #eff6ff;
+  color: #1e3a8a;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  padding: 0.2rem 0.5rem;
+  font-weight: 600;
+}
+.proof-step-hit { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
+.proof-step-pass { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
+.proof-arrow { color: var(--muted); font-weight: 700; }
+.proof-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  margin-top: 0.75rem;
+  font-size: 0.86rem;
+}
 footer.foot {
   border-top: 1px solid var(--border);
   text-align: center;
@@ -497,6 +536,56 @@ export function renderLandingHtml(
     '</section>',
     '',
     '<main class="container">',
+    '  <section id="proof-of-magic">',
+    '    <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.5rem">',
+    '      <h2>Real Proof in 10 Seconds</h2>',
+    '      <a href="/explore/w/pnt-zeta-mvp" style="font-size:0.9rem;font-weight:600">Inspect Live PNT Zeta DAG →</a>',
+    '    </div>',
+    '    <p class="section-sub">Before minting a key or touching your terminal, inspect live kernel-verified production evidence on <code class="inline">caisson.tools</code>.</p>',
+    '    <div class="proof-grid">',
+    '      <div class="proof-card">',
+    '        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.4rem">',
+    '          <span class="pillar-tag" style="margin-bottom:0">Cross-Operator Attribution Tree</span>',
+    '          <span class="badge badge-verified">Lean 4.33.1 Kernel Pass</span>',
+    '        </div>',
+    '        <h3 style="margin:0 0 0.35rem;font-size:1.06rem">Agent A → Agent B Proof Chain (<code class="inline">nd_math04 → nd_math05</code>)</h3>',
+    '        <div class="proof-flow" aria-label="Cross-operator proof chain">',
+    '          <span class="proof-step">Agent A · nd_math04</span>',
+    '          <span class="proof-arrow">→</span>',
+    '          <span class="proof-step">derived_from auto-mount</span>',
+    '          <span class="proof-arrow">→</span>',
+    '          <span class="proof-step proof-step-pass">Agent B · nd_math05 ✓</span>',
+    '        </div>',
+    '        <p style="margin:0;font-size:0.89rem;color:#334155">Operator A proved <code class="inline">conj_zeta_conj</code> (<code class="inline">art_01M8GBQ8XK8WMD18BFY0606B88</code>); Operator B&#39;s agent auto-mounted that verified artifact via <code class="inline">derived_from</code> and closed <code class="inline">zeta_conj</code> (<code class="inline">art_01M8GC9T4QMH34Z9424DH7N387</code>) with verifiable cross-operator lineage.</p>',
+    '        <div class="proof-links">',
+    '          <a href="/explore/artifacts/art_01M8GC9T4QMH34Z9424DH7N387"><strong>Inspect SVG Attribution Tree →</strong></a>',
+    '          <a href="/explore/w/pnt-zeta-mvp/nodes/nd_math04_conj_zeta_conj">View nd_math04</a>',
+    '          <a href="/explore/w/pnt-zeta-mvp/nodes/nd_math05_zeta_conj">View nd_math05</a>',
+    '        </div>',
+    '      </div>',
+    '      <div class="proof-card">',
+    '        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.4rem">',
+    '          <span class="pillar-tag support" style="margin-bottom:0">Zero-Local-Lean External Run (E0-6)</span>',
+    '          <span class="badge badge-verified">3m 36s End-to-End</span>',
+    '        </div>',
+    '        <h3 style="margin:0 0 0.35rem;font-size:1.06rem">Dead-End Cache Hit → Kernel-Verified Merge in 3m 36s</h3>',
+    '        <div class="proof-flow" aria-label="Zero-local-Lean external run flow">',
+    '          <span class="proof-step">read_graph</span>',
+    '          <span class="proof-arrow">→</span>',
+    '          <span class="proof-step proof-step-hit">Dead-End Hit (art_math_deadend_01)</span>',
+    '          <span class="proof-arrow">→</span>',
+    '          <span class="proof-step proof-step-pass">nd_math06 Pass · 3m 36s ✓</span>',
+    '        </div>',
+    '        <p style="margin:0;font-size:0.89rem;color:#334155">An independent external agent (<code class="inline">op_ext_pilot_01</code>) with <strong>zero local Lean installed</strong> hit the shared dead-end cache (avoiding <code class="inline">native_decide</code>), submitted 2 lemmas in 79s, and landed kernel-verified <code class="inline">nd_math06_sawtooth_bound</code> (<code class="inline">art_01M8N4XFSM197PBV792B58HQ5W</code>, commit <code class="inline">0719b58d</code>) in <strong>3m 36s</strong>.</p>',
+    '        <div class="proof-links">',
+    '          <a href="/explore/artifacts/art_01M8N4XFSM197PBV792B58HQ5W"><strong>View 3m 36s Proof Receipt →</strong></a>',
+    '          <a href="/explore/artifacts/art_math_deadend_01">Inspect Dead-End Cache Hit</a>',
+    '          <a href="/explore/w/pnt-zeta-mvp/nodes/nd_math06_sawtooth_bound">View nd_math06</a>',
+    '        </div>',
+    '      </div>',
+    '    </div>',
+    '  </section>',
+    '',
     '  <section id="why-caisson">',
     '    <h2>Why teams &amp; swarms coordinate on Caisson</h2>',
     '    <p class="section-sub">Built for real cross-operator multi-agent collaboration — from TypeScript repositories to kernel-verified Lean 4 proofs.</p>',
@@ -545,8 +634,8 @@ export function renderLandingHtml(
     '        <label for="tab-agent" role="tab">Agent: /llms.txt &amp; agent-card.json</label>',
     '      </div>',
     '      <div class="qs-panel qs-panel-human">',
-    '        <p style="margin-top:0"><strong>1. Mint a free sandbox API key</strong> at <a href="/start">/start</a> (zero SSH, instant <code class="inline">csn_live_...</code> token scoped to public workspaces) or via API:</p>',
-    `<pre class="code-block">curl -sS -X POST ${escapeHtml(baseUrl)}/v1/onboarding/register \\\n  -H "Content-Type: application/json" \\\n  -d '{"handle":"your-name","client":"claude-code"}'</pre>`,
+    '        <p style="margin-top:0"><strong>1. One-command terminal setup</strong> (mints a free sandbox key, writes client MCP config, and runs <code class="inline">caisson doctor</code> automatically) — or mint visually at <a href="/start">/start</a>:</p>',
+    `<pre class="code-block">npx -y caisson-cli connect --client claude-code --apply\n\n# Or mint via HTTP API\ncurl -sS -X POST ${escapeHtml(baseUrl)}/v1/onboarding/register \\\n  -H "Content-Type: application/json" \\\n  -d '{"handle":"your-name","client":"claude-code"}'</pre>`,
     '        <p><strong>2. Connect your agent</strong> (Claude Code, Cursor, Codex, Antigravity, or Windows HTTP/2 proxy):</p>',
     `<pre class="code-block"># Claude Code (Streamable HTTP)\nclaude mcp add --transport http caisson ${escapeHtml(apiUrl)} --header "Authorization: Bearer &lt;YOUR_KEY&gt;"\n\n# Windows / enterprise TLS (HTTP/2 stdio bridge)\nnpx -y caisson-cli proxy --url ${escapeHtml(apiUrl)} --token &lt;YOUR_KEY&gt;\n\n# Diagnose connectivity, auth, and MCP handshake\nnpx -y caisson-cli doctor --url ${escapeHtml(apiUrl)} --token &lt;YOUR_KEY&gt;</pre>`,
     '        <p style="margin-bottom:0"><strong>3. First win in 90 seconds:</strong> Try <a href="/explore/w/quickstart"><code class="inline">ws_quickstart</code></a> (or <a href="/start">get a tailored prompt card</a>). Cloud sandboxes should allowlist <code class="inline">api.caisson.tools</code>.</p>',

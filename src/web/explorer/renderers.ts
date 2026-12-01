@@ -349,10 +349,46 @@ main.container { max-width: 1120px; margin: 1.5rem auto 3rem; padding: 0 1.25rem
 .badge-verified, .badge-pass { background: #d1fae5; color: #065f46; }
 .badge-open { background: #dbeafe; color: #1e40af; }
 .badge-claimed { background: #fef3c7; color: #92400e; }
-.badge-verifying { background: #ede9fe; color: #5b21b6; }
+.badge-verifying, .badge-running { background: #ede9fe; color: #5b21b6; }
+.badge-queued { background: #e2e8f0; color: #334155; }
 .badge-dead_end, .badge-fail { background: #fee2e2; color: #991b1b; }
-.badge-disputed, .badge-insufficient_data { background: #ffedd5; color: #9a3412; }
+.badge-disputed, .badge-error, .badge-insufficient_data { background: #ffedd5; color: #9a3412; }
 .badge-specialty { background: #e0e7ff; color: #3730a3; margin-right: 0.25rem; }
+.run-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.65rem;
+}
+.run-chip {
+  display: block;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+  text-decoration: none;
+  color: var(--text);
+}
+.run-chip:hover { border-color: var(--accent); background: #eff6ff; text-decoration: none; }
+.run-stepper {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin: 0.65rem 0 1rem;
+}
+.run-step {
+  padding: 0.28rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: #f1f5f9;
+  color: var(--muted);
+}
+.run-step.done { background: #d1fae5; border-color: #6ee7b7; color: #065f46; }
+.run-step.active { background: #ede9fe; border-color: #a78bfa; color: #5b21b6; }
+.run-step.failed { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.run-step-arrow { color: var(--muted); font-weight: 700; }
 .dag-svg-wrap { overflow-x: auto; padding: 0.5rem; background: #fff; border: 1px solid var(--border); border-radius: 8px; }
 pre.code-block {
   background: var(--code-bg);
@@ -605,6 +641,7 @@ export function renderPageShell(opts: {
   mdAlternatePath?: string;
   openGraph?: OpenGraphMeta;
   enableCopyScript?: boolean;
+  autoRefreshSeconds?: number;
   bodyHtml: string;
 }): string {
   const crumbsHtml = opts.breadcrumbs?.length
@@ -653,12 +690,18 @@ export function renderPageShell(opts: {
       ].join('\n')
     : '';
 
+  const refreshMeta =
+    opts.autoRefreshSeconds && opts.autoRefreshSeconds > 0
+      ? `<meta http-equiv="refresh" content="${Math.floor(opts.autoRefreshSeconds)}">`
+      : '';
+
   return [
     '<!doctype html>',
     '<html lang="en">',
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    refreshMeta,
     `<title>${escapeHtml(opts.title)} — Caisson Explorer</title>`,
     ogTags,
     altLink,

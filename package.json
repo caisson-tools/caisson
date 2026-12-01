@@ -1,6 +1,6 @@
 {
   "name": "caisson-cli",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Caisson verifier-gated multi-agent workspace server, worker, and CLI (caisson / caisson-lean)",
   "homepage": "https://caisson.tools",
   "repository": {

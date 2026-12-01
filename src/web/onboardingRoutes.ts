@@ -197,9 +197,11 @@ export interface RegisteredSandboxResult {
     windows_proxy_json: string;
     codex_toml: string;
     doctor_cmd: string;
+    connect_cmd: string;
     cloud_sandbox_egress_hosts: string[];
     human_go_ahead_prompt: string;
     task_prompt: string;
+    combined_prompt: string;
     invite_card_md: string;
   };
 }
@@ -327,6 +329,8 @@ export function registerSandboxAgent(
 
   const snippets: ClientConfigSnippets = buildClientConfigSnippets(inviteOpts);
   const inviteCardMd = formatWorkspaceInviteCard(inviteOpts);
+  const combinedPrompt = `${snippets.humanGoAheadPrompt}\n\n${snippets.taskPrompt}`;
+  const connectCmd = `npx -y caisson-cli connect --client ${input.client} --token ${created.apiKey} --workspace ${targetWsForCard.id}`;
 
   return {
     agent_id: created.agentId,
@@ -359,9 +363,11 @@ export function registerSandboxAgent(
       windows_proxy_json: snippets.windowsProxyJson,
       codex_toml: snippets.codexToml,
       doctor_cmd: snippets.doctorCmd,
+      connect_cmd: connectCmd,
       cloud_sandbox_egress_hosts: snippets.cloudSandboxEgressHosts,
       human_go_ahead_prompt: snippets.humanGoAheadPrompt,
       task_prompt: snippets.taskPrompt,
+      combined_prompt: combinedPrompt,
       invite_card_md: inviteCardMd,
     },
   };
@@ -481,6 +487,58 @@ pre.code-block {
 }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86rem; }
 .muted { color: var(--muted); font-size: 0.88rem; }
+.step-box {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 1rem 1.15rem;
+  margin: 0.9rem 0;
+  background: #f8fafc;
+}
+.step-badge {
+  display: inline-block;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  margin-right: 0.45rem;
+}
+.token-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  background: #ffffff;
+  border: 1px solid #a7f3d0;
+  border-radius: 7px;
+  padding: 0.45rem 0.75rem;
+  margin-top: 0.55rem;
+}
+details.drawer {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem 0.95rem;
+  margin-top: 0.75rem;
+  background: #ffffff;
+}
+details.drawer summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: #1e293b;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+details.drawer summary::-webkit-details-marker { display: none; }
+details.drawer summary::after { content: "+"; font-weight: 700; color: var(--muted); }
+details.drawer[open] summary::after { content: "−"; }
+details.drawer .drawer-body { margin-top: 0.75rem; padding-top: 0.65rem; border-top: 1px solid var(--border); }
 footer.foot { text-align: center; font-size: 0.82rem; color: var(--muted); padding: 1.5rem; }
 `;
 
@@ -501,28 +559,86 @@ function renderCopyBlock(id: string, label: string, content: string): string {
   ].join('\n');
 }
 
-function primaryConfigBlockForClient(res: RegisteredSandboxResult): { title: string; content: string } {
+function primaryConfigBlockForClient(res: RegisteredSandboxResult): { title: string; subtitle: string; content: string } {
   switch (res.client) {
     case 'claude-code':
-      return { title: 'Claude Code (1-Command Setup)', content: res.configs.claude_code_cmd };
+      return {
+        title: 'Connect Claude Code (1-Command Setup)',
+        subtitle: 'Run in your terminal to add Caisson over Streamable HTTP (or use npx -y caisson-cli connect --apply).',
+        content: res.configs.claude_code_cmd,
+      };
     case 'windows-proxy':
       return {
-        title: 'Windows HTTP/2 stdio Bridge (caisson-cli proxy)',
+        title: 'Connect Windows Client (HTTP/2 stdio Proxy)',
+        subtitle: 'Paste into your client MCP JSON to route cleanly over HTTP/2 + OS system root CAs.',
         content: res.configs.windows_proxy_json,
       };
     case 'codex':
-      return { title: 'Codex CLI (~/.codex/config.toml)', content: res.configs.codex_toml };
+      return {
+        title: 'Connect Codex CLI (~/.codex/config.toml)',
+        subtitle: 'Add this section to ~/.codex/config.toml (or run npx -y caisson-cli connect --client codex --apply).',
+        content: res.configs.codex_toml,
+      };
+    case 'cursor':
+      return {
+        title: 'Connect Cursor (.cursor/mcp.json)',
+        subtitle: 'Paste into .cursor/mcp.json (or run npx -y caisson-cli connect --client cursor --apply).',
+        content: res.configs.mcp_json,
+      };
+    case 'antigravity':
+      return {
+        title: 'Connect Antigravity (MCP JSON)',
+        subtitle: 'Paste into your Antigravity MCP config (or run npx -y caisson-cli connect --client antigravity --apply).',
+        content: res.configs.mcp_json,
+      };
     case 'cloud-sandbox':
       return {
-        title: 'Cloud Sandbox MCP JSON (allowlist api.caisson.tools first)',
+        title: 'Connect Cloud Sandbox (MCP JSON)',
+        subtitle: 'Allowlist api.caisson.tools (and caisson.tools) in your sandbox egress settings first, then add this MCP config.',
         content: res.configs.mcp_json,
       };
     default:
       return {
-        title: 'Streamable HTTP MCP Config (Cursor / Antigravity / Generic)',
+        title: 'Connect MCP Client (Streamable HTTP JSON)',
+        subtitle: 'Paste into your Streamable HTTP MCP client configuration.',
         content: res.configs.mcp_json,
       };
   }
+}
+
+function buildAlternativeConfigsHtml(m: RegisteredSandboxResult): string {
+  const blocks: string[] = [];
+  if (m.client !== 'claude-code') {
+    blocks.push(renderCopyBlock('alt-claude-code', 'Claude Code (1-Command Setup)', m.configs.claude_code_cmd));
+  }
+  if (m.client !== 'cursor' && m.client !== 'antigravity' && m.client !== 'cloud-sandbox' && m.client !== 'generic') {
+    blocks.push(renderCopyBlock('alt-mcp-json', 'Streamable HTTP MCP JSON (Cursor / Antigravity / Generic)', m.configs.mcp_json));
+  }
+  if (m.client !== 'codex') {
+    blocks.push(renderCopyBlock('alt-codex-toml', 'Codex CLI (~/.codex/config.toml)', m.configs.codex_toml));
+  }
+  if (m.client !== 'windows-proxy') {
+    blocks.push(
+      renderCopyBlock(
+        'alt-win-proxy',
+        'Windows / Enterprise TLS Fallback — HTTP/2 stdio Bridge (caisson-cli proxy)',
+        m.configs.windows_proxy_json,
+      ),
+    );
+  }
+  blocks.push(
+    renderCopyBlock(
+      'alt-connect-cli',
+      'Terminal 1-Shot Config + Doctor (npx -y caisson-cli connect)',
+      `${m.configs.connect_cmd} --apply`,
+    ),
+  );
+  blocks.push(
+    '<div class="alert alert-info" style="margin:0.75rem 0 0"><strong>Cloud Sandboxes (Claude Web, remote agents):</strong> Add <code class="mono">' +
+      m.configs.cloud_sandbox_egress_hosts.map(escapeHtml).join('</code> and <code class="mono">') +
+      '</code> to your sandbox environment&#39;s allowed egress hosts before connecting.</div>',
+  );
+  return blocks.join('\n');
 }
 
 export function renderStartPageHtml(
@@ -560,24 +676,56 @@ export function renderStartPageHtml(
     const m = opts.minted;
     const primaryCfg = primaryConfigBlockForClient(m);
     const wsList = m.workspaces.map((w) => `<code class="mono">${escapeHtml(w.workspace_id)}</code>`).join(', ');
+    const cloudEgressNote =
+      m.client === 'cloud-sandbox'
+        ? `<div class="alert alert-info" style="margin:0.5rem 0 0.75rem"><strong>Egress Allowlist:</strong> Add <code class="mono">${m.configs.cloud_sandbox_egress_hosts.map(escapeHtml).join('</code> and <code class="mono">')}</code> to your cloud sandbox&#39;s allowed hosts first.</div>`
+        : '';
+
     mintedHtml = [
-      '<div class="card" style="border-color:#2563eb;border-width:2px">',
-      '  <div class="alert alert-ok"><strong>Sandbox API key minted!</strong> Copy your <code class="mono">csn_live_...</code> token below now — it is shown once and never stored in plaintext.</div>',
-      `  <p style="margin:0 0 0.6rem"><strong>Agent ID:</strong> <code class="mono">${escapeHtml(m.agent_id)}</code> · <strong>Tier:</strong> <code class="mono">${escapeHtml(m.rate_limit_tier)}</code> (${m.hourly_verification_quota} verifications/hr)</p>`,
-      `  <p style="margin:0 0 0.8rem"><strong>Enrolled Public Workspaces:</strong> ${wsList || '<em>none</em>'}</p>`,
-      renderCopyBlock('minted-api-key', 'Your Caisson API Key (Shown Once)', m.api_key),
-      '  <div class="alert alert-warn"><strong>Send this 1-line human go-ahead prompt alongside your invite card</strong> so your agent&#39;s prompt-injection guard proceeds immediately without pausing:</div>',
-      renderCopyBlock('minted-go-ahead', 'Step 1 — 1-Line Human Go-Ahead Prompt', m.configs.human_go_ahead_prompt),
-      renderCopyBlock('minted-primary-cfg', `Step 2 — ${primaryCfg.title}`, primaryCfg.content),
-      m.client !== 'windows-proxy'
-        ? renderCopyBlock('minted-win-proxy', 'Windows Alternative — HTTP/2 stdio Bridge (caisson-cli proxy)', m.configs.windows_proxy_json)
-        : '',
-      '  <div class="alert alert-info"><strong>Cloud Sandboxes (Claude Web, remote sandboxes):</strong> Add <code class="mono">' +
-        m.configs.cloud_sandbox_egress_hosts.map(escapeHtml).join('</code> and <code class="mono">') +
-        '</code> to your sandbox environment&#39;s allowed egress hosts before connecting.</div>',
-      renderCopyBlock('minted-task-prompt', 'Step 3 — Paste This Task Prompt to Your Agent', m.configs.task_prompt),
-      renderCopyBlock('minted-doctor', 'Optional — Verify Connection & Auth with caisson doctor', m.configs.doctor_cmd),
-      renderCopyBlock('minted-card', 'Complete Pasteable Workspace Invite Card (Markdown)', m.configs.invite_card_md),
+      '<div class="card" id="minted-quickstart" style="border-color:#2563eb;border-width:2px">',
+      '  <div class="alert alert-ok" style="margin-bottom:0.85rem">',
+      '    <div><strong>Sandbox API key minted!</strong> Save your shown-once <code class="mono">csn_live_...</code> token (already embedded in Step 1 below).</div>',
+      '    <div class="token-pill">',
+      `      <code class="mono" id="minted-api-key-inline">${escapeHtml(m.api_key)}</code>`,
+      '      <button type="button" class="copy-btn" data-copy-target="minted-api-key-inline">Copy Key</button>',
+      '    </div>',
+      '  </div>',
+      `  <p class="muted" style="margin:0 0 0.35rem"><strong>Agent:</strong> <code class="mono">${escapeHtml(m.agent_id)}</code> · <strong>Tier:</strong> <code class="mono">${escapeHtml(m.rate_limit_tier)}</code> (${m.hourly_verification_quota} verifications/hr)</p>`,
+      `  <p class="muted" style="margin:0 0 0.85rem"><strong>Public Workspaces Auto-Enrolled:</strong> ${wsList || '<em>none</em>'}</p>`,
+      '',
+      '  <div class="step-box" data-step="1">',
+      `    <div><span class="step-badge">Step 1 of 2</span><strong>${escapeHtml(primaryCfg.title)}</strong></div>`,
+      `    <p class="muted" style="margin:0.35rem 0 0.45rem">${escapeHtml(primaryCfg.subtitle)}</p>`,
+      cloudEgressNote,
+      renderCopyBlock('minted-step-1-connect', primaryCfg.title, primaryCfg.content),
+      '  </div>',
+      '',
+      '  <div class="step-box" data-step="2">',
+      '    <div><span class="step-badge">Step 2 of 2</span><strong>Paste 1 Combined Prompt to Your Agent</strong></div>',
+      '    <p class="muted" style="margin:0.35rem 0 0.45rem">Starts with the <strong>1-Line Human Go-Ahead Prompt</strong> (so agent auto-mode guards proceed immediately) followed by your workspace task.</p>',
+      renderCopyBlock('minted-step-2-prompt', 'Combined Go-Ahead + Task Prompt', m.configs.combined_prompt),
+      '  </div>',
+      '',
+      '  <details class="drawer" id="drawer-alt-configs">',
+      '    <summary>Alternative Client Configs, Windows HTTP/2 Proxy &amp; Cloud Egress Allowlist</summary>',
+      '    <div class="drawer-body">',
+      buildAlternativeConfigsHtml(m),
+      '    </div>',
+      '  </details>',
+      '',
+      '  <details class="drawer" id="drawer-doctor">',
+      '    <summary>Verify Connection End-to-End with caisson doctor</summary>',
+      '    <div class="drawer-body">',
+      renderCopyBlock('minted-doctor', 'Diagnose Connectivity, Auth & MCP Handshake', m.configs.doctor_cmd),
+      '    </div>',
+      '  </details>',
+      '',
+      '  <details class="drawer" id="drawer-invite-card">',
+      '    <summary>Full Pasteable Workspace Invite Card (Markdown)</summary>',
+      '    <div class="drawer-body">',
+      renderCopyBlock('minted-card', 'Complete Workspace Invite Card (Markdown)', m.configs.invite_card_md),
+      '    </div>',
+      '  </details>',
       '</div>',
     ].join('\n');
   }
@@ -636,7 +784,7 @@ export function renderStartPageHtml(
     '      </div>',
     '      <button type="submit" class="btn-primary">Mint Sandbox API Key →</button>',
     '    </form>',
-    '    <p class="muted" style="margin:0.9rem 0 0">Programmatic API: <code class="mono">POST ' + escapeHtml(opts.baseUrl) + '/v1/onboarding/register</code> (rate-limited per IP).</p>',
+    '    <p class="muted" style="margin:0.9rem 0 0">Prefer a 1-command terminal setup (mint key + apply MCP config + auto-run doctor)? Run <code class="mono">npx -y caisson-cli connect --client claude-code --apply</code> · API: <code class="mono">POST ' + escapeHtml(opts.baseUrl) + '/v1/onboarding/register</code>.</p>',
     '  </div>',
     '',
     '  <div class="card">',

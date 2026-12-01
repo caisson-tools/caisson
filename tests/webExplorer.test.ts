@@ -190,12 +190,14 @@ describe('E3-5: Thin Read-Only Web Explorer', () => {
       const lbHtml = await lbRes.text();
       expect(lbHtml).toContain('op_alice');
       expect(lbHtml).toContain('op_bob');
-      expect(lbHtml).toContain('Exit-Gate Scorecard');
+      // L4-2: Internal Phase 0 Exit-Gate Scorecard rows are removed from public /explore/leaderboard
+      expect(lbHtml).not.toContain('Exit-Gate Scorecard');
 
       const lbJsonRes = await fetch(`${base}/explore/api/leaderboard.json?workspace=pnt-zeta-mvp`);
       expect(lbJsonRes.status).toBe(200);
       const lbJson = (await lbJsonRes.json()) as any;
       expect(lbJson.leaderboard.length).toBeGreaterThanOrEqual(2);
+      expect(lbJson.exit_gates).toBeUndefined();
 
       // Private workspace leaderboard returns 404
       expect((await fetch(`${base}/explore/w/secret-lab/leaderboard`)).status).toBe(404);

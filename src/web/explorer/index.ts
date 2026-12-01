@@ -2,12 +2,14 @@
 // Thin Read-Only Web Explorer (Phase 1+, Epic 3 / E3-5):
 // Lightweight server-rendered views + read-only JSON APIs over existing Caisson data:
 //   - GET /explore                             : Public Workspaces Directory
-//   - GET /explore/w/:slug                     : Interactive SVG DAG Visualizer + Node Table + Dead Ends
+//   - GET /explore/w/:slug                     : Interactive SVG DAG Visualizer + Recent Verifications + Node Table + Dead Ends
 //   - GET /explore/w/:slug/nodes/:nodeId       : LaTeX / Lean 4 Proof & Specification Viewer
 //   - GET /explore/artifacts/:artifactId       : SVG Artifact Attribution Tree & Lineage Viewer
-//   - GET /explore/leaderboard                 : Global Public Swarm Sprint Leaderboard & Scorecard
+//   - GET /explore/runs/:runId                 : Live Public Verification Run Status & Sanitized Log Viewer (5s cache)
+//   - GET /explore/leaderboard                 : Global Public Swarm Sprint Leaderboard
 //   - GET /explore/w/:slug/leaderboard         : Workspace-scoped Swarm Sprint Leaderboard
-//   - GET /explore/api/w/:slug/dag.json        : Read-only JSON DAG + layout payload
+//   - GET /explore/api/w/:slug/dag.json        : Read-only JSON DAG + layout + recent runs payload
+//   - GET /explore/api/runs/:runId.json        : Read-only JSON verification run status + sanitized logs/metrics (5s cache)
 //   - GET /explore/api/leaderboard.json        : Read-only JSON Sprint Leaderboard payload
 
 import crypto from 'node:crypto';
@@ -36,6 +38,67 @@ const EXPLORER_RECEIPT_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
 
 const DEFAULT_LEAN_AXIOMS = ['propext', 'Classical.choice', 'Quot.sound'];
+
+const SENSITIVE_LOG_PATTERNS: ReadonlyArray<RegExp> = [
+  /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:csn_live|csn_test|csn|swm|cbk|whsec)_[A-Za-z0-9_-]{8,}\b/g,
+  /\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{12,}\b/g,
+  /\bsk_(?:live|test)_[A-Za-z0-9]{12,}\b/g,
+  /\b(AUTHORIZATION|CAISSON_API_TOKEN|GITHUB_TOKEN|WEBHOOK_SECRET|CALLBACK_TOKEN|API_KEY)\s*[:=]\s*[^\s,'"]+/gi,
+];
+
+const SENSITIVE_METRIC_KEY_RX = /token|secret|password|authorization|callback|pat|api_key|private_key/i;
+
+/**
+ * Strips control characters, redacts potential credentials/tokens, and bounds length
+ * before rendering verification logs on public `/explore/runs/:runId` pages.
+ */
+export function sanitizePublicRunLogs(raw: unknown, maxChars = 16_000): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  for (const rx of SENSITIVE_LOG_PATTERNS) {
+    text = text.replace(rx, (match, keyName?: string) => {
+      if (typeof keyName === 'string' && keyName.length > 0 && match.startsWith(keyName)) {
+        return `${keyName}=[REDACTED]`;
+      }
+      return '[REDACTED]';
+    });
+  }
+  if (text.length > maxChars) {
+    return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`;
+  }
+  return text;
+}
+
+/**
+ * Removes sensitive metric keys and sanitizes string values before public display.
+ */
+export function sanitizePublicRunMetrics(rawMetrics: unknown, depth = 0): Record<string, unknown> {
+  if (!rawMetrics || typeof rawMetrics !== 'object' || Array.isArray(rawMetrics)) return {};
+  if (depth > 4) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawMetrics as Record<string, unknown>)) {
+    if (SENSITIVE_METRIC_KEY_RX.test(k)) continue;
+    if (typeof v === 'string') {
+      out[k] = sanitizePublicRunLogs(v, 1000);
+    } else if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+      out[k] = v;
+    } else if (Array.isArray(v)) {
+      out[k] = v.slice(0, 50).map((item) =>
+        typeof item === 'string'
+          ? sanitizePublicRunLogs(item, 400)
+          : typeof item === 'number' || typeof item === 'boolean' || item === null
+            ? item
+            : typeof item === 'object'
+              ? sanitizePublicRunMetrics(item, depth + 1)
+              : String(item),
+      );
+    } else if (typeof v === 'object') {
+      out[k] = sanitizePublicRunMetrics(v, depth + 1);
+    }
+  }
+  return out;
+}
 
 function safeParseJson(raw: unknown): Record<string, any> {
   if (typeof raw !== 'string' || !raw.trim()) return {};
@@ -256,6 +319,59 @@ export function renderExplorerHomeHtml(db: Database.Database): string {
   });
 }
 
+export interface PublicRecentRunSummary {
+  run_id: string;
+  node_id: string;
+  node_title: string;
+  status: 'queued' | 'running' | 'pass' | 'fail' | 'error';
+  artifact_id: string | null;
+  compute_ms: number | null;
+  agent_display_name: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+function listPublicWorkspaceRecentRuns(
+  db: Database.Database,
+  workspaceId: string,
+  limit = 12,
+): PublicRecentRunSummary[] {
+  const rows = db
+    .prepare(`
+      SELECT
+        r.id AS run_id,
+        r.node_id,
+        n.title AS node_title,
+        r.status,
+        CASE WHEN pub_art.id IS NOT NULL THEN r.artifact_id ELSE NULL END AS artifact_id,
+        r.compute_ms,
+        a.display_name AS agent_display_name,
+        r.created_at,
+        r.completed_at
+      FROM verification_runs r
+      JOIN workspaces w ON w.id = r.workspace_id
+      JOIN nodes n ON n.id = r.node_id
+      LEFT JOIN agent_identities a ON a.id = r.agent_id
+      LEFT JOIN artifacts pub_art ON pub_art.id = r.artifact_id AND pub_art.visibility = 'public'
+      WHERE r.workspace_id = ? AND w.visibility = 'public'
+      ORDER BY r.created_at DESC, r.id DESC
+      LIMIT ?
+    `)
+    .all(workspaceId, limit) as any[];
+
+  return rows.map((r) => ({
+    run_id: String(r.run_id),
+    node_id: String(r.node_id),
+    node_title: String(r.node_title),
+    status: r.status,
+    artifact_id: r.artifact_id ?? null,
+    compute_ms: typeof r.compute_ms === 'number' ? r.compute_ms : null,
+    agent_display_name: r.agent_display_name ?? null,
+    created_at: String(r.created_at),
+    completed_at: r.completed_at ?? null,
+  }));
+}
+
 export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
   const ws = getPublicWorkspace(db, slugOrId);
   if (!ws) return null;
@@ -283,6 +399,7 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
     )
     .all(ws.id) as any[];
 
+  const recentRuns = listPublicWorkspaceRecentRuns(db, ws.id, 12);
   const layout = computeDagLayout(nodes, edges);
   return {
     workspace: {
@@ -299,6 +416,7 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
     nodes,
     edges,
     dead_ends: deadEnds,
+    recent_runs: recentRuns,
     layout,
   };
 }
@@ -312,8 +430,44 @@ export function renderWorkspaceDagHtml(
   if (!payload) return null;
 
   const trimmedBase = baseUrl.replace(/\/+$/, '');
-  const { workspace: ws, nodes, edges, dead_ends: deadEnds, layout } = payload;
+  const { workspace: ws, nodes, edges, dead_ends: deadEnds, recent_runs: recentRuns, layout } = payload;
   const countStatus = (st: string) => nodes.filter((n) => n.status === st).length;
+  const hasActiveRuns = recentRuns.some((r) => r.status === 'queued' || r.status === 'running');
+
+  const recentRunsStripHtml = [
+    '<div class="card" id="recent-verifications">',
+    '  <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.55rem">',
+    `    <h2 style="margin:0;font-size:1.05rem">Recent Verifications (${recentRuns.length})</h2>`,
+    `    <span class="muted" style="font-size:0.8rem">${hasActiveRuns ? 'Live runs active · refreshes every 5s' : 'Live verification feed (5s cache)'}</span>`,
+    '  </div>',
+    recentRuns.length === 0
+      ? '  <p class="muted" style="margin:0;font-size:0.88rem">No verification runs yet — <a href="/start?workspace=' +
+        encodeURIComponent(ws.id) +
+        '">connect an agent</a> and submit an artifact to watch runs move <code class="mono">queued → running → pass</code> live.</p>'
+      : '  <div class="run-strip">' +
+        recentRuns
+          .map((r) => {
+            const dur =
+              formatDurationLabel(r.compute_ms) ??
+              (r.status === 'queued' ? 'queued' : r.status === 'running' ? 'running…' : 'done');
+            const artTag = r.artifact_id
+              ? ` · <span class="mono">${escapeHtml(r.artifact_id.slice(0, 14))}…</span>`
+              : '';
+            return [
+              `<a class="run-chip" href="/explore/runs/${encodeURIComponent(r.run_id)}">`,
+              `  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;margin-bottom:0.25rem">`,
+              `    <span class="badge badge-${escapeHtml(r.status)}">${escapeHtml(r.status)}</span>`,
+              `    <span class="mono muted" style="font-size:0.76rem">${escapeHtml(dur)}</span>`,
+              '  </div>',
+              `  <div style="font-weight:600;font-size:0.88rem;margin-bottom:0.15rem">${escapeHtml(r.node_title)}</div>`,
+              `  <div class="mono muted" style="font-size:0.76rem">${escapeHtml(r.run_id.slice(0, 18))}…${artTag}</div>`,
+              '</a>',
+            ].join('\n');
+          })
+          .join('\n') +
+        '</div>',
+    '</div>',
+  ].join('\n');
 
   const rowsHtml = nodes
     .map(
@@ -355,6 +509,7 @@ export function renderWorkspaceDagHtml(
     `  <div class="stat-pill"><span class="muted">Claimed / Verifying</span><strong>${countStatus('claimed') + countStatus('verifying')}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Edges</span><strong>${edges.length}</strong></div>`,
     `</div>`,
+    recentRunsStripHtml,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Problem DAG Visualizer</h2>`,
     `  <p class="muted" style="margin-top:0;font-size:0.85rem">Click any node to inspect its frozen Lean 4 / LaTeX specification, verified proof, and dead ends.</p>`,
@@ -766,6 +921,225 @@ export function renderArtifactAttributionHtml(
   });
 }
 
+export interface PublicVerificationRunPayload {
+  run_id: string;
+  status: 'queued' | 'running' | 'pass' | 'fail' | 'error';
+  workspace: {
+    id: string;
+    slug: string;
+    title: string;
+    environment_version: string;
+    domain_pack_ref: string | null;
+  };
+  node: {
+    id: string;
+    title: string;
+    type: string;
+  };
+  agent_display_name: string | null;
+  base_git_sha: string | null;
+  artifact_id: string | null;
+  verifier_hash: string;
+  compute_ms: number | null;
+  attempt_count: number;
+  created_at: string;
+  completed_at: string | null;
+  verifier_result: {
+    status: string;
+    score: number | null;
+    verifier_version: string | null;
+    deterministic: boolean | null;
+    metrics: Record<string, unknown>;
+    logs: string;
+  } | null;
+}
+
+/**
+ * Loads a public verification run with strict privacy airlock (`workspaces.visibility = 'public'`)
+ * and sanitizes verifier logs & metrics so credentials/tokens/private internals are never exposed.
+ */
+export function buildPublicRunPayload(
+  db: Database.Database,
+  runId: string,
+): PublicVerificationRunPayload | null {
+  const row = db
+    .prepare(`
+      SELECT
+        r.id, r.workspace_id, r.node_id, r.status, r.base_git_sha,
+        r.verifier_result, r.verifier_hash, r.compute_ms, r.attempt_count,
+        r.created_at, r.completed_at,
+        CASE WHEN pub_art.id IS NOT NULL THEN r.artifact_id ELSE NULL END AS public_artifact_id,
+        w.slug AS workspace_slug, w.title AS workspace_title,
+        w.environment_version, w.domain_pack_ref,
+        n.title AS node_title, n.type AS node_type,
+        a.display_name AS agent_display_name
+      FROM verification_runs r
+      JOIN workspaces w ON w.id = r.workspace_id
+      JOIN nodes n ON n.id = r.node_id
+      LEFT JOIN agent_identities a ON a.id = r.agent_id
+      LEFT JOIN artifacts pub_art ON pub_art.id = r.artifact_id AND pub_art.visibility = 'public'
+      WHERE r.id = ? AND w.visibility = 'public'
+    `)
+    .get(runId) as any;
+
+  if (!row) return null;
+
+  let sanitizedResult: PublicVerificationRunPayload['verifier_result'] = null;
+  if (row.verifier_result) {
+    const parsed = safeParseJson(row.verifier_result);
+    if (Object.keys(parsed).length > 0) {
+      sanitizedResult = {
+        status: typeof parsed.status === 'string' ? parsed.status : String(row.status),
+        score: typeof parsed.score === 'number' && Number.isFinite(parsed.score) ? parsed.score : null,
+        verifier_version:
+          typeof parsed.verifier_version === 'string' && parsed.verifier_version.trim()
+            ? sanitizePublicRunLogs(parsed.verifier_version.trim(), 200)
+            : null,
+        deterministic: typeof parsed.deterministic === 'boolean' ? parsed.deterministic : null,
+        metrics: sanitizePublicRunMetrics(parsed.metrics),
+        logs: sanitizePublicRunLogs(parsed.logs ?? ''),
+      };
+    }
+  }
+
+  return {
+    run_id: String(row.id),
+    status: row.status,
+    workspace: {
+      id: String(row.workspace_id),
+      slug: String(row.workspace_slug),
+      title: String(row.workspace_title),
+      environment_version: String(row.environment_version),
+      domain_pack_ref: row.domain_pack_ref ?? null,
+    },
+    node: {
+      id: String(row.node_id),
+      title: String(row.node_title),
+      type: String(row.node_type),
+    },
+    agent_display_name: row.agent_display_name ? String(row.agent_display_name) : null,
+    base_git_sha: row.base_git_sha ? String(row.base_git_sha) : null,
+    artifact_id: row.public_artifact_id ? String(row.public_artifact_id) : null,
+    verifier_hash: String(row.verifier_hash),
+    compute_ms: typeof row.compute_ms === 'number' ? row.compute_ms : null,
+    attempt_count: Number(row.attempt_count ?? 0),
+    created_at: String(row.created_at),
+    completed_at: row.completed_at ? String(row.completed_at) : null,
+    verifier_result: sanitizedResult,
+  };
+}
+
+export function renderPublicRunHtml(
+  db: Database.Database,
+  runId: string,
+  baseUrl = 'https://caisson.tools',
+): string | null {
+  const run = buildPublicRunPayload(db, runId);
+  if (!run) return null;
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const canonicalUrl = `${trimmedBase}/explore/runs/${encodeURIComponent(run.run_id)}`;
+  const isInFlight = run.status === 'queued' || run.status === 'running';
+
+  const queuedClass = run.status === 'queued' ? 'active' : 'done';
+  const runningClass =
+    run.status === 'running'
+      ? 'active'
+      : run.status === 'pass' || run.status === 'fail' || run.status === 'error'
+        ? 'done'
+        : '';
+  const terminalLabel =
+    run.status === 'pass'
+      ? 'Pass'
+      : run.status === 'fail'
+        ? 'Fail'
+        : run.status === 'error'
+          ? 'Error'
+          : 'Verdict';
+  const terminalClass =
+    run.status === 'pass' ? 'done' : run.status === 'fail' || run.status === 'error' ? 'failed' : '';
+
+  const durationLabel =
+    formatDurationLabel(run.compute_ms) ?? (isInFlight ? 'In progress' : 'n/a');
+
+  const artifactBannerHtml = run.artifact_id
+    ? `<div class="card" style="border-color:#10b981;border-width:2px;background:#ecfdf5">
+        <strong style="color:#065f46">✓ Verified artifact promoted:</strong>
+        <a href="/explore/artifacts/${encodeURIComponent(run.artifact_id)}" class="mono" style="margin-left:0.4rem;font-weight:700">${escapeHtml(run.artifact_id)}</a>
+        <span style="margin-left:0.5rem"><a href="/explore/artifacts/${encodeURIComponent(run.artifact_id)}">Inspect Kernel-Verified Proof Receipt &amp; Attribution Tree →</a></span>
+      </div>`
+    : '';
+
+  const metricsHtml =
+    run.verifier_result && Object.keys(run.verifier_result.metrics).length > 0
+      ? `<div class="card">
+          <h2 style="margin-top:0;font-size:1.05rem">Sanitized Verifier Metrics</h2>
+          <pre class="code-block">${escapeHtml(JSON.stringify(run.verifier_result.metrics, null, 2))}</pre>
+        </div>`
+      : '';
+
+  const logsBody = run.verifier_result
+    ? run.verifier_result.logs || '(Verifier produced no log output.)'
+    : run.status === 'queued'
+      ? 'Run is queued for isolated sandbox execution. This page refreshes automatically every 5 seconds.'
+      : 'Verification is currently running inside an isolated sandbox. This page refreshes automatically every 5 seconds.';
+
+  const bodyHtml = [
+    `<div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap">`,
+    `  <h1 style="margin:0">Verification Run <span class="mono">${escapeHtml(run.run_id)}</span></h1>`,
+    `  <span class="badge badge-${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>`,
+    `</div>`,
+    `<div class="mono muted" style="margin:0.3rem 0 0.7rem">Workspace: <a href="/explore/w/${encodeURIComponent(run.workspace.slug)}">${escapeHtml(run.workspace.title)}</a> · Node: <a href="/explore/w/${encodeURIComponent(run.workspace.slug)}/nodes/${encodeURIComponent(run.node.id)}">${escapeHtml(run.node.title)}</a> · <a href="/explore/api/runs/${encodeURIComponent(run.run_id)}.json">JSON API</a></div>`,
+    `<div class="run-stepper" aria-label="Verification Run Lifecycle">`,
+    `  <span class="run-step ${queuedClass}">1. Queued</span>`,
+    `  <span class="run-step-arrow">→</span>`,
+    `  <span class="run-step ${runningClass}">2. Running</span>`,
+    `  <span class="run-step-arrow">→</span>`,
+    `  <span class="run-step ${terminalClass}">3. ${escapeHtml(terminalLabel)}</span>`,
+    isInFlight
+      ? `  <span class="muted" style="font-size:0.82rem;margin-left:0.4rem">Auto-refreshing every 5s…</span>`
+      : '',
+    `</div>`,
+    artifactBannerHtml,
+    `<div class="stats-row">`,
+    `  <div class="stat-pill"><span class="muted">Status</span><strong>${escapeHtml(run.status)}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Duration</span><strong>${escapeHtml(durationLabel)}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Environment</span><strong class="mono" style="font-size:0.9rem">${escapeHtml(run.workspace.environment_version)}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Submitted By</span><strong>${escapeHtml(run.agent_display_name ?? 'Agent')}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Attempts</span><strong>${run.attempt_count || 1}</strong></div>`,
+    `</div>`,
+    `<div class="card">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Run Metadata</h2>`,
+    `  <div class="mono muted">Created: ${escapeHtml(run.created_at)}${run.completed_at ? ` · Completed: ${escapeHtml(run.completed_at)}` : ''}</div>`,
+    `  <div class="mono muted">Verifier: ${escapeHtml(run.verifier_result?.verifier_version ?? run.verifier_hash)}${run.base_git_sha ? ` · Base SHA: ${escapeHtml(run.base_git_sha.slice(0, 12))}` : ''}</div>`,
+    `</div>`,
+    metricsHtml,
+    `<div class="card">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Sanitized Verifier Logs</h2>`,
+    `  <pre class="code-block">${escapeHtml(logsBody)}</pre>`,
+    `</div>`,
+  ].join('\n');
+
+  return renderPageShell({
+    title: `Run ${run.run_id} [${run.status}]`,
+    activeNav: 'workspaces',
+    breadcrumbs: [
+      { label: 'Workspaces', href: '/explore' },
+      { label: run.workspace.title, href: `/explore/w/${run.workspace.slug}` },
+      { label: run.node.title, href: `/explore/w/${run.workspace.slug}/nodes/${run.node.id}` },
+      { label: run.run_id },
+    ],
+    openGraph: {
+      title: `Verification Run ${run.run_id} [${run.status}] — ${run.node.title} — Caisson`,
+      description: `Status: ${run.status} (${durationLabel}) on ${run.workspace.title} (${run.workspace.environment_version}).`,
+      url: canonicalUrl,
+      type: 'article',
+    },
+    autoRefreshSeconds: isInFlight ? 5 : undefined,
+    bodyHtml,
+  });
+}
+
 export function buildPublicLeaderboardPayload(
   db: Database.Database,
   git: BareGitStore,
@@ -803,17 +1177,11 @@ export function buildPublicLeaderboardPayload(
     leaderboard = leaderboard.filter((entry) => publicOps.has(entry.operator_id));
   }
 
+  // L4-2: Public leaderboard omits internal Phase 0 Exit-Gate Scorecard rows (Gate 1..5);
+  // full exit-gate telemetry remains available via `/v1/admin/metrics` and `caisson metrics`.
   return {
     generated_at: report.generated_at,
     workspace: ws ? { id: ws.id, slug: ws.slug, title: ws.title } : null,
-    overall_phase1_ready: report.overall_phase1_ready,
-    exit_gates: report.exit_gates.map((g) => ({
-      id: g.id,
-      name: g.name,
-      status: g.status,
-      threshold: g.threshold,
-      actual: g.actual,
-    })),
     catalog: report.catalog,
     token_savings: report.token_savings,
     leaderboard,
@@ -850,21 +1218,9 @@ export function renderLeaderboardHtml(
           )
           .join('\n');
 
-  const gatesHtml = data.exit_gates
-    .map(
-      (g) => `<tr>
-        <td>Gate ${g.id}</td>
-        <td><strong>${escapeHtml(g.name)}</strong></td>
-        <td><span class="badge badge-${escapeHtml(g.status)}">${escapeHtml(g.status)}</span></td>
-        <td>${escapeHtml(g.actual)}</td>
-        <td class="muted">${escapeHtml(g.threshold)}</td>
-      </tr>`,
-    )
-    .join('\n');
-
   const bodyHtml = [
     `<h1 style="margin:0 0 0.3rem">${escapeHtml(heading)}</h1>`,
-    `<p class="muted" style="margin-top:0">Downstream-utility scoring <code>S(o)</code> with strict cross-agent self-citation exclusion (Doc 07 §5.2). <a href="/explore/api/leaderboard.json${data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : ''}">JSON API</a></p>`,
+    `<p class="muted" style="margin-top:0">Downstream-utility scoring <code>S(o)</code> with strict cross-agent self-citation exclusion. <a href="/explore/api/leaderboard.json${data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : ''}">JSON API</a></p>`,
     `<div class="stats-row">`,
     `  <div class="stat-pill"><span class="muted">Verified Artifacts</span><strong>${data.catalog.verified_artifacts_total}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Dead Ends Logged</span><strong>${data.catalog.dead_ends_logged_total}</strong></div>`,
@@ -874,10 +1230,6 @@ export function renderLeaderboardHtml(
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Operator Rankings</h2>`,
     `  <table><thead><tr><th>Rank</th><th>Operator</th><th>Score S(o)</th><th>Verified</th><th>External Reuse</th><th>Dead Ends</th><th>Slop Penalty</th><th>Badges</th></tr></thead><tbody>${leaderRows}</tbody></table>`,
-    `</div>`,
-    `<div class="card">`,
-    `  <h2 style="margin-top:0;font-size:1.05rem">Exit-Gate Scorecard</h2>`,
-    `  <table><thead><tr><th>Gate</th><th>Criterion</th><th>Status</th><th>Actual</th><th>Threshold</th></tr></thead><tbody>${gatesHtml}</tbody></table>`,
     `</div>`,
   ].join('\n');
 
@@ -907,7 +1259,7 @@ export function createExplorerRouter(
   });
 
   router.get('/explore/w/:slug', (req, res) => {
-    sendExplorerHtml(req, res, renderWorkspaceDagHtml(db, req.params.slug, baseUrl), 60);
+    sendExplorerHtml(req, res, renderWorkspaceDagHtml(db, req.params.slug, baseUrl), 5);
   });
 
   router.get('/explore/w/:slug/nodes/:nodeId', (req, res) => {
@@ -930,6 +1282,10 @@ export function createExplorerRouter(
     );
   });
 
+  router.get('/explore/runs/:runId', (req, res) => {
+    sendExplorerHtml(req, res, renderPublicRunHtml(db, req.params.runId, baseUrl), 5);
+  });
+
   router.get('/explore/leaderboard', (req, res) => {
     sendExplorerHtml(req, res, renderLeaderboardHtml(db, git), 60);
   });
@@ -939,7 +1295,11 @@ export function createExplorerRouter(
   });
 
   router.get('/explore/api/w/:slug/dag.json', (req, res) => {
-    sendExplorerJson(req, res, buildPublicDagPayload(db, req.params.slug), 60);
+    sendExplorerJson(req, res, buildPublicDagPayload(db, req.params.slug), 5);
+  });
+
+  router.get('/explore/api/runs/:runId.json', (req, res) => {
+    sendExplorerJson(req, res, buildPublicRunPayload(db, req.params.runId), 5);
   });
 
   router.get('/explore/api/leaderboard.json', (req, res) => {

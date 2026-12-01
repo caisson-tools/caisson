@@ -19,6 +19,12 @@ import { runStageAFileCheck } from '../audit/stageA.js';
 import { openDatabase } from '../db/sqlite.js';
 import { BareGitStore } from '../storage/gitStore.js';
 import { buildGitHubDispatchUrl } from '../worker/webhook.js';
+import {
+  formatConnectReport,
+  runCaissonConnect,
+  VALID_CONNECT_CLIENTS,
+  type ConnectClientKind,
+} from './connect.js';
 import { formatDoctorReport, runCaissonDoctor } from './doctor.js';
 import { formatWorkspaceInviteCard } from './inviteCard.js';
 import { resolveProxyToken, startMcpStdioProxy } from './mcpProxy.js';
@@ -67,6 +73,9 @@ function openLocalStores(argv: string[]) {
 export interface RunCliAsyncOptions {
   tlsOptions?: tls.ConnectionOptions;
   env?: NodeJS.ProcessEnv;
+  customFetch?: typeof globalThis.fetch;
+  cwd?: string;
+  homeDir?: string;
 }
 
 /**
@@ -427,6 +436,57 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
       );
     }
     return 0;
+  }
+
+  if (cmd === 'connect') {
+    const url = flag('--url') ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
+    const registerUrl = flag('--register-url');
+    const webUrl = flag('--web-url');
+    const forceRegister = args.includes('--new') || args.includes('--register');
+    const token = forceRegister
+      ? undefined
+      : resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env') });
+    const clientRaw = flag('--client') ?? 'claude-code';
+    if (!VALID_CONNECT_CLIENTS.has(clientRaw as ConnectClientKind)) {
+      io.stderr(
+        `Invalid --client '${clientRaw}'. Expected one of: ${Array.from(VALID_CONNECT_CLIENTS).join(', ')}.`,
+      );
+      return 2;
+    }
+    const timeoutRaw = flag('--timeout');
+    const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+      io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+      return 2;
+    }
+    const asJson = args.includes('--json');
+
+    runCaissonConnect({
+      url,
+      registerUrl,
+      webUrl,
+      token,
+      forceRegister,
+      handle: flag('--handle'),
+      client: clientRaw as ConnectClientKind,
+      workspaceId: flag('--workspace'),
+      inviteCode: flag('--invite-code'),
+      useProxy: args.includes('--proxy'),
+      apply: args.includes('--apply'),
+      configPath: flag('--config-path'),
+      skipDoctor: args.includes('--skip-doctor'),
+      timeoutMs,
+      allowHttp1: args.includes('--allow-http1'),
+    })
+      .then((report) => {
+        io.stdout(asJson ? JSON.stringify(report, null, 2) : formatConnectReport(report));
+        process.exit(report.ok ? 0 : 1);
+      })
+      .catch((err) => {
+        io.stderr(`[caisson connect] Error: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(1);
+      });
+    return null;
   }
 
   if (cmd === 'doctor') {
@@ -836,6 +896,7 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
   io.stderr(
     [
       'Commands:',
+      '  caisson connect [--client claude-code|cursor|antigravity|codex|windows-proxy|generic] [--handle <name>] [--workspace <ws_id>] [--token <KEY> | --new] [--url <URL>] [--apply] [--config-path <path>] [--proxy] [--skip-doctor] [--json]',
       '  caisson doctor [--url <URL>] [--token <KEY> | --token-env <VAR>] [--workspace <ws_id>] [--web-url <URL>] [--allow-http1] [--json]',
       '  caisson config --url <URL> --token <KEY> [--proxy]',
       '  caisson proxy --url <URL> [--token <KEY> | --token-env <VAR>] [--timeout <ms>] [--allow-http1]',
@@ -864,6 +925,61 @@ export async function runCliAsync(
   io: CliIo = DEFAULT_IO,
   extra?: RunCliAsyncOptions,
 ): Promise<number | null> {
+  if (args[0] === 'connect') {
+    const flag = makeFlagGetter(args);
+    const env = extra?.env ?? process.env;
+    const url = flag('--url') ?? env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
+    const registerUrl = flag('--register-url');
+    const webUrl = flag('--web-url');
+    const forceRegister = args.includes('--new') || args.includes('--register');
+    const token = forceRegister
+      ? undefined
+      : resolveProxyToken({ token: flag('--token'), tokenEnv: flag('--token-env'), env });
+    const clientRaw = flag('--client') ?? 'claude-code';
+    if (!VALID_CONNECT_CLIENTS.has(clientRaw as ConnectClientKind)) {
+      io.stderr(
+        `Invalid --client '${clientRaw}'. Expected one of: ${Array.from(VALID_CONNECT_CLIENTS).join(', ')}.`,
+      );
+      return 2;
+    }
+    const timeoutRaw = flag('--timeout');
+    const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+      io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+      return 2;
+    }
+    const asJson = args.includes('--json');
+
+    try {
+      const report = await runCaissonConnect({
+        url,
+        registerUrl,
+        webUrl,
+        token,
+        forceRegister,
+        handle: flag('--handle'),
+        client: clientRaw as ConnectClientKind,
+        workspaceId: flag('--workspace'),
+        inviteCode: flag('--invite-code'),
+        useProxy: args.includes('--proxy'),
+        apply: args.includes('--apply'),
+        configPath: flag('--config-path'),
+        skipDoctor: args.includes('--skip-doctor'),
+        timeoutMs,
+        allowHttp1: args.includes('--allow-http1'),
+        tlsOptions: extra?.tlsOptions,
+        customFetch: extra?.customFetch,
+        cwd: extra?.cwd,
+        homeDir: extra?.homeDir,
+      });
+      io.stdout(asJson ? JSON.stringify(report, null, 2) : formatConnectReport(report));
+      return report.ok ? 0 : 1;
+    } catch (err) {
+      io.stderr(`[caisson connect] Error: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  }
+
   if (args[0] === 'doctor') {
     const flag = makeFlagGetter(args);
     const env = extra?.env ?? process.env;
