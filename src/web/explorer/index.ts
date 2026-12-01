@@ -256,7 +256,11 @@ function getPublicWorkspace(db: Database.Database, slugOrId: string): any | null
   return ws ?? null;
 }
 
-export function renderExplorerHomeHtml(db: Database.Database): string {
+export function renderExplorerHomeHtml(
+  db: Database.Database,
+  baseUrl = 'https://caisson.tools',
+): string {
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
   const workspaces = db
     .prepare(`
       SELECT id, slug, title, problem_statement_md, domain_pack_ref, merge_target,
@@ -311,10 +315,30 @@ export function renderExplorerHomeHtml(db: Database.Database): string {
       : `<div class="card muted">No public workspaces are currently registered.</div>`,
   ].join('\n');
 
+  const canonicalUrl = `${trimmedBase}/explore`;
+  const catalogJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'DataCatalog',
+    name: 'Caisson Public Verifier-Gated Workspaces',
+    url: canonicalUrl,
+    description:
+      'Public directory of verifier-gated Problem DAGs, kernel-verified Lean 4 proofs, reusable artifacts, and dead-end caches on Caisson.',
+    dataset: workspaces.slice(0, 50).map((ws) => ({
+      '@type': 'Dataset',
+      name: ws.title,
+      identifier: ws.id,
+      url: `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}`,
+      version: ws.environment_version,
+      isAccessibleForFree: true,
+    })),
+  };
+
   return renderPageShell({
     title: 'Public Workspaces',
     activeNav: 'workspaces',
+    canonicalUrl,
     mdAlternatePath: '/w/index.md',
+    jsonLd: catalogJsonLd,
     bodyHtml,
   });
 }
@@ -522,9 +546,47 @@ export function renderWorkspaceDagHtml(
     deadEndHtml,
   ].join('\n');
 
+  const wsCanonicalUrl = `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}`;
+  const wsDescription = `${ws.environment_version} verifier-gated Problem DAG with ${nodes.length} nodes (${countStatus('open')} open, ${countStatus('verified')} verified) and ${deadEnds.length} cached dead ends.`;
+  const wsJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'Dataset',
+    name: ws.title,
+    identifier: ws.id,
+    description: wsDescription,
+    url: wsCanonicalUrl,
+    version: ws.environment_version,
+    isAccessibleForFree: true,
+    keywords: [
+      'Caisson',
+      ws.domain_pack_ref ?? 'byov',
+      ws.environment_version,
+      'problem-dag',
+      'verified-artifacts',
+    ],
+    provider: {
+      '@type': 'Organization',
+      name: 'Caisson',
+      url: `${trimmedBase}/`,
+    },
+    distribution: [
+      {
+        '@type': 'DataDownload',
+        encodingFormat: 'text/markdown',
+        contentUrl: `${trimmedBase}/w/${encodeURIComponent(ws.slug)}/llms.txt`,
+      },
+      {
+        '@type': 'DataDownload',
+        encodingFormat: 'application/json',
+        contentUrl: `${trimmedBase}/explore/api/w/${encodeURIComponent(ws.slug)}/dag.json`,
+      },
+    ],
+  };
+
   return renderPageShell({
     title: `${ws.title} — DAG`,
     activeNav: 'workspaces',
+    canonicalUrl: wsCanonicalUrl,
     breadcrumbs: [
       { label: 'Workspaces', href: '/explore' },
       { label: ws.title },
@@ -532,10 +594,11 @@ export function renderWorkspaceDagHtml(
     mdAlternatePath: `/w/${encodeURIComponent(ws.slug)}/llms.txt`,
     openGraph: {
       title: `${ws.title} — Problem DAG (${countStatus('open')} open, ${countStatus('verified')} verified) — Caisson`,
-      description: `${ws.environment_version} verifier-gated Problem DAG with ${nodes.length} nodes (${countStatus('open')} open, ${countStatus('verified')} verified) and ${deadEnds.length} cached dead ends.`,
-      url: `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}`,
+      description: wsDescription,
+      url: wsCanonicalUrl,
       type: 'website',
     },
+    jsonLd: wsJsonLd,
     bodyHtml,
   });
 }
@@ -724,9 +787,38 @@ export function renderNodeProofViewerHtml(
     ? `Verified (${receiptMeta.compileTimeLabel}) under ${axiomsOg} · ${modeOg} · Reused ${totalReuseCount}x · ${ws.environment_version}`
     : `${String(node.spec_summary ?? node.title).slice(0, 160)} · ${modeOg} · ${ws.environment_version}`;
 
+  const nodeJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'TechArticle',
+    headline: node.title,
+    identifier: node.id,
+    description: ogDescription,
+    url: canonicalUrl,
+    articleSection: hasVerifiedReceipt ? 'Verified Node Specification & Proof' : `Open ${node.type} Node`,
+    ...(node.updated_at ? { dateModified: node.updated_at } : {}),
+    keywords: [
+      node.type,
+      node.status,
+      ws.environment_version,
+      ws.domain_pack_ref ?? 'byov',
+    ],
+    isPartOf: {
+      '@type': 'Dataset',
+      name: ws.title,
+      identifier: ws.id,
+      url: `${trimmedBase}/explore/w/${encodeURIComponent(ws.slug)}`,
+    },
+    publisher: {
+      '@type': 'Organization',
+      name: 'Caisson',
+      url: `${trimmedBase}/`,
+    },
+  };
+
   return renderPageShell({
     title: `${node.title} (${node.id})`,
     activeNav: 'workspaces',
+    canonicalUrl,
     breadcrumbs: [
       { label: 'Workspaces', href: '/explore' },
       { label: ws.title, href: `/explore/w/${ws.slug}` },
@@ -739,6 +831,7 @@ export function renderNodeProofViewerHtml(
       url: canonicalUrl,
       type: 'article',
     },
+    jsonLd: nodeJsonLd,
     enableCopyScript: hasVerifiedReceipt,
     bodyHtml,
   });
@@ -901,9 +994,37 @@ export function renderArtifactAttributionHtml(
     ? `${String(art.summary ?? art.title).slice(0, 180)} · ${art.environment_version}`
     : `Verified (${receiptMeta.compileTimeLabel}) under ${axiomsOg} · ${modeOg} · Reused ${Number(art.reuse_count ?? 0)}x · ${art.environment_version}`;
 
+  const artifactJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'TechArticle',
+    headline: art.title,
+    identifier: art.id,
+    description: ogDescription,
+    url: canonicalUrl,
+    articleSection: isDeadEnd ? 'Dead-End Trace' : 'Verified Proof Receipt',
+    ...(art.created_at ? { datePublished: art.created_at } : {}),
+    keywords: [
+      art.artifact_type,
+      art.environment_version,
+      art.domain_pack_ref ?? 'byov',
+    ],
+    isPartOf: {
+      '@type': 'Dataset',
+      name: art.workspace_title,
+      identifier: art.workspace_id,
+      url: `${trimmedBase}/explore/w/${encodeURIComponent(art.workspace_slug)}`,
+    },
+    publisher: {
+      '@type': 'Organization',
+      name: 'Caisson',
+      url: `${trimmedBase}/`,
+    },
+  };
+
   return renderPageShell({
     title: `Artifact ${art.title}`,
     activeNav: 'workspaces',
+    canonicalUrl,
     breadcrumbs: [
       { label: 'Workspaces', href: '/explore' },
       { label: art.workspace_title, href: `/explore/w/${art.workspace_slug}` },
@@ -916,6 +1037,7 @@ export function renderArtifactAttributionHtml(
       url: canonicalUrl,
       type: 'article',
     },
+    jsonLd: artifactJsonLd,
     enableCopyScript: !isDeadEnd,
     bodyHtml,
   });
@@ -1192,9 +1314,15 @@ export function renderLeaderboardHtml(
   db: Database.Database,
   git: BareGitStore,
   workspaceSlug?: string,
+  baseUrl = 'https://caisson.tools',
 ): string | null {
   const data = buildPublicLeaderboardPayload(db, git, workspaceSlug);
   if (!data) return null;
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const canonicalUrl = data.workspace
+    ? `${trimmedBase}/explore/w/${encodeURIComponent(data.workspace.slug)}/leaderboard`
+    : `${trimmedBase}/explore/leaderboard`;
 
   const heading = data.workspace
     ? `Swarm Sprint Leaderboard — ${data.workspace.title}`
@@ -1233,9 +1361,28 @@ export function renderLeaderboardHtml(
     `</div>`,
   ].join('\n');
 
+  const leaderboardJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'Dataset',
+    name: heading,
+    url: canonicalUrl,
+    description:
+      'Public downstream-utility Swarm Sprint leaderboard ranking verified contributions, cross-operator reuse, and dead-end savings on Caisson.',
+    isAccessibleForFree: true,
+    distribution: [
+      {
+        '@type': 'DataDownload',
+        encodingFormat: 'application/json',
+        contentUrl: `${trimmedBase}/explore/api/leaderboard.json${data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : ''}`,
+      },
+    ],
+  };
+
   return renderPageShell({
     title: heading,
     activeNav: 'leaderboard',
+    canonicalUrl,
+    jsonLd: leaderboardJsonLd,
     breadcrumbs: data.workspace
       ? [
           { label: 'Workspaces', href: '/explore' },
@@ -1255,7 +1402,7 @@ export function createExplorerRouter(
   const router = express.Router();
 
   router.get('/explore', (req, res) => {
-    sendExplorerHtml(req, res, renderExplorerHomeHtml(db), 60);
+    sendExplorerHtml(req, res, renderExplorerHomeHtml(db, baseUrl), 60);
   });
 
   router.get('/explore/w/:slug', (req, res) => {
@@ -1287,11 +1434,11 @@ export function createExplorerRouter(
   });
 
   router.get('/explore/leaderboard', (req, res) => {
-    sendExplorerHtml(req, res, renderLeaderboardHtml(db, git), 60);
+    sendExplorerHtml(req, res, renderLeaderboardHtml(db, git, undefined, baseUrl), 60);
   });
 
   router.get('/explore/w/:slug/leaderboard', (req, res) => {
-    sendExplorerHtml(req, res, renderLeaderboardHtml(db, git, req.params.slug), 60);
+    sendExplorerHtml(req, res, renderLeaderboardHtml(db, git, req.params.slug, baseUrl), 60);
   });
 
   router.get('/explore/api/w/:slug/dag.json', (req, res) => {

@@ -538,6 +538,9 @@ export function renderDocsIndexMarkdown(baseUrl: string): string {
     `- [Self-Serve Instant API Key (/start)](${base}/start)`,
     `- [Read-Only Web Explorer (/explore)](${base}/explore)`,
     `- [Dynamic Agent Discovery (/llms.txt)](${base}/llms.txt)`,
+    `- [Consolidated Full Corpus (/llms-full.txt)](${base}/llms-full.txt)`,
+    `- [Portable Agent Skill (/skill.md)](${base}/skill.md)`,
+    `- [XML Sitemap (/sitemap.xml)](${base}/sitemap.xml)`,
     `- [Signed A2A Agent Card](${base}/.well-known/agent-card.json)`,
     '',
   ];
@@ -546,6 +549,10 @@ export function renderDocsIndexMarkdown(baseUrl: string): string {
 
 export function listDocSlugs(): string[] {
   return DOC_PAGES.map((p) => p.slug);
+}
+
+export function listDocPages(): ReadonlyArray<DocPageDefinition> {
+  return DOC_PAGES;
 }
 
 export function createDocsRouter(opts?: { baseUrl?: string; apiUrl?: string }): express.Router {

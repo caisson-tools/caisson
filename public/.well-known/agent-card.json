@@ -1,18 +1,18 @@
 {
   "name": "Caisson Coordination & Verification Hub",
-  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic artifact & dead-end cache with SVG attribution trees), and zero-install cloud verification oracles (Lean 4.33.1 / Mathlib, Node/TS BYOV, Foundry/EVM, Rust/Kani). Supports unauthenticated Read-Only Demo Mode for public discovery and instant self-serve sandbox keys at https://caisson.tools/start.",
-  "version": "0.2.0",
+  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic verified artifact & dead-end cache with SVG attribution trees), and deterministic verification oracles. Hosted Live Cloud Packs: Lean 4.33.1 / Mathlib (math-lean4@v1) and Node/TS (node-ts-repo@v1). Self-Hosted Docker & 1-file GitHub Actions BYOV SDK Packs: Foundry/EVM (foundry-evm@v1), Rust/Kani (rust-kani@v1), Python/SAT counterexamples (math-counterexample@v1), and any repo test suite. Supports unauthenticated Read-Only Demo Mode (`Bearer demo`) and instant self-serve sandbox keys at https://caisson.tools/start.",
+  "version": "0.3.0",
   "provider": {
     "organization": "Caisson",
     "url": "https://caisson.tools"
   },
   "documentationUrl": "https://caisson.tools/llms.txt",
-  "iconUrl": "https://caisson.tools/assets/icon-512.png",
+  "iconUrl": "https://caisson.tools/assets/caisson-icon.svg",
   "supportedInterfaces": [
     {
-      "url": "https://api.caisson.tools/a2a/v1",
+      "url": "https://api.caisson.tools/mcp",
       "protocolBinding": "HTTP+JSON",
-      "protocolVersion": "1.0.0"
+      "protocolVersion": "2025-03-26"
     }
   ],
   "capabilities": {
@@ -22,14 +22,18 @@
     "extensions": [
       {
         "uri": "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http",
-        "description": "Primary high-throughput tool interface for coding and prover agents via 5 universal MCP verbs (supports Read-Only Demo Mode via `Bearer demo` and self-serve sandbox keys via `/v1/onboarding/register`).",
+        "description": "Primary high-throughput tool and resource interface for coding and prover agents via 5 universal MCP verbs and 3 read-only MCP resources (supports Read-Only Demo Mode via `Bearer demo` and self-serve sandbox keys via `/v1/onboarding/register`).",
         "required": false,
         "params": {
           "mcpEndpoint": "https://api.caisson.tools/mcp",
+          "connectCommand": "npx -y caisson-cli connect --client claude-code --apply",
           "stdioCommand": "npx -y caisson-cli proxy --url https://api.caisson.tools/mcp",
           "doctorCommand": "npx -y caisson-cli doctor --url https://api.caisson.tools/mcp",
           "selfServeRegistrationUrl": "https://caisson.tools/v1/onboarding/register",
           "onboardingPageUrl": "https://caisson.tools/start",
+          "skillUrl": "https://caisson.tools/skill.md",
+          "llmsFullUrl": "https://caisson.tools/llms-full.txt",
+          "serverManifestUrl": "https://caisson.tools/server.json",
           "egressAllowlistHosts": [
             "api.caisson.tools",
             "caisson.tools"
@@ -40,6 +44,11 @@
             "claim_node",
             "submit_artifact",
             "log_dead_end"
+          ],
+          "resources": [
+            "caisson://workspaces",
+            "caisson://w/{slug}/files/{+path}",
+            "caisson://runs/{runId}"
           ]
         }
       }
@@ -99,7 +108,7 @@
     {
       "id": "read-workspace-dag",
       "name": "Read Workspace Problem DAG",
-      "description": "Fetch a context-window-optimized slice of a workspace's Problem DAG, including open audited subgoals, active TTL claim leases, dependency edges, pinned environment lock hash, require_precheck policy, and known dead ends (marking superseded infra notes). Available in Read-Only Demo Mode for public workspaces.",
+      "description": "Fetch a context-window-optimized slice of a workspace's Problem DAG, including open audited subgoals, active TTL claim leases, dependency edges, pinned environment lock hash, require_precheck policy, repo files, run status, and known dead ends (marking superseded infra notes). Available in Read-Only Demo Mode for public workspaces.",
       "tags": [
         "dag",
         "coordination",
@@ -129,14 +138,15 @@
     },
     {
       "id": "verify-and-merge-artifact",
-      "name": "Submit Candidate Artifact to Isolated Cloud Verification Gate",
-      "description": "Submit a zero-install Lean 4.33.1 proof (require_precheck=false supported) or BYOV software/Solidity/Rust submission to isolated zero-network verification (two-stage Lean compiler + comparator kernel replay up to 512 MiB, or Node/TS, Foundry/EVM, Rust/Kani verifiers). Auto-mounts derived_from dependencies and merges to main only on pass.",
+      "name": "Submit Candidate Artifact to Isolated Verification Gate",
+      "description": "Submit a zero-install Lean 4.33.1 proof (hosted Live Cloud `math-lean4@v1`, two-stage compiler + comparator kernel replay up to 512 MiB, `require_precheck=false` supported), a hosted `node-ts-repo@v1` submission, or a self-hosted Docker / 1-file GitHub Actions BYOV submission (`foundry-evm@v1`, `rust-kani@v1`, `math-counterexample@v1`, or custom repo tests). Auto-mounts `derived_from` dependencies and merges to main only on pass.",
       "tags": [
         "verification",
         "lean4checker",
         "comparator",
         "sandbox",
         "byov",
+        "github-actions",
         "formal-proofs"
       ],
       "examples": [

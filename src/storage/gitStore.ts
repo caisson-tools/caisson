@@ -249,7 +249,8 @@ export class BareGitStore {
     const args = ['archive', '--format=tar', commitSha];
     if (subpath) args.push(subpath);
     const tarBuf = execFileSync('git', ['--git-dir', repoDir, ...args], { maxBuffer: 64 * 1024 * 1024 });
-    execFileSync('tar', ['-xf', '-', '-C', destDir], { input: tarBuf });
+    // Use `cwd: destDir` instead of `-C destDir` so MSYS2/Git-Bash GNU tar never misparses Windows `C:\...` paths as remote hosts.
+    execFileSync('tar', ['-xf', '-'], { cwd: destDir, input: tarBuf });
   }
 
   /** Reads a single file blob from main (e.g., node spec.md or target statement). */

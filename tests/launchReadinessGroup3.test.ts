@@ -276,9 +276,7 @@ describe('Epic 8 Group 3 — Bring-Your-Own-Repo Multiplayer & Zero-Clone MCP (L
       const tarBuf = Buffer.from(await bundleRes.arrayBuffer());
       const extractDir = path.join(tmp, 'extracted');
       fs.mkdirSync(extractDir, { recursive: true });
-      const tarFile = path.join(tmp, 'bundle.tar.gz');
-      fs.writeFileSync(tarFile, tarBuf);
-      execFileSync('tar', ['-xzf', tarFile, '-C', extractDir]);
+      execFileSync('tar', ['-xzf', '-'], { cwd: extractDir, input: tarBuf });
 
       const manifest = JSON.parse(fs.readFileSync(path.join(extractDir, 'manifest.json'), 'utf8'));
       expect(manifest.run_id).toBe(submitted.run_id);

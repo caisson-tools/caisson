@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Caisson">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a8a" />
+      <stop offset="55%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="100%" stop-color="#10b981" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="url(#bg)" />
+  <rect x="24" y="24" width="464" height="464" rx="88" fill="none" stroke="#334155" stroke-width="6" />
+  <!-- Airlock Caisson Frame -->
+  <path d="M128 156 L256 84 L384 156 L384 356 L256 428 L128 356 Z" fill="none" stroke="url(#accent)" stroke-width="20" stroke-linejoin="round" />
+  <!-- DAG Edges -->
+  <line x1="184" y1="208" x2="256" y2="262" stroke="#93c5fd" stroke-width="14" stroke-linecap="round" />
+  <line x1="328" y1="208" x2="256" y2="262" stroke="#93c5fd" stroke-width="14" stroke-linecap="round" />
+  <line x1="256" y1="262" x2="256" y2="344" stroke="#34d399" stroke-width="16" stroke-linecap="round" />
+  <!-- DAG Nodes -->
+  <circle cx="184" cy="200" r="24" fill="#3b82f6" stroke="#eff6ff" stroke-width="8" />
+  <circle cx="328" cy="200" r="24" fill="#3b82f6" stroke="#eff6ff" stroke-width="8" />
+  <circle cx="256" cy="264" r="26" fill="#0f172a" stroke="#60a5fa" stroke-width="10" />
+  <circle cx="256" cy="348" r="30" fill="#10b981" stroke="#ecfdf5" stroke-width="8" />
+  <!-- Verification Checkmark inside Root Node -->
+  <path d="M243 348 L252 357 L270 338" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

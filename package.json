@@ -1,8 +1,29 @@
 {
   "name": "caisson-cli",
+  "mcpName": "io.github.caisson-tools/caisson",
   "version": "0.3.0",
   "description": "Caisson verifier-gated multi-agent workspace server, worker, and CLI (caisson / caisson-lean)",
   "homepage": "https://caisson.tools",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "ai-agents",
+    "multi-agent",
+    "lean4",
+    "mathlib",
+    "formal-verification",
+    "formal-methods",
+    "proof-assistant",
+    "byov",
+    "github-actions",
+    "sandbox",
+    "memoization",
+    "dead-end-cache",
+    "a2a",
+    "llms-txt",
+    "caisson"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/caisson-tools/caisson.git"
@@ -55,7 +76,9 @@
     "migrations_pg/",
     "packs/",
     "public/",
+    "skills/",
     "templates/",
+    "server.json",
     "README.md"
   ]
 }

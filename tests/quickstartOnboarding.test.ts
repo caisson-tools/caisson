@@ -226,8 +226,9 @@ describe('Epic 7 — Frictionless Onboarding & Front Door (OB-1 through OB-4)', 
       expect(staticLlms).not.toContain('lean4:v4.29.0');
       expect(staticLlms).not.toContain('@caisson/cli');
 
+      const pkgJson = JSON.parse(fs.readFileSync(path.resolve('./package.json'), 'utf8'));
       const staticCard = JSON.parse(fs.readFileSync(path.resolve('./public/.well-known/agent-card.json'), 'utf8'));
-      expect(staticCard.version).toBe('0.2.0');
+      expect(staticCard.version).toBe(pkgJson.version);
       expect(staticCard.capabilities.extensions[0].params.stdioCommand).toContain('caisson-cli proxy');
       expect(staticCard.capabilities.extensions[0].params.egressAllowlistHosts).toContain('api.caisson.tools');
     } finally {

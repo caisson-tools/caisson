@@ -154,7 +154,8 @@ function runModalStarter(params: VerifierExecParams): VerifierResult {
     };
   }
 
-  const tarBuf = execFileSync('tar', ['-czf', '-', '-C', params.inputDir, '.'], {
+  const tarBuf = execFileSync('tar', ['-czf', '-', '.'], {
+    cwd: params.inputDir,
     maxBuffer: 32 * 1024 * 1024,
   });
   const bundleB64 = tarBuf.toString('base64');

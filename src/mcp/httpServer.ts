@@ -51,6 +51,7 @@ import {
   type OnboardingRateLimiter,
 } from '../web/onboardingRoutes.js';
 import { createRepoBrowserRouter } from '../web/repoBrowser.js';
+import { createSeoRouter } from '../web/seoRoutes.js';
 import { finalizeVerificationRun } from '../worker/finalize.js';
 import { prepareOciInputDir } from '../worker/prepareInput.js';
 import { SwarmToolHandlers } from './handlers.js';
@@ -133,7 +134,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, service: 'caisson', version: '0.2.0' });
+    res.json({ ok: true, service: 'caisson', version: '0.3.0' });
   });
 
   // Public Domain Pack SDK Discovery API (E5-3)
@@ -278,7 +279,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
             res.status(422).json(new SwarmError('INVALID_INPUT', prepared.errorResult.logs).toEnvelope());
             return;
           }
-          const tarBuf = execFileSync('tar', ['-czf', '-', '-C', tmpDir, '.'], {
+          const tarBuf = execFileSync('tar', ['-czf', '-', '.'], {
+            cwd: tmpDir,
             maxBuffer: 32 * 1024 * 1024,
           });
           res.setHeader('Content-Type', 'application/gzip');
@@ -471,7 +473,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   );
   app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));
 
-  // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, and Thin Read-Only Web Explorer (E3-5, L2-3)
+  // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, SEO/Badge routes, and Thin Read-Only Web Explorer (E3-5, L2-3, G1-1, G1-2)
+  app.use(createSeoRouter(db, { baseUrl: webBaseUrl, apiUrl, publicDir }));
   app.use(createDiscoveryRouter(db, git, webBaseUrl));
   app.use(createRepoBrowserRouter(db, git, webBaseUrl));
   app.use(createExplorerRouter(db, git, webBaseUrl));

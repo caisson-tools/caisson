@@ -37,6 +37,8 @@ COPY --from=builder /app/packs ./packs
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/scripts ./scripts
 COPY templates ./templates
+COPY skills ./skills
+COPY server.json ./server.json
 COPY env ./env
 COPY spec/target_statements/lean_sprint ./spec/target_statements/lean_sprint
 COPY deploy/modal_worker.py ./deploy/modal_worker.py

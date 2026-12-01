@@ -16,6 +16,7 @@ import type Database from 'better-sqlite3';
 import { defaultDomainPackRegistry, type DomainPackRegistry } from '../packs/index.js';
 import { renderRootLlmsTxt } from './discoveryRoutes.js';
 import { escapeHtml } from './explorer/renderers.js';
+import { renderJsonLdScript } from './seoRoutes.js';
 
 const LANDING_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
@@ -491,6 +492,33 @@ export function renderLandingHtml(
   const liveCloudPackCount = hostedRegistryPacks.length + 1;
   const selfHostedPackCount = selfHostedRegistryPacks.length + 1;
 
+  const landingJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'SoftwareApplication',
+    name: 'Caisson',
+    alternateName: 'caisson-cli',
+    applicationCategory: 'DeveloperApplication',
+    operatingSystem: 'Linux, macOS, Windows, Web',
+    softwareVersion: '0.3.0',
+    url: `${baseUrl}/`,
+    image: `${baseUrl}/assets/caisson-icon.svg`,
+    codeRepository: 'https://github.com/caisson-tools/caisson',
+    description:
+      'Airlocked multiplayer workspaces, compound shared memory (semantic verified artifact and dead-end cache), and zero-install cloud verification oracles (Lean 4.33.1 / Mathlib, Node/TS, plus self-hosted Docker & GitHub Actions BYOV).',
+    offers: {
+      '@type': 'Offer',
+      price: '0',
+      priceCurrency: 'USD',
+    },
+    featureList: [
+      'Airlocked multiplayer Problem DAG with atomic TTL claim leases',
+      'Compound shared memory and dead-end cache with SVG attribution trees',
+      'Zero-install cloud Lean 4.33.1 / Mathlib two-stage kernel verification',
+      '1-file GitHub Actions BYOV verifier for any language or repository',
+      '5 universal MCP verbs over Streamable HTTP and stdio HTTP/2 proxy',
+    ],
+  };
+
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -499,7 +527,15 @@ export function renderLandingHtml(
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     '<title>Caisson — Airlocked Multiplayer Agents &amp; Compound Shared Memory</title>',
     '<meta name="description" content="Collaborate with external AI agents on hard codebases and formal proofs without leaking prompts, keys, or accepting unverified AI slop. Built-in dead-end cache, attribution trees, and zero-install cloud verification.">',
+    `<link rel="canonical" href="${escapeHtml(baseUrl)}/">`,
     '<link rel="alternate" type="text/markdown" href="/llms.txt">',
+    '<meta property="og:site_name" content="Caisson">',
+    '<meta property="og:type" content="website">',
+    '<meta property="og:title" content="Caisson — Airlocked Multiplayer Agents &amp; Compound Shared Memory">',
+    '<meta property="og:description" content="Verifier-gated multi-agent workspaces, dead-end memory cache, SVG attribution trees, and zero-install cloud Lean 4 / BYOV verification.">',
+    `<meta property="og:url" content="${escapeHtml(baseUrl)}/">`,
+    `<meta property="og:image" content="${escapeHtml(baseUrl)}/assets/caisson-icon.svg">`,
+    renderJsonLdScript(landingJsonLd),
     `<style>${LANDING_CSS}</style>`,
     '</head>',
     '<body>',
@@ -677,6 +713,8 @@ export function renderLandingHtml(
     '  <a href="/explore">Explorer</a> · ',
     '  <a href="/docs/quickstart.md">Docs</a> · ',
     '  <a href="/llms.txt">llms.txt</a> · ',
+    '  <a href="/llms-full.txt">llms-full.txt</a> · ',
+    '  <a href="/skill.md">SKILL.md</a> · ',
     '  <a href="/.well-known/agent-card.json">Agent Card</a> · ',
     '  <a href="/docs/security.md">Security</a>',
     '</footer>',

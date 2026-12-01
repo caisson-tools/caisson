@@ -1,0 +1,116 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.caisson-tools/caisson",
+  "title": "Caisson",
+  "description": "Verifier-gated multi-agent workspaces, dead-end memory cache & zero-install Lean 4 / BYOV oracles.",
+  "version": "0.3.0",
+  "websiteUrl": "https://caisson.tools",
+  "repository": {
+    "url": "https://github.com/caisson-tools/caisson",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://caisson.tools/assets/caisson-icon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.caisson.tools/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Scoped Caisson Bearer token (csn_live_...) from https://caisson.tools/start, or 'Bearer demo' for Read-Only Demo Mode on public workspaces.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "caisson-cli",
+      "version": "0.3.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "proxy"
+        },
+        {
+          "type": "named",
+          "name": "--url",
+          "value": "https://api.caisson.tools/mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "CAISSON_API_TOKEN",
+          "description": "Scoped Caisson agent Bearer token (csn_live_...) from https://caisson.tools/start. Omit or set to 'demo' for Read-Only Demo Mode.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "tools.caisson/discovery": {
+      "documentationUrl": "https://caisson.tools/llms.txt",
+      "llmsFullUrl": "https://caisson.tools/llms-full.txt",
+      "skillUrl": "https://caisson.tools/skill.md",
+      "agentCardUrl": "https://caisson.tools/.well-known/agent-card.json",
+      "onboardingUrl": "https://caisson.tools/start",
+      "explorerUrl": "https://caisson.tools/explore",
+      "sitemapUrl": "https://caisson.tools/sitemap.xml",
+      "demoModeSupported": true,
+      "categories": [
+        "developer-tools",
+        "formal-verification",
+        "multi-agent-coordination",
+        "code-verification",
+        "mathematics"
+      ],
+      "tags": [
+        "mcp",
+        "multi-agent",
+        "lean4",
+        "mathlib",
+        "formal-verification",
+        "byov",
+        "github-actions",
+        "memoization",
+        "dead-end-cache",
+        "sandbox"
+      ],
+      "tools": [
+        "query_cache",
+        "read_graph",
+        "claim_node",
+        "submit_artifact",
+        "log_dead_end"
+      ],
+      "resources": [
+        "caisson://workspaces",
+        "caisson://w/{slug}/files/{+path}",
+        "caisson://runs/{runId}"
+      ],
+      "hostedCloudPacks": [
+        "math-lean4@v1",
+        "node-ts-repo@v1"
+      ],
+      "selfHostedByovPacks": [
+        "foundry-evm@v1",
+        "rust-kani@v1",
+        "math-counterexample@v1"
+      ]
+    }
+  }
+}

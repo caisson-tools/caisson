@@ -3,6 +3,7 @@
 // and SVG Artifact Attribution Tree renderer (Epic 3 / E3-5).
 
 import type { ArtifactLineageResult } from '../../memo/artifactIndex.js';
+import { renderJsonLdScript } from '../seoRoutes.js';
 
 export function escapeHtml(s: string): string {
   return String(s)
@@ -639,7 +640,9 @@ export function renderPageShell(opts: {
   activeNav: 'workspaces' | 'leaderboard';
   breadcrumbs?: Array<{ label: string; href?: string }>;
   mdAlternatePath?: string;
+  canonicalUrl?: string;
   openGraph?: OpenGraphMeta;
+  jsonLd?: Record<string, unknown> | Array<Record<string, unknown>>;
   enableCopyScript?: boolean;
   autoRefreshSeconds?: number;
   bodyHtml: string;
@@ -650,9 +653,16 @@ export function renderPageShell(opts: {
         .join(' / ')}</div>`
     : '';
 
+  const canonicalHref = opts.canonicalUrl ?? opts.openGraph?.url;
+  const canonicalLink = canonicalHref
+    ? `<link rel="canonical" href="${escapeHtml(canonicalHref)}">`
+    : '';
+
   const altLink = opts.mdAlternatePath
     ? `<link rel="alternate" type="text/markdown" href="${escapeHtml(opts.mdAlternatePath)}">`
     : '';
+
+  const jsonLdHtml = opts.jsonLd ? renderJsonLdScript(opts.jsonLd) : '';
 
   const ogTitle = opts.openGraph?.title ?? `${opts.title} — Caisson Explorer`;
   const ogDesc =
@@ -667,7 +677,7 @@ export function renderPageShell(opts: {
     `<meta property="og:type" content="${escapeHtml(ogType)}">`,
     `<meta property="og:title" content="${escapeHtml(ogTitle)}">`,
     `<meta property="og:description" content="${escapeHtml(ogDesc)}">`,
-    ...(opts.openGraph?.url ? [`<meta property="og:url" content="${escapeHtml(opts.openGraph.url)}">`] : []),
+    ...(canonicalHref ? [`<meta property="og:url" content="${escapeHtml(canonicalHref)}">`] : []),
     `<meta name="twitter:card" content="summary">`,
     `<meta name="twitter:title" content="${escapeHtml(ogTitle)}">`,
     `<meta name="twitter:description" content="${escapeHtml(ogDesc)}">`,
@@ -703,8 +713,10 @@ export function renderPageShell(opts: {
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     refreshMeta,
     `<title>${escapeHtml(opts.title)} — Caisson Explorer</title>`,
+    canonicalLink,
     ogTags,
     altLink,
+    jsonLdHtml,
     `<style>${EXPLORER_CSS}</style>`,
     '</head>',
     '<body>',

@@ -49,13 +49,14 @@ caisson.tools {
 		}
 	}
 
-	# Dynamic root /llms.txt (llms.txt v2 — live public workspace index from control plane)
-	handle /llms.txt {
+	# Dynamic root /llms.txt, /llms-full.txt, /robots.txt, /sitemap.xml, /skill.md, /server.json, SVG icon & dynamic README badges (G1-1 & G1-2)
+	@agent_seo path /llms.txt /llms-full.txt /robots.txt /sitemap.xml /skill.md /server.json /assets/* /badge/*
+	handle @agent_seo {
 		reverse_proxy mcp-server:8787
 	}
 
-	# Signed A2A v1.0 Agent Card, legacy alias & JWKS (proxied to control plane)
-	@well_known path /.well-known/agent-card.json /.well-known/agent.json /.well-known/jwks.json
+	# Signed A2A v1.0 Agent Card, legacy alias, JWKS & MCP server manifest (proxied to control plane)
+	@well_known path /.well-known/agent-card.json /.well-known/agent.json /.well-known/jwks.json /.well-known/mcp/server.json
 	handle @well_known {
 		header Access-Control-Allow-Origin "*"
 		reverse_proxy mcp-server:8787

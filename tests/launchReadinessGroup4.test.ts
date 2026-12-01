@@ -486,7 +486,9 @@ describe('Epic 8 Group 4 — Smoothness, Conversion & Live Gratification Polish 
       expect(landingRes.headers.get('content-security-policy')).toContain("default-src 'none'");
       expect(landingRes.headers.get('content-security-policy')).not.toContain('script-src');
       const landingHtml = await landingRes.text();
-      expect(landingHtml).not.toContain('<script');
+      // Zero executable JavaScript <script> tags (only non-executable application/ld+json data blocks allowed)
+      const nonJsonLdScripts = landingHtml.match(/<script(?![^>]*type="application\/ld\+json")/gi) ?? [];
+      expect(nonJsonLdScripts).toHaveLength(0);
       expect(landingHtml).toContain('Real Proof in 10 Seconds');
       expect(landingHtml).toContain('art_01M8GC9T4QMH34Z9424DH7N387');
       expect(landingHtml).toContain('art_01M8GBQ8XK8WMD18BFY0606B88');
