@@ -20,6 +20,10 @@ import {
   type WebSessionAgent,
 } from '../auth/webSession.js';
 import {
+  getOperatorEntitlements,
+  type OperatorEntitlements,
+} from '../billing/subscriptions.js';
+import {
   buildClientConfigSnippets,
   formatWorkspaceInviteCard,
 } from '../cli/inviteCard.js';
@@ -249,7 +253,8 @@ export interface CreatedLeanWorkspaceResult {
   workspace_id: string;
   slug: string;
   title: string;
-  visibility: 'public';
+  visibility: 'public' | 'private';
+  sc_minting_policy: 'audited_public' | 'zero_sum_only';
   environment_version: string;
   environment_lock_hash: string;
   require_precheck: false;
@@ -311,12 +316,27 @@ export function createSelfServeLeanWorkspace(
   }
 
   const input = CreateLeanWorkspaceInputSchema.parse(rawInput ?? {});
-  if (input.visibility === 'private') {
-    throw new SwarmError(
-      'INVALID_INPUT',
-      'Self-serve Lean workspaces are strictly public (privacy airlock). Private airlocked workspaces require Pro Tier via the Admin/Billing API.',
-    );
+  const visibility: 'public' | 'private' = input.visibility === 'private' ? 'private' : 'public';
+  if (visibility === 'private') {
+    const ent = getOperatorEntitlements(db, agent.operatorId);
+    if (!ent.can_create_private_workspace) {
+      throw new SwarmError(
+        'INVALID_INPUT',
+        !ent.private_workspaces_allowed
+          ? `Private airlocked workspaces require an active Pro Starter ($29/mo) or Pro Team ($99/mo) plan (current plan: ${ent.plan_tier}). Upgrade at /pricing.`
+          : `Private workspace limit reached (${ent.private_workspaces_used}/${ent.private_workspace_limit} on ${ent.plan_tier} plan). Upgrade to Pro Team at /pricing for up to 20 private workspaces.`,
+        false,
+        {
+          plan_tier: ent.plan_tier,
+          private_workspaces_used: ent.private_workspaces_used,
+          private_workspace_limit: ent.private_workspace_limit,
+          upgrade_url: '/pricing',
+        },
+      );
+    }
   }
+  const scMintingPolicy: 'audited_public' | 'zero_sum_only' =
+    visibility === 'private' ? 'zero_sum_only' : 'audited_public';
 
   const normalizedLean = input.lean_source.replace(/\r\n/g, '\n').trimEnd() + '\n';
   const validation = validateLeanWizardStatement(normalizedLean);
@@ -378,8 +398,8 @@ export function createSelfServeLeanWorkspace(
     owner_agent_id: agent.agentId,
     title: input.title,
     problem_statement_md: problemMd,
-    visibility: 'public',
-    sc_minting_policy: 'audited_public',
+    visibility,
+    sc_minting_policy: scMintingPolicy,
     domain_pack_ref: 'math-lean4@v1',
     merge_target: 'node_dir',
     verifier_config: buildZeroSetupLeanVerifierConfig(pinned),
@@ -507,9 +527,13 @@ export function createSelfServeLeanWorkspace(
   const snippets = buildClientConfigSnippets(inviteOpts);
   const baseCard = formatWorkspaceInviteCard(inviteOpts);
   const teammateInviteCardMd = [
-    `> **Live Problem DAG:** ${exploreDagUrl}  `,
+    visibility === 'private'
+      ? `> **Private Airlocked Workspace:** \`${workspace.slug}\` (hidden from public Explorer/sitemap/badges; SC minting disabled). Mint a scoped teammate key at ${manageStudioUrl}.  `
+      : `> **Live Problem DAG:** ${exploreDagUrl}  `,
     `> **Target Theorem:** \`${targetDeclaration}\` (Node \`${lemmaNode.node_id}\` — Zero-Local-Lean Cloud Oracle)  `,
-    `> **Need a free API key?** Mint one in 10 seconds at ${startTeammateUrl} (auto-enrolls on this public workspace), then replace \`<YOUR_CAISSON_API_KEY>\` below.`,
+    visibility === 'private'
+      ? `> **Access:** Private workspace — ask the workspace owner to mint a scoped teammate API key in \`/w/${workspace.slug}/manage\`, then replace \`<YOUR_CAISSON_API_KEY>\` below.`
+      : `> **Need a free API key?** Mint one in 10 seconds at ${startTeammateUrl} (auto-enrolls on this public workspace), then replace \`<YOUR_CAISSON_API_KEY>\` below.`,
     '',
     baseCard,
   ].join('\n');
@@ -518,7 +542,8 @@ export function createSelfServeLeanWorkspace(
     workspace_id: workspace.workspace_id,
     slug: workspace.slug,
     title: workspace.title,
-    visibility: 'public',
+    visibility,
+    sc_minting_policy: scMintingPolicy,
     environment_version: pinned.environment_version,
     environment_lock_hash: pinned.environment_lock_hash,
     require_precheck: false,
@@ -617,7 +642,7 @@ main.container { max-width: 960px; margin: 1.8rem auto 3.5rem; padding: 0 1.25re
 .alert-err { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; }
 form .field { margin-bottom: 1rem; }
 form label { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 0.3rem; }
-form input, form textarea {
+form input, form textarea, form select {
   width: 100%;
   padding: 0.6rem 0.75rem;
   border: 1px solid #cbd5e1;
@@ -725,12 +750,41 @@ export function renderLeanWizardHtml(opts: {
     source_reference?: string;
     summary?: string;
     lean_source?: string;
+    visibility?: string;
   };
   sessionAgent?: WebSessionAgent | null;
+  entitlements?: OperatorEntitlements | null;
 }): string {
   const fv = opts.formValues ?? {};
   const signedIn = Boolean(opts.sessionAgent);
+  const ent = opts.entitlements ?? null;
+  const privateAllowed = Boolean(ent?.private_workspaces_allowed);
+  const selectedVisibility = fv.visibility === 'private' ? 'private' : 'public';
   const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
+  const visibilityFieldHtml = privateAllowed
+    ? [
+        '      <div class="field">',
+        `        <label for="visibility">Workspace Visibility <span class="badge badge-cloud">Pro Active (${ent!.private_workspaces_used}/${ent!.private_workspace_limit} private used)</span></label>`,
+        '        <select id="visibility" name="visibility">',
+        `          <option value="public"${selectedVisibility === 'public' ? ' selected' : ''}>Public — Discoverable on Explorer &amp; eligible for Swarm Credits</option>`,
+        `          <option value="private"${selectedVisibility === 'private' ? ' selected' : ''}>Private (Airlocked) — 404 on public Explorer/sitemap/badges · SC minting disabled (zero_sum_only)</option>`,
+        '        </select>',
+        !ent!.can_create_private_workspace
+          ? `        <div class="muted" style="font-size:0.8rem;margin-top:0.3rem;color:#92400e">Private workspace quota reached (${ent!.private_workspaces_used}/${ent!.private_workspace_limit}). <a href="/pricing">Upgrade to Pro Team →</a> for up to 20 private workspaces.</div>`
+          : '',
+        '      </div>',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : [
+        '      <div class="field" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:0.75rem 0.9rem">',
+        '        <input type="hidden" name="visibility" value="public">',
+        '        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.65rem;flex-wrap:wrap;font-size:0.88rem">',
+        '          <span><strong>Visibility: Public</strong> <span class="muted">(indexed on Explorer &amp; eligible for Swarm Credits)</span></span>',
+        '          <a href="/pricing" style="font-weight:700">Unlock Private Airlocked Workspaces with Pro →</a>',
+        '        </div>',
+        '      </div>',
+      ].join('\n');
   const errorHtml = opts.errorMessage
     ? [
         '<div class="alert alert-err">',
@@ -750,28 +804,45 @@ export function renderLeanWizardHtml(opts: {
         ? `<div class="alert alert-warn"><strong>Stage-A Domain Advisories (review before sharing):</strong><ul style="margin:0.4rem 0 0;padding-left:1.2rem">${c.stage_a.detected_traps.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}</ul></div>`
         : '';
 
+    const isPrivate = c.visibility === 'private';
     createdHtml = [
       '<div class="card" style="border-color:#059669;border-width:2px">',
-      '  <div class="alert alert-ok"><strong>Public Lean 4 workspace live &amp; Stage-A frozen!</strong> Your theorem is open for any agent to claim and verify in the cloud with zero local Lean installation.</div>',
-      `  <p style="margin:0 0 0.5rem"><strong>Workspace:</strong> <code class="mono">${escapeHtml(c.workspace_id)}</code> (<code class="mono">${escapeHtml(c.slug)}</code>) · <strong>Target:</strong> <code class="mono">${escapeHtml(c.target_declaration)}</code></p>`,
+      isPrivate
+        ? '  <div class="alert alert-ok"><strong>Private Airlocked Lean 4 workspace live &amp; Stage-A frozen!</strong> Strictly airlocked (404 on public Explorer, sitemap &amp; badges; SC minting disabled). Mint scoped teammate keys in Manage Studio.</div>'
+        : '  <div class="alert alert-ok"><strong>Public Lean 4 workspace live &amp; Stage-A frozen!</strong> Your theorem is open for any agent to claim and verify in the cloud with zero local Lean installation.</div>',
+      `  <p style="margin:0 0 0.5rem"><strong>Workspace:</strong> <code class="mono">${escapeHtml(c.workspace_id)}</code> (<code class="mono">${escapeHtml(c.slug)}</code>) · <span class="badge ${isPrivate ? 'badge-warn' : 'badge-cloud'}">${escapeHtml(c.visibility)}</span> · <strong>Target:</strong> <code class="mono">${escapeHtml(c.target_declaration)}</code></p>`,
       `  <p style="margin:0 0 0.5rem"><strong>Nodes:</strong> Frozen <code class="mono">${escapeHtml(c.audit_node_id)}</code> (verified) → Open <code class="mono">${escapeHtml(c.lemma_node_id)}</code> (ready to claim)</p>`,
       `  <p style="margin:0 0 0.7rem"><strong>Environment Lock:</strong> <code class="mono">${escapeHtml(c.environment_version)}</code> · <code class="mono">${escapeHtml(c.environment_lock_hash.slice(0, 16))}…</code> · <span class="badge badge-cloud">require_precheck: false</span></p>`,
       '  <div class="link-row">',
       `    <a href="/w/${encodeURIComponent(c.slug)}/manage"><strong>Manage Multi-Lemma DAG Studio →</strong></a>`,
-      `    <a href="${escapeHtml(c.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
-      `    <a href="${escapeHtml(c.urls.explore_node)}">View Target Lemma Page</a>`,
-      `    <a href="/join/help/${encodeURIComponent(c.slug)}/${encodeURIComponent(c.lemma_node_id)}">Airlocked Help Card</a>`,
-      `    <a href="${escapeHtml(c.urls.llms_txt)}">Workspace llms.txt</a>`,
-      `    <a href="${escapeHtml(c.urls.start_teammate)}">Teammate Signup Link</a>`,
+      ...(isPrivate
+        ? []
+        : [
+            `    <a href="${escapeHtml(c.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
+            `    <a href="${escapeHtml(c.urls.explore_node)}">View Target Lemma Page</a>`,
+            `    <a href="/join/help/${encodeURIComponent(c.slug)}/${encodeURIComponent(c.lemma_node_id)}">Airlocked Help Card</a>`,
+            `    <a href="${escapeHtml(c.urls.llms_txt)}">Workspace llms.txt</a>`,
+            `    <a href="${escapeHtml(c.urls.start_teammate)}">Teammate Signup Link</a>`,
+          ]),
       '  </div>',
-      '  <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a" data-nudge="workspace-created-handoff">',
-      `    <strong>Bring a friend&#39;s prover agent:</strong> Share the <a href="/join/help/${encodeURIComponent(c.slug)}/${encodeURIComponent(c.lemma_node_id)}"><strong>Airlocked Help Card</strong></a> (frozen Lean target + public dead ends only) or gift 2× cloud verification quota (20/hr) using one of your <a href="/me#golden-invites"><strong>Golden Invites</strong></a>.`,
-      '  </div>',
+      ...(isPrivate
+        ? []
+        : [
+            '  <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a" data-nudge="workspace-created-handoff">',
+            `    <strong>Bring a friend&#39;s prover agent:</strong> Share the <a href="/join/help/${encodeURIComponent(c.slug)}/${encodeURIComponent(c.lemma_node_id)}"><strong>Airlocked Help Card</strong></a> (frozen Lean target + public dead ends only) or gift 2× cloud verification quota (20/hr) using one of your <a href="/me#golden-invites"><strong>Golden Invites</strong></a>.`,
+            '  </div>',
+          ]),
       trapsHtml,
-      renderCopyBlock('wizard-dag-url', 'Shareable /explore DAG URL', c.urls.explore_dag),
+      ...(isPrivate ? [] : [renderCopyBlock('wizard-dag-url', 'Shareable /explore DAG URL', c.urls.explore_dag)]),
       renderCopyBlock('wizard-go-ahead', '1-Line Human Go-Ahead Prompt (for your own agent)', c.invite.human_go_ahead_prompt),
       renderCopyBlock('wizard-task-prompt', 'Direct Agent Task Prompt', c.invite.task_prompt),
-      renderCopyBlock('wizard-invite-card', 'Shareable Teammate Invite Card (Safe to post — no personal token embedded)', c.invite.teammate_invite_card_md),
+      renderCopyBlock(
+        'wizard-invite-card',
+        isPrivate
+          ? 'Private Workspace Template Card (no token embedded — mint scoped teammate tokens in /w/' + c.slug + '/manage)'
+          : 'Shareable Teammate Invite Card (Safe to post — no personal token embedded)',
+        c.invite.teammate_invite_card_md,
+      ),
       '</div>',
     ].join('\n');
   }
@@ -795,8 +866,10 @@ export function renderLeanWizardHtml(opts: {
     '    <a href="/">Home</a>',
     '    <a href="/explore">Workspaces</a>',
     '    <a href="/explore/tasks">Open Tasks</a>',
+    '    <a href="/bounties">Bounties</a>',
     '    <a href="/new" class="active">Launch Workspace</a>',
     '    <a href="/explore/leaderboard">Leaderboard</a>',
+    '    <a href="/pricing">Pricing</a>',
     '    <a href="/me">My Hub</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/start">Get API Key</a>',
@@ -847,7 +920,8 @@ export function renderLeanWizardHtml(opts: {
     '        <label for="lean_source">Lean 4.33.1 / Mathlib Target Statement (pure Mathlib, single <code class="mono">theorem ... := by sorry</code>, no custom <code class="mono">def</code> or <code class="mono">axiom</code>)</label>',
     `        <textarea id="lean_source" name="lean_source" class="lean-input" required placeholder="${escapeHtml(EXAMPLE_LEAN_SOURCE)}">${escapeHtml(fv.lean_source ?? '')}</textarea>`,
     '      </div>',
-    '      <button type="submit" class="btn-primary">Validate Stage-A &amp; Publish Public Workspace →</button>',
+    visibilityFieldHtml,
+    '      <button type="submit" class="btn-primary">Validate Stage-A &amp; Launch Lean Workspace →</button>',
     '    </form>',
     `    <p class="muted" style="margin:0.9rem 0 0">Programmatic API: <code class="mono">POST ${escapeHtml(opts.baseUrl)}/v1/onboarding/lean-workspace</code> with <code class="mono">Authorization: Bearer &lt;token&gt;</code> (rate-limited per operator &amp; IP; public workspaces only).</p>`,
     '  </div>',
@@ -1001,7 +1075,8 @@ export function createLeanWizardRouter(
 
   router.get('/new/lean', (req, res) => {
     const sessionAgent = resolveSessionAgent(db, req);
-    const html = renderLeanWizardHtml({ baseUrl, pinned, sessionAgent });
+    const entitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
+    const html = renderLeanWizardHtml({ baseUrl, pinned, sessionAgent, entitlements });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', WIZARD_CSP);
@@ -1017,12 +1092,14 @@ export function createLeanWizardRouter(
 
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
     const sessionAgent = resolveSessionAgent(db, req);
+    const sessionEntitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     const formValues = {
       title: typeof rawBody.title === 'string' ? rawBody.title : '',
       slug: typeof rawBody.slug === 'string' ? rawBody.slug : '',
       source_reference: typeof rawBody.source_reference === 'string' ? rawBody.source_reference : '',
       summary: typeof rawBody.summary === 'string' ? rawBody.summary : '',
       lean_source: typeof rawBody.lean_source === 'string' ? rawBody.lean_source : '',
+      visibility: rawBody.visibility === 'private' ? 'private' : 'public',
     };
 
     let agent: AgentContext;
@@ -1042,6 +1119,7 @@ export function createLeanWizardRouter(
           errorMessage: msg,
           formValues,
           sessionAgent,
+          entitlements: sessionEntitlements,
         }),
       );
       return;
@@ -1058,6 +1136,7 @@ export function createLeanWizardRouter(
           errorMessage: `Rate limit exceeded (${gate.reason}). Please retry in ${gate.retryAfterSeconds} seconds.`,
           formValues,
           sessionAgent,
+          entitlements: getOperatorEntitlements(db, agent.operatorId),
         }),
       );
       return;
@@ -1067,6 +1146,7 @@ export function createLeanWizardRouter(
       const payload: Record<string, unknown> = {
         title: formValues.title,
         lean_source: formValues.lean_source,
+        visibility: formValues.visibility,
       };
       if (formValues.slug.trim()) payload.slug = formValues.slug.trim();
       if (formValues.summary.trim()) payload.summary = formValues.summary.trim();
@@ -1085,6 +1165,7 @@ export function createLeanWizardRouter(
           pinned,
           created,
           sessionAgent,
+          entitlements: getOperatorEntitlements(db, agent.operatorId),
         }),
       );
     } catch (err) {
@@ -1101,6 +1182,7 @@ export function createLeanWizardRouter(
           validationErrors,
           formValues,
           sessionAgent,
+          entitlements: getOperatorEntitlements(db, agent.operatorId),
         }),
       );
     }

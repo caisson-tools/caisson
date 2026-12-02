@@ -142,6 +142,7 @@ export interface OperatorEntitlements {
   monthly_price_usd: number;
   private_workspace_limit: number;
   private_workspaces_used: number;
+  private_workspaces_allowed: boolean;
   can_create_private_workspace: boolean;
   hourly_verification_quota: number;
   worker_priority: number;
@@ -496,6 +497,7 @@ export function getOperatorEntitlements(
     monthly_price_usd: def.monthly_price_usd,
     private_workspace_limit: privateLimit,
     private_workspaces_used: privateUsed,
+    private_workspaces_allowed: privateLimit > 0,
     can_create_private_workspace: privateLimit > 0 && privateUsed < privateLimit,
     hourly_verification_quota: isActive && sub ? sub.hourly_verification_quota : def.hourly_verification_quota,
     worker_priority: isActive && sub ? sub.worker_priority : def.worker_priority,

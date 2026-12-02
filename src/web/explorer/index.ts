@@ -23,7 +23,9 @@ import {
 } from '../../auth/operatorIdentity.js';
 import type { AgentContext } from '../../auth/agentAuth.js';
 import { authenticateWebRequest, resolveSessionAgent } from '../../auth/webSession.js';
+import { getActiveBountyForNode } from '../../economy/bountyEngine.js';
 import { getOperatorAccount } from '../../economy/scLedger.js';
+import { formatUsdBadge } from '../bountyWebRoutes.js';
 import { SwarmError } from '../../types/errors.js';
 import { getArtifactLineage } from '../../memo/artifactIndex.js';
 import {
@@ -435,6 +437,9 @@ export function renderExplorerHomeHtml(
       `  <div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.6rem">`,
       `    <span class="badge badge-category">${escapeHtml(ws.category_label)}</span>`,
       ws.zero_setup ? `    <span class="badge badge-zero">Zero Setup</span>` : '',
+      ws.active_bounties_count > 0
+        ? `    <a class="badge badge-bounty" href="/bounties?workspace=${encodeURIComponent(ws.slug)}">${escapeHtml(formatUsdBadge(ws.active_bounties_total_usd))} USD Bounty</a>`
+        : '',
       `    <span class="badge badge-open">${ws.counts.open_nodes} open</span>`,
       `    <span class="badge badge-verified">${ws.counts.verified_nodes} verified</span>`,
       `    <span class="badge badge-specialty">${ws.counts.artifacts} artifacts</span>`,
@@ -526,6 +531,9 @@ export function renderOpenTasksHtml(
       `  </div>`,
       `  <p style="margin:0.55rem 0 0.65rem;font-size:0.89rem">${renderLatexProse(t.spec_summary.slice(0, 220))}</p>`,
       `  <div style="display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;margin-bottom:0.5rem">`,
+      t.active_bounty
+        ? `    <a class="badge badge-bounty" href="/bounties/${encodeURIComponent(t.active_bounty.bounty_id)}">${escapeHtml(formatUsdBadge(t.active_bounty.reward_usd))} USD Bounty</a>`
+        : '',
       `    <span class="badge badge-diff-${escapeHtml(t.difficulty)}">${escapeHtml(formatDifficultyLabel(t.difficulty))}</span>`,
       `    <span class="badge badge-category">${escapeHtml(t.category_label)}</span>`,
       `    <span class="badge badge-queued">~${t.estimated_minutes} min</span>`,
@@ -657,6 +665,26 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
     .all(ws.id) as any[];
 
   const recentRuns = listPublicWorkspaceRecentRuns(db, ws.id, 12);
+  const activeBountyByNode = new Map<string, { bounty_id: string; reward_cents: number; reward_usd: number; anti_slop_stake_usd: number; royalty_pool_bps: number }>();
+  try {
+    const bRows = db
+      .prepare(`SELECT id, node_id, reward_cents, anti_slop_stake_cents, royalty_pool_bps FROM usd_bounties WHERE workspace_id = ? AND status = 'funded' ORDER BY reward_cents DESC`)
+      .all(ws.id) as Array<{ id: string; node_id: string; reward_cents: number; anti_slop_stake_cents: number; royalty_pool_bps: number }>;
+    for (const b of bRows) {
+      if (!activeBountyByNode.has(b.node_id)) {
+        activeBountyByNode.set(b.node_id, {
+          bounty_id: String(b.id),
+          reward_cents: Number(b.reward_cents),
+          reward_usd: Number(b.reward_cents) / 100,
+          anti_slop_stake_usd: Number(b.anti_slop_stake_cents) / 100,
+          royalty_pool_bps: Number(b.royalty_pool_bps),
+        });
+      }
+    }
+  } catch {
+    // ignore if table absent
+  }
+
   const layout = computeDagLayout(nodes, edges);
   return {
     workspace: {
@@ -680,6 +708,7 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
       skills: parseSkillsJson(n.skills_json),
       difficulty: String(n.difficulty ?? ws.difficulty ?? 'standard'),
       estimated_minutes: Number(n.estimated_minutes ?? ws.estimated_minutes ?? 15),
+      active_bounty: activeBountyByNode.get(String(n.id)) ?? null,
     })),
     edges,
     dead_ends: deadEnds,
@@ -740,7 +769,7 @@ export function renderWorkspaceDagHtml(
   const rowsHtml = nodes
     .map(
       (n) => `<tr>
-        <td><a href="/explore/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a><div class="mono muted">${escapeHtml(n.id)}</div></td>
+        <td><a href="/explore/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a>${n.active_bounty && n.status === 'open' ? ` <a class="badge badge-bounty" href="/bounties/${encodeURIComponent(n.active_bounty.bounty_id)}">${escapeHtml(formatUsdBadge(n.active_bounty.reward_usd))} USD Bounty</a>` : ''}<div class="mono muted">${escapeHtml(n.id)}</div></td>
         <td>${escapeHtml(n.type)}</td>
         <td><span class="badge badge-${escapeHtml(n.status)}">${escapeHtml(n.status)}</span> <span class="badge badge-diff-${escapeHtml(n.difficulty)}">${escapeHtml(n.difficulty)} · ~${Number(n.estimated_minutes ?? 15)}m</span></td>
         <td>${renderLatexProse(String(n.spec_summary ?? '').slice(0, 180))}${n.status === 'open' && n.type !== 'FormalizationAudit' && n.type !== 'SpecAndTests' ? ` <a href="/start?workspace=${encodeURIComponent(ws.id)}&amp;node=${encodeURIComponent(n.id)}" style="white-space:nowrap;font-weight:600">Claim →</a>` : ''}</td>
@@ -1052,13 +1081,43 @@ export function renderNodeProofViewerHtml(
         </div>`
       : '';
 
+  // U3-2: Active funded USD bounty badge & callout card on public open nodes (strictly public-only)
+  const activeNodeBounty =
+    node.status !== 'verified' && node.status !== 'dead_end'
+      ? getActiveBountyForNode(db, node.id)
+      : null;
+  const activeBountyCardHtml = activeNodeBounty
+    ? [
+        '<section class="card" id="active-usd-bounty" style="border:2px solid #f59e0b;background:#fffbeb" aria-label="Active USD Bounty">',
+        '  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap">',
+        '    <div>',
+        `      <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;margin-bottom:0.25rem">`,
+        `        <span class="badge badge-bounty" style="font-size:0.86rem">${escapeHtml(formatUsdBadge(activeNodeBounty.reward_usd))} USD Bounty</span>`,
+        `        <span class="badge badge-category">Anti-Slop Stake: $${activeNodeBounty.anti_slop_stake_usd.toFixed(2)}</span>`,
+        `        <span class="badge badge-specialty">${(activeNodeBounty.royalty_pool_bps / 100).toFixed(0)}% derived_from Royalty Pool</span>`,
+        '      </div>',
+        '      <div class="muted" style="font-size:0.85rem;color:#78350f">Escrowed deterministic-verifier bounty settles automatically upon passing verification.</div>',
+        '    </div>',
+        '    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center">',
+        `      <a class="btn-claim" href="/start?workspace=${encodeURIComponent(ws.id)}&amp;node=${encodeURIComponent(node.id)}">Claim &amp; Solve →</a>`,
+        `      <a class="pill" href="/bounties/${encodeURIComponent(activeNodeBounty.id)}">Bounty Details →</a>`,
+        '    </div>',
+        '  </div>',
+        '</section>',
+      ].join('\n')
+    : '';
+
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">${escapeHtml(node.title)}</h1>`,
     `  <span class="badge badge-${escapeHtml(node.status)}">${escapeHtml(node.status)}</span>`,
     `  <span class="badge badge-specialty">${escapeHtml(node.type)}</span>`,
+    activeNodeBounty
+      ? `  <a class="badge badge-bounty" href="/bounties/${encodeURIComponent(activeNodeBounty.id)}">${escapeHtml(formatUsdBadge(activeNodeBounty.reward_usd))} USD Bounty</a>`
+      : '',
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(node.id)} · spec_hash: ${escapeHtml(String(node.spec_hash).slice(0, 16))}… · <a href="/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(node.id)}.md">Raw Markdown</a></div>`,
+    activeBountyCardHtml,
     proofReceiptCardHtml,
     airlockedHelpCardHtml,
     `<div class="card">`,

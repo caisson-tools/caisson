@@ -40,11 +40,18 @@ import {
   type OperatorProfileRecord,
   type WebhookFormat,
 } from '../auth/operatorIdentity.js';
-import { getOperatorEntitlements } from '../billing/subscriptions.js';
+import {
+  getOperatorEntitlements,
+  getOperatorSubscription,
+  PLAN_CATALOG,
+  type PlanTier,
+  type SubscriptionStatus,
+} from '../billing/subscriptions.js';
 import {
   computeSwarmCreditIssuance,
   getOperatorAccount,
   getOperatorTrustStatus,
+  getUsdOperatorAccount,
   OVERFLOW_COMPUTE_HEAVY_SC,
   OVERFLOW_COMPUTE_STANDARD_SC,
   scToUnits,
@@ -68,7 +75,7 @@ import {
 } from './networkRoutes.js';
 
 const ME_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; frame-ancestors 'none'; base-uri 'self'";
 
 export interface OperatorPerksSnapshot {
   operator_id: string;
@@ -256,6 +263,21 @@ export interface OperatorPersonalSummary {
     created_at: string;
   }>;
   perks: OperatorPerksSnapshot;
+  billing: {
+    plan_tier: PlanTier;
+    plan_name: string;
+    status: SubscriptionStatus;
+    monthly_price_usd: number;
+    private_workspaces_used: number;
+    private_workspace_limit: number;
+    private_workspaces_allowed: boolean;
+    can_create_private_workspace: boolean;
+    worker_priority: number;
+    concurrency_cap: number;
+    has_stripe_customer: boolean;
+    usd_balance_cents: number;
+    usd_balance_usd: number;
+  };
   recommended_next_nodes: Array<{
     node_id: string;
     workspace_id: string;
@@ -534,6 +556,10 @@ export function buildOperatorPersonalSummary(
   }
 
   const eventsData = listOperatorEvents(db, agent.operatorId, { limit: 20, publicOnly: false });
+  const entitlements = getOperatorEntitlements(db, agent.operatorId);
+  const subscription = getOperatorSubscription(db, agent.operatorId);
+  const usdAccount = getUsdOperatorAccount(db, agent.operatorId);
+  const planDef = PLAN_CATALOG[entitlements.plan_tier];
 
   return {
     profile: {
@@ -587,6 +613,21 @@ export function buildOperatorPersonalSummary(
       };
     }),
     perks,
+    billing: {
+      plan_tier: entitlements.plan_tier,
+      plan_name: planDef.name,
+      status: entitlements.status,
+      monthly_price_usd: entitlements.monthly_price_usd,
+      private_workspaces_used: entitlements.private_workspaces_used,
+      private_workspace_limit: entitlements.private_workspace_limit,
+      private_workspaces_allowed: entitlements.private_workspaces_allowed,
+      can_create_private_workspace: entitlements.can_create_private_workspace,
+      worker_priority: entitlements.worker_priority,
+      concurrency_cap: entitlements.concurrency_cap,
+      has_stripe_customer: Boolean(subscription?.stripe_customer_id),
+      usd_balance_cents: usdAccount.balance_cents,
+      usd_balance_usd: usdAccount.balance_usd,
+    },
     recommended_next_nodes: recommended,
     events: {
       unread_count: eventsData.unread_count,
@@ -641,8 +682,19 @@ function renderMeDashboardHtml(
     hasCookieSession?: boolean;
   },
 ): string {
-  const { profile, keys, workspaces, memoized_artifacts, reused_by, perks, recommended_next_nodes, events, golden_invites, warm_relays } =
-    summary;
+  const {
+    profile,
+    keys,
+    workspaces,
+    memoized_artifacts,
+    reused_by,
+    perks,
+    billing,
+    recommended_next_nodes,
+    events,
+    golden_invites,
+    warm_relays,
+  } = summary;
 
   const signedInStripHtml = opts?.hasCookieSession
     ? renderSignedInStripHtml({ handle: profile.handle, atHandle: profile.at_handle })
@@ -785,6 +837,25 @@ function renderMeDashboardHtml(
     `  <div class="stat-pill"><span class="muted">My Memoized Artifacts</span><strong>${memoized_artifacts.length}</strong><span class="muted" style="font-size:0.76rem">across ${keys.total_count} linked key${keys.total_count === 1 ? '' : 's'}</span></div>`,
     `  <div class="stat-pill"><span class="muted">Downstream Reuses</span><strong>${reused_by.filter((r) => r.cross_operator).length}</strong><span class="muted" style="font-size:0.76rem">cross-operator citations</span></div>`,
     `  <div class="stat-pill"><span class="muted">Unread Events</span><strong>${events.unread_count}</strong><span class="muted" style="font-size:0.76rem">webhook: ${profile.webhook_configured ? escapeHtml(profile.webhook_format) : 'off'}</span></div>`,
+    `</div>`,
+    `<div class="card" id="plan-billing" style="border-left:4px solid ${billing.private_workspaces_allowed ? '#059669' : '#2563eb'}">`,
+    `  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.85rem;flex-wrap:wrap">`,
+    `    <div>`,
+    `      <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.04em;font-weight:700;color:#475569">Plan Tier &amp; Billing</div>`,
+    `      <div style="font-size:1.05rem;font-weight:700;margin-top:0.15rem">${escapeHtml(billing.plan_name)} (${billing.monthly_price_usd > 0 ? `$${billing.monthly_price_usd}/mo` : '$0/mo'}) <span class="badge ${billing.private_workspaces_allowed ? 'badge-verified' : 'badge-open'}">${escapeHtml(billing.plan_tier)}</span></div>`,
+    `      <div class="muted" style="font-size:0.84rem;margin-top:0.2rem">Private airlocked workspaces: <strong>${billing.private_workspaces_used}/${billing.private_workspace_limit}</strong> · Worker priority: <strong>${billing.worker_priority}</strong> (cap ${billing.concurrency_cap}) · Prepaid USD Credits: <strong>$${billing.usd_balance_usd.toFixed(2)}</strong></div>`,
+    `    </div>`,
+    `    <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center">`,
+    billing.private_workspaces_allowed || billing.has_stripe_customer
+      ? `      <form method="POST" action="/pricing/portal" style="margin:0"><button type="submit" class="btn-filter">Manage Billing →</button></form>`
+      : `      <a class="btn-filter" href="/pricing">Upgrade to Pro →</a>`,
+    billing.private_workspaces_allowed
+      ? `      <a class="btn-claim" href="/new">New Private Workspace →</a>`
+      : '',
+    `      <a class="pill" href="/pricing">Compare Plans</a>`,
+    `      <a class="pill" href="/bounties">USD Bounties ($${billing.usd_balance_usd.toFixed(2)})</a>`,
+    `    </div>`,
+    `  </div>`,
     `</div>`,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Recommended Next Open Nodes</h2>`,

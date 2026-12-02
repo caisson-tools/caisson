@@ -320,7 +320,7 @@ header.topbar {
 header.topbar a { color: #e2e8f0; text-decoration: none; font-weight: 500; }
 header.topbar a:hover, header.topbar a.active { color: #60a5fa; }
 .brand { font-weight: 700; font-size: 1.05rem; letter-spacing: 0.02em; }
-nav.topnav { display: flex; gap: 1.25rem; font-size: 0.92rem; }
+nav.topnav { display: flex; gap: 1.05rem; font-size: 0.9rem; flex-wrap: wrap; align-items: center; }
 main.container { max-width: 1120px; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .card {
   background: var(--surface);
@@ -361,6 +361,8 @@ main.container { max-width: 1120px; margin: 1.5rem auto 3rem; padding: 0 1.25rem
 .badge-diff-frontier { background: #fae8ff; color: #86198f; }
 .badge-category { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
 .badge-zero { background: #d1fae5; color: #065f46; }
+.badge-bounty { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; text-decoration: none; }
+a.badge-bounty:hover { background: #fde68a; color: #78350f; text-decoration: none; }
 .filter-bar {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -818,7 +820,7 @@ export interface OpenGraphMeta {
 
 export function renderPageShell(opts: {
   title: string;
-  activeNav: 'workspaces' | 'tasks' | 'leaderboard' | 'contributor' | 'me';
+  activeNav: 'workspaces' | 'tasks' | 'bounties' | 'pricing' | 'leaderboard' | 'contributor' | 'me';
   breadcrumbs?: Array<{ label: string; href?: string }>;
   mdAlternatePath?: string;
   atomFeedPath?: string;
@@ -913,8 +915,10 @@ export function renderPageShell(opts: {
     '    <a href="/">Home</a>',
     `    <a href="/explore" class="${opts.activeNav === 'workspaces' ? 'active' : ''}">Workspaces</a>`,
     `    <a href="/explore/tasks" class="${opts.activeNav === 'tasks' ? 'active' : ''}">Open Tasks</a>`,
+    `    <a href="/bounties" class="${opts.activeNav === 'bounties' ? 'active' : ''}">Bounties</a>`,
     '    <a href="/new">Launch Workspace</a>',
     `    <a href="/explore/leaderboard" class="${opts.activeNav === 'leaderboard' ? 'active' : ''}">Leaderboard</a>`,
+    `    <a href="/pricing" class="${opts.activeNav === 'pricing' ? 'active' : ''}">Pricing</a>`,
     `    <a href="/me" class="${opts.activeNav === 'me' ? 'active' : ''}">My Hub</a>`,
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/start" style="color:#93c5fd;font-weight:700">Get API Key</a>',

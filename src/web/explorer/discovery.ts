@@ -57,6 +57,15 @@ export interface DiscoveryFilter {
   limit?: number;
 }
 
+export interface PublicNodeBountySummary {
+  bounty_id: string;
+  reward_cents: number;
+  reward_usd: number;
+  anti_slop_stake_cents: number;
+  anti_slop_stake_usd: number;
+  royalty_pool_bps: number;
+}
+
 export interface DiscoverWorkspaceItem {
   workspace_id: string;
   slug: string;
@@ -73,6 +82,8 @@ export interface DiscoverWorkspaceItem {
   environment_lock_hash: string;
   require_precheck: boolean;
   zero_setup: boolean;
+  active_bounties_count: number;
+  active_bounties_total_usd: number;
   counts: {
     total_nodes: number;
     open_nodes: number;
@@ -109,6 +120,7 @@ export interface DiscoverOpenTaskItem {
   zero_setup: boolean;
   domain_pack_ref: string | null;
   environment_version: string;
+  active_bounty: PublicNodeBountySummary | null;
   urls: {
     node: string;
     workspace: string;
@@ -266,6 +278,49 @@ export function queryPublicDiscovery(
     `)
     .all() as any[];
 
+  // 1b. Load active funded USD bounties on public workspaces ONLY (STRICT privacy airlock)
+  const activeBountyByNode = new Map<string, PublicNodeBountySummary>();
+  const activeBountiesByWs = new Map<string, { count: number; totalCents: number }>();
+  try {
+    const bountyRows = db
+      .prepare(`
+        SELECT b.id AS bounty_id, b.node_id, b.workspace_id, b.reward_cents,
+               b.anti_slop_stake_cents, b.royalty_pool_bps
+        FROM usd_bounties b
+        JOIN workspaces w ON w.id = b.workspace_id
+        WHERE w.visibility = 'public' AND b.status = 'funded'
+        ORDER BY b.reward_cents DESC, b.created_at DESC
+      `)
+      .all() as Array<{
+        bounty_id: string;
+        node_id: string;
+        workspace_id: string;
+        reward_cents: number;
+        anti_slop_stake_cents: number;
+        royalty_pool_bps: number;
+      }>;
+    for (const r of bountyRows) {
+      const rewardCents = Number(r.reward_cents ?? 0);
+      const stakeCents = Number(r.anti_slop_stake_cents ?? 0);
+      if (!activeBountyByNode.has(r.node_id)) {
+        activeBountyByNode.set(r.node_id, {
+          bounty_id: String(r.bounty_id),
+          reward_cents: rewardCents,
+          reward_usd: Math.round(rewardCents) / 100,
+          anti_slop_stake_cents: stakeCents,
+          anti_slop_stake_usd: Math.round(stakeCents) / 100,
+          royalty_pool_bps: Number(r.royalty_pool_bps ?? 1500),
+        });
+      }
+      const wsAgg = activeBountiesByWs.get(r.workspace_id) ?? { count: 0, totalCents: 0 };
+      wsAgg.count += 1;
+      wsAgg.totalCents += rewardCents;
+      activeBountiesByWs.set(r.workspace_id, wsAgg);
+    }
+  } catch {
+    // Graceful fallback if usd_bounties table not present in minimal test schemas
+  }
+
   // 2. Load all claimable open tasks inside public workspaces (STRICT privacy airlock)
   //    Excludes non-task audit gate types and any node blocked by an unverified `audits` prerequisite.
   const openNodeRows = db
@@ -329,6 +384,7 @@ export function queryPublicDiscovery(
       zero_setup: !requirePrecheck,
       domain_pack_ref: row.domain_pack_ref ?? null,
       environment_version: String(row.environment_version),
+      active_bounty: activeBountyByNode.get(String(row.id)) ?? null,
       urls: {
         node: `${base}/explore/w/${encSlug}/nodes/${encNode}`,
         workspace: `${base}/explore/w/${encSlug}`,
@@ -371,6 +427,8 @@ export function queryPublicDiscovery(
       environment_lock_hash: String(w.environment_lock_hash),
       require_precheck: requirePrecheck,
       zero_setup: !requirePrecheck,
+      active_bounties_count: activeBountiesByWs.get(String(w.id))?.count ?? 0,
+      active_bounties_total_usd: Math.round(activeBountiesByWs.get(String(w.id))?.totalCents ?? 0) / 100,
       counts: {
         total_nodes: Number(w.total_nodes ?? 0),
         open_nodes: Number(w.open_nodes ?? 0),

@@ -101,6 +101,8 @@ export function renderRobotsTxt(baseUrl?: string): string {
     'Disallow: /v1/network/',
     'Disallow: /v1/onboarding/',
     'Disallow: /v1/runs/',
+    'Disallow: /v1/usd',
+    'Disallow: /v1/usd/',
     'Disallow: /v1/verifications/',
     '',
     `Sitemap: ${base}/sitemap.xml`,
@@ -147,6 +149,8 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
   push({ loc: `${base}/explore`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/explore/tasks`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/explore/leaderboard`, changefreq: 'hourly', priority: '0.8' });
+  push({ loc: `${base}/bounties`, changefreq: 'hourly', priority: '0.9' });
+  push({ loc: `${base}/pricing`, changefreq: 'weekly', priority: '0.8' });
   push({ loc: `${base}/llms.txt`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/llms-full.txt`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/skill.md`, changefreq: 'weekly', priority: '0.8' });
@@ -259,6 +263,30 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
       changefreq: 'daily',
       priority: '0.6',
     });
+  }
+
+  // 7. Public funded & settled USD bounties (strict privacy airlock: public workspaces only)
+  try {
+    const publicBounties = db
+      .prepare(`
+        SELECT b.id, b.updated_at, b.status
+        FROM usd_bounties b
+        JOIN workspaces w ON w.id = b.workspace_id
+        WHERE w.visibility = 'public' AND b.status IN ('funded', 'settled')
+        ORDER BY b.updated_at DESC, b.id ASC
+        LIMIT 2000
+      `)
+      .all() as Array<{ id: string; updated_at: string | null; status: string }>;
+    for (const b of publicBounties) {
+      push({
+        loc: `${base}/bounties/${encodeURIComponent(b.id)}`,
+        lastmod: toIsoDate(b.updated_at),
+        changefreq: b.status === 'funded' ? 'hourly' : 'weekly',
+        priority: b.status === 'funded' ? '0.8' : '0.6',
+      });
+    }
+  } catch {
+    // Graceful fallback if usd_bounties table not present in minimal test schemas
   }
 
   const urlBlocks = entries.map((e) => {

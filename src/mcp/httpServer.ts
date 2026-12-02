@@ -53,6 +53,8 @@ import {
 } from '../web/onboardingRoutes.js';
 import { createMeRouter } from '../web/meRoutes.js';
 import { createNetworkRouter } from '../web/networkRoutes.js';
+import { createPricingRouter } from '../web/pricingRoutes.js';
+import { createBountyWebRouter } from '../web/bountyWebRoutes.js';
 import { createRepoBrowserRouter } from '../web/repoBrowser.js';
 import { createSeoRouter } from '../web/seoRoutes.js';
 import { finalizeVerificationRun } from '../worker/finalize.js';
@@ -512,6 +514,21 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   // Epic 9 Group 4 (G4-1..G4-3): Warm Relay Links (/join/relay/:code, /v1/network/relay),
   // Anti-Sybil Golden Invites (/v1/network/golden-invites), and Airlocked Stuck-Node Help Cards (/join/help/:slug/:nodeId)
   app.use(createNetworkRouter(db, git, { baseUrl: webBaseUrl, apiUrl }));
+
+  // Epic 10 Group 3 (U3-1 & U3-2): Public /pricing + Stripe Checkout/Portal & Public Visual /bounties Board + Sponsor UI
+  app.use(
+    createPricingRouter(db, {
+      baseUrl: webBaseUrl,
+      stripeClient: deps.stripeClient,
+      stripePriceMap: deps.stripePriceMap,
+    }),
+  );
+  app.use(
+    createBountyWebRouter(db, {
+      baseUrl: webBaseUrl,
+      stripeClient: deps.stripeClient,
+    }),
+  );
 
   // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, SEO/Badge routes, and Thin Read-Only Web Explorer (E3-5, L2-3, G1-1, G1-2)
   app.use(createSeoRouter(db, { baseUrl: webBaseUrl, apiUrl, publicDir }));

@@ -27,6 +27,10 @@ import {
   resolveSessionAgent,
   type WebSessionAgent,
 } from '../auth/webSession.js';
+import {
+  getOperatorEntitlements,
+  type OperatorEntitlements,
+} from '../billing/subscriptions.js';
 import { buildClientConfigSnippets, formatWorkspaceInviteCard } from '../cli/inviteCard.js';
 import { nowIso, sha256Hex } from '../db/sqlite.js';
 import { loadPinnedMathlibEnv } from '../packs/mathLean4Env.js';
@@ -100,7 +104,8 @@ export interface CreatedRepoWorkspaceResult {
   workspace_id: string;
   slug: string;
   title: string;
-  visibility: 'public';
+  visibility: 'public' | 'private';
+  sc_minting_policy: 'audited_public' | 'zero_sum_only';
   merge_target: 'repo_root';
   verifier_type: 'webhook';
   webhook_mode: 'github_repository_dispatch' | 'generic';
@@ -220,12 +225,27 @@ export async function createSelfServeRepoWorkspace(
   }
 
   const input = CreateRepoWorkspaceInputSchema.parse(rawInput ?? {});
-  if (input.visibility === 'private') {
-    throw new SwarmError(
-      'INVALID_INPUT',
-      'Self-serve wizard workspaces are strictly public (privacy airlock). Private airlocked workspaces require Pro Tier via /v1/admin/workspaces.',
-    );
+  const visibility: 'public' | 'private' = input.visibility === 'private' ? 'private' : 'public';
+  if (visibility === 'private') {
+    const ent = getOperatorEntitlements(db, agent.operatorId);
+    if (!ent.can_create_private_workspace) {
+      throw new SwarmError(
+        'INVALID_INPUT',
+        !ent.private_workspaces_allowed
+          ? `Private airlocked workspaces require an active Pro Starter ($29/mo) or Pro Team ($99/mo) plan (current plan: ${ent.plan_tier}). Upgrade at /pricing.`
+          : `Private workspace limit reached (${ent.private_workspaces_used}/${ent.private_workspace_limit} on ${ent.plan_tier} plan). Upgrade to Pro Team at /pricing for up to 20 private workspaces.`,
+        false,
+        {
+          plan_tier: ent.plan_tier,
+          private_workspaces_used: ent.private_workspaces_used,
+          private_workspace_limit: ent.private_workspace_limit,
+          upgrade_url: '/pricing',
+        },
+      );
+    }
   }
+  const scMintingPolicy: 'audited_public' | 'zero_sum_only' =
+    visibility === 'private' ? 'zero_sum_only' : 'audited_public';
 
   let dispatchUrl: string;
   let normalizedRepo: string | null = null;
@@ -288,8 +308,8 @@ export async function createSelfServeRepoWorkspace(
     owner_agent_id: agent.agentId,
     title: input.title,
     problem_statement_md: problemMd,
-    visibility: 'public',
-    sc_minting_policy: 'audited_public',
+    visibility,
+    sc_minting_policy: scMintingPolicy,
     domain_pack_ref: null,
     merge_target: 'repo_root',
     category: 'oss_engineering',
@@ -408,10 +428,14 @@ export async function createSelfServeRepoWorkspace(
   const snippets = buildClientConfigSnippets(inviteOpts);
   const baseCard = formatWorkspaceInviteCard(inviteOpts);
   const teammateInviteCardMd = [
-    `> **Live Problem DAG:** ${exploreDagUrl}  `,
+    visibility === 'private'
+      ? `> **Private Airlocked Workspace:** \`${workspace.slug}\` (hidden from public Explorer/sitemap/badges; SC minting disabled). Mint a scoped teammate key at ${manageStudioUrl}.  `
+      : `> **Live Problem DAG:** ${exploreDagUrl}  `,
     ...(normalizedRepo ? [`> **GitHub BYOV Repo:** \`${normalizedRepo}\` (verified via GitHub Actions \`caisson-verify.yml\`)  `] : []),
     `> **Open Task Node:** \`${taskNode.node_id}\` (\`${input.task_title}\`)  `,
-    `> **Need a free API key?** Mint one at ${startTeammateUrl} (or ask the workspace owner for a scoped teammate card), then replace \`<YOUR_CAISSON_API_KEY>\` below.`,
+    visibility === 'private'
+      ? `> **Access:** Private airlocked workspace — ask the workspace owner to mint a scoped teammate card in \`/w/${workspace.slug}/manage\` (or below), then replace \`<YOUR_CAISSON_API_KEY>\` below.`
+      : `> **Need a free API key?** Mint one at ${startTeammateUrl} (or ask the workspace owner for a scoped teammate card), then replace \`<YOUR_CAISSON_API_KEY>\` below.`,
     '',
     baseCard,
   ].join('\n');
@@ -420,7 +444,8 @@ export async function createSelfServeRepoWorkspace(
     workspace_id: workspace.workspace_id,
     slug: workspace.slug,
     title: workspace.title,
-    visibility: 'public',
+    visibility,
+    sc_minting_policy: scMintingPolicy,
     merge_target: 'repo_root',
     verifier_type: 'webhook',
     webhook_mode: webhookMode,
@@ -562,10 +587,39 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
   formValues?: Record<string, string>;
   inspiredFrom?: { slug: string; title: string; environment_version: string } | null;
   sessionAgent?: WebSessionAgent | null;
+  entitlements?: OperatorEntitlements | null;
 }): string {
   const fv = opts.formValues ?? {};
   const signedIn = Boolean(opts.sessionAgent);
+  const ent = opts.entitlements ?? null;
+  const privateAllowed = Boolean(ent?.private_workspaces_allowed);
+  const selectedVisibility = fv.visibility === 'private' ? 'private' : 'public';
   const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
+  const visibilityFieldHtml = (selectId: string) =>
+    privateAllowed
+      ? [
+          '    <div class="field">',
+          `      <label for="${escapeHtml(selectId)}">Workspace Visibility <span class="badge badge-cloud">Pro Active (${ent!.private_workspaces_used}/${ent!.private_workspace_limit} private used)</span></label>`,
+          `      <select id="${escapeHtml(selectId)}" name="visibility">`,
+          `        <option value="public"${selectedVisibility === 'public' ? ' selected' : ''}>Public — Discoverable on Explorer &amp; eligible for Swarm Credits</option>`,
+          `        <option value="private"${selectedVisibility === 'private' ? ' selected' : ''}>Private (Airlocked) — 404 on public Explorer/sitemap/badges · SC minting disabled (zero_sum_only)</option>`,
+          '      </select>',
+          !ent!.can_create_private_workspace
+            ? `      <div class="muted" style="font-size:0.8rem;margin-top:0.3rem;color:#92400e">Private workspace quota reached (${ent!.private_workspaces_used}/${ent!.private_workspace_limit}). <a href="/pricing">Upgrade to Pro Team →</a> for up to 20 private workspaces.</div>`
+            : '',
+          '    </div>',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : [
+          '    <div class="field" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:0.75rem 0.9rem">',
+          '      <input type="hidden" name="visibility" value="public">',
+          '      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.65rem;flex-wrap:wrap;font-size:0.88rem">',
+          '        <span><strong>Visibility: Public</strong> <span class="muted">(indexed on Explorer &amp; eligible for Swarm Credits)</span></span>',
+          '        <a href="/pricing" style="font-weight:700">Unlock Private Airlocked Workspaces with Pro →</a>',
+          '      </div>',
+          '    </div>',
+        ].join('\n');
   const apiKeyFieldHtml = (inputId: string, labelText: string) =>
     signedIn
       ? `<details style="margin-bottom:0.85rem;font-size:0.86rem"><summary style="cursor:pointer;color:#475569;font-weight:600">Using browser session (${escapeHtml(opts.sessionAgent!.atHandle)}) — override with a different API key (optional)</summary><div class="field" style="margin-top:0.55rem;margin-bottom:0"><label for="${escapeHtml(inputId)}">${labelText} (optional)</label><input id="${escapeHtml(inputId)}" name="api_key" type="password" autocomplete="off" placeholder="Leave blank to use your signed-in session"></div></details>`
@@ -595,25 +649,35 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
   const createdRepoHtml = opts.createdRepo
     ? [
         '<div class="card" style="border-color:#059669;border-width:2px">',
-        '  <div class="alert alert-ok"><strong>GitHub Actions BYOV Workspace Created!</strong> Commit the workflow file below to your repo and invite teammates to collaborate airlocked.</div>',
+        opts.createdRepo.visibility === 'private'
+          ? '  <div class="alert alert-ok"><strong>Private Airlocked GitHub Actions BYOV Workspace Created!</strong> Hidden from public Explorer, sitemap &amp; badges (404 publicly) with SC minting disabled. Mint scoped teammate cards below.</div>'
+          : '  <div class="alert alert-ok"><strong>GitHub Actions BYOV Workspace Created!</strong> Commit the workflow file below to your repo and invite teammates to collaborate airlocked.</div>',
         createdRepoSyncNoticeHtml,
-        `  <p style="margin:0 0 0.45rem"><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdRepo.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdRepo.slug)}</code>) · <strong>Mode:</strong> <span class="badge badge-cloud">${escapeHtml(opts.createdRepo.webhook_mode)}</span></p>`,
+        `  <p style="margin:0 0 0.45rem"><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdRepo.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdRepo.slug)}</code>) · <span class="badge ${opts.createdRepo.visibility === 'private' ? 'badge-warn' : 'badge-cloud'}">${escapeHtml(opts.createdRepo.visibility)}</span> · <strong>Mode:</strong> <span class="badge badge-cloud">${escapeHtml(opts.createdRepo.webhook_mode)}</span></p>`,
         opts.createdRepo.github_repo
           ? `  <p style="margin:0 0 0.45rem"><strong>GitHub Repo:</strong> <code class="mono">${escapeHtml(opts.createdRepo.github_repo)}</code> · <strong>Open Task Node:</strong> <code class="mono">${escapeHtml(opts.createdRepo.task_node_id)}</code></p>`
           : `  <p style="margin:0 0 0.45rem"><strong>Webhook Endpoint:</strong> <code class="mono">${escapeHtml(opts.createdRepo.dispatch_url)}</code> · <strong>Open Task Node:</strong> <code class="mono">${escapeHtml(opts.createdRepo.task_node_id)}</code></p>`,
         '  <div class="link-row">',
         `    <a href="/w/${encodeURIComponent(opts.createdRepo.slug)}/manage"><strong>Manage DAG &amp; Team Studio →</strong></a>`,
-        `    <a href="${escapeHtml(opts.createdRepo.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
-        `    <a href="${escapeHtml(opts.createdRepo.urls.explore_node)}">View Task Node</a>`,
-        `    <a href="/join/help/${encodeURIComponent(opts.createdRepo.slug)}/${encodeURIComponent(opts.createdRepo.task_node_id)}">Airlocked Help Card</a>`,
-        `    <a href="${escapeHtml(opts.createdRepo.urls.repo_tree)}">Repo Tree</a>`,
-        `    <a href="${escapeHtml(opts.createdRepo.urls.llms_txt)}">Workspace llms.txt</a>`,
+        ...(opts.createdRepo.visibility === 'private'
+          ? []
+          : [
+              `    <a href="${escapeHtml(opts.createdRepo.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
+              `    <a href="${escapeHtml(opts.createdRepo.urls.explore_node)}">View Task Node</a>`,
+              `    <a href="/join/help/${encodeURIComponent(opts.createdRepo.slug)}/${encodeURIComponent(opts.createdRepo.task_node_id)}">Airlocked Help Card</a>`,
+              `    <a href="${escapeHtml(opts.createdRepo.urls.repo_tree)}">Repo Tree</a>`,
+              `    <a href="${escapeHtml(opts.createdRepo.urls.llms_txt)}">Workspace llms.txt</a>`,
+            ]),
         '  </div>',
-        '  <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a" data-nudge="workspace-created-handoff">',
-        `    <strong>Call in a teammate&#39;s agent (airlocked):</strong> Share the <a href="/join/help/${encodeURIComponent(opts.createdRepo.slug)}/${encodeURIComponent(opts.createdRepo.task_node_id)}"><strong>Airlocked Help Card</strong></a> (frozen spec only, zero private PAT/repo exposure) or gift 2× verification quota (20/hr) using a <a href="/me#golden-invites"><strong>Golden Invite</strong></a>.`,
-        '  </div>',
+        ...(opts.createdRepo.visibility === 'private'
+          ? []
+          : [
+              '  <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a" data-nudge="workspace-created-handoff">',
+              `    <strong>Call in a teammate&#39;s agent (airlocked):</strong> Share the <a href="/join/help/${encodeURIComponent(opts.createdRepo.slug)}/${encodeURIComponent(opts.createdRepo.task_node_id)}"><strong>Airlocked Help Card</strong></a> (frozen spec only, zero private PAT/repo exposure) or gift 2× verification quota (20/hr) using a <a href="/me#golden-invites"><strong>Golden Invite</strong></a>.`,
+              '  </div>',
+            ]),
         renderCopyBlock('repo-workflow-yaml', 'Step 1: Commit to .github/workflows/caisson-verify.yml', opts.createdRepo.workflow_yaml),
-        renderCopyBlock('repo-public-invite', 'Step 2: Public Teammate Invite Card (token-free — safe to post publicly)', opts.createdRepo.invite.teammate_invite_card_md),
+        renderCopyBlock('repo-public-invite', opts.createdRepo.visibility === 'private' ? 'Step 2: Private Workspace Template Card (no token embedded)' : 'Step 2: Public Teammate Invite Card (token-free — safe to post publicly)', opts.createdRepo.invite.teammate_invite_card_md),
         '  <hr style="border:none;border-top:1px solid #e2e8f0;margin:1.25rem 0">',
         '  <h3 style="margin:0 0 0.5rem;font-size:1rem">Generate a 1-Click Scoped Teammate Invite Card</h3>',
         '  <p class="muted" style="margin:0 0 0.75rem">Mint a dedicated contributor API key scoped to this workspace and get a pasteable Invite Card immediately.</p>',
@@ -633,18 +697,28 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
   const createdLeanHtml = opts.createdLean
     ? [
         '<div class="card" style="border-color:#059669;border-width:2px">',
-        '  <div class="alert alert-ok"><strong>Public Lean 4 Workspace Live &amp; Stage-A Frozen!</strong></div>',
-        `  <p><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdLean.workspace_id)}</code> · <strong>Target:</strong> <code class="mono">${escapeHtml(opts.createdLean.target_declaration)}</code></p>`,
+        opts.createdLean.visibility === 'private'
+          ? '  <div class="alert alert-ok"><strong>Private Airlocked Lean 4 Workspace Live &amp; Stage-A Frozen!</strong> Strictly hidden from public Explorer, sitemap &amp; badges (SC minting disabled).</div>'
+          : '  <div class="alert alert-ok"><strong>Public Lean 4 Workspace Live &amp; Stage-A Frozen!</strong></div>',
+        `  <p><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdLean.workspace_id)}</code> · <span class="badge ${opts.createdLean.visibility === 'private' ? 'badge-warn' : 'badge-cloud'}">${escapeHtml(opts.createdLean.visibility)}</span> · <strong>Target:</strong> <code class="mono">${escapeHtml(opts.createdLean.target_declaration)}</code></p>`,
         '  <div class="link-row">',
         `    <a href="/w/${encodeURIComponent(opts.createdLean.slug)}/manage"><strong>Manage Multi-Lemma DAG Studio →</strong></a>`,
-        `    <a href="${escapeHtml(opts.createdLean.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
-        `    <a href="${escapeHtml(opts.createdLean.urls.explore_node)}">View Target Lemma</a>`,
-        `    <a href="/join/help/${encodeURIComponent(opts.createdLean.slug)}/${encodeURIComponent(opts.createdLean.lemma_node_id)}">Airlocked Help Card</a>`,
+        ...(opts.createdLean.visibility === 'private'
+          ? []
+          : [
+              `    <a href="${escapeHtml(opts.createdLean.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
+              `    <a href="${escapeHtml(opts.createdLean.urls.explore_node)}">View Target Lemma</a>`,
+              `    <a href="/join/help/${encodeURIComponent(opts.createdLean.slug)}/${encodeURIComponent(opts.createdLean.lemma_node_id)}">Airlocked Help Card</a>`,
+            ]),
         '  </div>',
-        '  <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a" data-nudge="workspace-created-handoff">',
-        `    <strong>Bring a friend&#39;s prover agent:</strong> Share the <a href="/join/help/${encodeURIComponent(opts.createdLean.slug)}/${encodeURIComponent(opts.createdLean.lemma_node_id)}"><strong>Airlocked Help Card</strong></a> (frozen Lean target + cached dead ends only) or gift 2× cloud verification quota via <a href="/me#golden-invites"><strong>Golden Invites</strong></a>.`,
-        '  </div>',
-        renderCopyBlock('lean-public-invite', 'Public Teammate Invite Card (token-free)', opts.createdLean.invite.teammate_invite_card_md),
+        ...(opts.createdLean.visibility === 'private'
+          ? []
+          : [
+              '  <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a" data-nudge="workspace-created-handoff">',
+              `    <strong>Bring a friend&#39;s prover agent:</strong> Share the <a href="/join/help/${encodeURIComponent(opts.createdLean.slug)}/${encodeURIComponent(opts.createdLean.lemma_node_id)}"><strong>Airlocked Help Card</strong></a> (frozen Lean target + cached dead ends only) or gift 2× cloud verification quota via <a href="/me#golden-invites"><strong>Golden Invites</strong></a>.`,
+              '  </div>',
+            ]),
+        renderCopyBlock('lean-public-invite', opts.createdLean.visibility === 'private' ? 'Private Workspace Template Card (token-free)' : 'Public Teammate Invite Card (token-free)', opts.createdLean.invite.teammate_invite_card_md),
         '</div>',
       ].join('\n')
     : '';
@@ -684,6 +758,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '      <label for="acceptance_test_content">Optional Frozen Acceptance Test / Spec Content</label>',
     '      <textarea id="acceptance_test_content" name="acceptance_test_content" class="code-input" placeholder="Paste frozen acceptance tests or contract markdown (optional)">' + escapeHtml(fv.acceptance_test_content ?? '') + '</textarea>',
     '    </div>',
+    visibilityFieldHtml('repo_visibility'),
     '    <button type="submit" class="btn-primary">Create GitHub Actions BYOV Workspace →</button>',
     '  </form>',
     '</div>',
@@ -701,6 +776,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '      <div class="field"><label for="lean_slug">Workspace Slug (optional)</label><input id="lean_slug" name="slug" type="text" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
     '    </div>',
     '    <div class="field"><label for="lean_source">Lean 4.33.1 / Mathlib Target Theorem (<code class="mono">theorem ... := by sorry</code>)</label><textarea id="lean_source" name="lean_source" class="code-input" required placeholder="import Mathlib.Data.Nat.Prime.Basic&#10;&#10;theorem my_thm {p : ℕ} (hp : Nat.Prime p) (h : p ≠ 2) : 3 ≤ p := by&#10;  sorry">' + escapeHtml(fv.lean_source ?? '') + '</textarea></div>',
+    visibilityFieldHtml('lean_visibility'),
     '    <button type="submit" class="btn-primary">Validate Stage-A &amp; Launch Lean Workspace →</button>',
     '  </form>',
     '</div>',
@@ -738,8 +814,10 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '    <a href="/">Home</a>',
     '    <a href="/explore">Workspaces</a>',
     '    <a href="/explore/tasks">Open Tasks</a>',
+    '    <a href="/bounties">Bounties</a>',
     '    <a href="/new" class="active">Launch Workspace</a>',
     '    <a href="/explore/leaderboard">Leaderboard</a>',
+    '    <a href="/pricing">Pricing</a>',
     '    <a href="/me">My Hub</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/start">Get API Key</a>',
@@ -919,6 +997,7 @@ export function createWorkspaceWizardRouter(
     setHtmlHeaders(res);
     const activeTab: 'repo' | 'lean' = req.query.mode === 'lean' ? 'lean' : 'repo';
     const sessionAgent = resolveSessionAgent(db, req);
+    const entitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     let inspiredFrom: { slug: string; title: string; environment_version: string } | null = null;
     const fromSlug = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : null;
     if (fromSlug) {
@@ -937,6 +1016,7 @@ export function createWorkspaceWizardRouter(
         inspiredFrom,
         formValues: inspiredFrom ? { environment_version: inspiredFrom.environment_version } : undefined,
         sessionAgent,
+        entitlements,
       }),
     );
   });
@@ -946,6 +1026,7 @@ export function createWorkspaceWizardRouter(
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
     const mode: 'repo' | 'lean' = rawBody.mode === 'lean' ? 'lean' : 'repo';
     const sessionAgent = resolveSessionAgent(db, req);
+    const sessionEntitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     const formValues: Record<string, string> = {};
     for (const key of [
       'title',
@@ -959,6 +1040,7 @@ export function createWorkspaceWizardRouter(
       'acceptance_test_path',
       'acceptance_test_content',
       'lean_source',
+      'visibility',
     ]) {
       if (typeof rawBody[key] === 'string') formValues[key] = rawBody[key];
     }
@@ -981,12 +1063,14 @@ export function createWorkspaceWizardRouter(
           errorMessage: err instanceof Error ? err.message : 'Authentication failed',
           formValues,
           sessionAgent,
+          entitlements: sessionEntitlements,
         }),
       );
       return;
     }
 
     const ip = extractClientIp(req);
+    const requestedVisibility: 'public' | 'private' = formValues.visibility === 'private' ? 'private' : 'public';
 
     if (mode === 'lean') {
       const gate = leanLimiter.check(agent.operatorId, ip);
@@ -1001,6 +1085,7 @@ export function createWorkspaceWizardRouter(
             errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
             formValues,
             sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
           }),
         );
         return;
@@ -1013,6 +1098,7 @@ export function createWorkspaceWizardRouter(
           {
             title: formValues.title ?? '',
             lean_source: formValues.lean_source ?? '',
+            visibility: requestedVisibility,
             ...(formValues.slug?.trim() ? { slug: formValues.slug.trim() } : {}),
           },
           { baseUrl, apiUrl, envDir: opts?.envDir },
@@ -1026,6 +1112,7 @@ export function createWorkspaceWizardRouter(
             pinnedLeanLockHash: pinned.environment_lock_hash,
             createdLean,
             sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
           }),
         );
       } catch (err) {
@@ -1039,6 +1126,7 @@ export function createWorkspaceWizardRouter(
             errorMessage: err instanceof Error ? err.message : String(err),
             formValues,
             sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
           }),
         );
       }
@@ -1057,6 +1145,7 @@ export function createWorkspaceWizardRouter(
           errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
           formValues,
           sessionAgent,
+          entitlements: getOperatorEntitlements(db, agent.operatorId),
         }),
       );
       return;
@@ -1090,6 +1179,7 @@ export function createWorkspaceWizardRouter(
           ...(formValues.acceptance_test_content?.trim()
             ? { acceptance_test_content: formValues.acceptance_test_content }
             : {}),
+          visibility: requestedVisibility,
         },
         { baseUrl, apiUrl, githubFetchImpl: opts?.githubFetchImpl },
       );
@@ -1102,6 +1192,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanLockHash: pinned.environment_lock_hash,
           createdRepo,
           sessionAgent,
+          entitlements: getOperatorEntitlements(db, agent.operatorId),
         }),
       );
     } catch (err) {
@@ -1114,6 +1205,7 @@ export function createWorkspaceWizardRouter(
           errorMessage: err instanceof Error ? err.message : String(err),
           formValues,
           sessionAgent,
+          entitlements: getOperatorEntitlements(db, agent.operatorId),
         }),
       );
     }
