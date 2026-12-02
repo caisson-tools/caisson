@@ -1,4 +1,9 @@
 import { triggerPostMergeSync } from './postMergeSync.js';
+import {
+  isGitHubDispatchWorkspaceConfig,
+  openDraftPrForVerifiedMerge,
+  type DraftPrSyncResult,
+} from './githubSync.js';
 import type Database from 'better-sqlite3';
 import { newId, nowIso, sha256Hex } from '../db/sqlite.js';
 import {
@@ -33,6 +38,9 @@ export function finalizeVerificationRun(params: {
   runId: string;
   result: VerifierResult;
   computeMs: number;
+  webBaseUrl?: string;
+  githubFetchImpl?: typeof globalThis.fetch;
+  skipAutoPr?: boolean;
 }): {
   merged: boolean;
   artifactId: string | null;
@@ -41,6 +49,7 @@ export function finalizeVerificationRun(params: {
   practiceMode?: boolean;
   bountySettlement?: BountySettlementOutcome | null;
   scSettlement?: MintSettlementResult | null;
+  prSyncPromise?: Promise<DraftPrSyncResult | null>;
 } {
   const { db, git, runId, result, computeMs } = params;
   const run = db.prepare('SELECT * FROM verification_runs WHERE id = ?').get(runId) as any;
@@ -481,6 +490,24 @@ export function finalizeVerificationRun(params: {
     });
   }
 
+  // U2-1: Auto-open a GitHub Draft PR on verified pass for github_repository_dispatch workspaces
+  // when verifier_config.auto_pr !== false (strictly fail-soft; never rolls back verified merge).
+  let prSyncPromise: Promise<DraftPrSyncResult | null> | undefined;
+  if (!params.skipAutoPr && isGitHubDispatchWorkspaceConfig(verifierCfg)) {
+    prSyncPromise = openDraftPrForVerifiedMerge({
+      db,
+      git,
+      workspaceId: ws.id,
+      nodeId: node.id,
+      runId: run.id,
+      artifactId: effectiveArtifactId,
+      commitSha: merge.commitSha,
+      files: submissionFiles,
+      webBaseUrl: params.webBaseUrl,
+      fetchImpl: params.githubFetchImpl,
+    }).catch(() => null);
+  }
+
   return {
     merged: true,
     artifactId: effectiveArtifactId,
@@ -488,5 +515,6 @@ export function finalizeVerificationRun(params: {
     finalStatus: 'pass',
     ...(bountySettlement ? { bountySettlement } : {}),
     ...(scSettlement ? { scSettlement } : {}),
+    ...(prSyncPromise ? { prSyncPromise } : {}),
   };
 }

@@ -33,6 +33,10 @@ import { loadPinnedMathlibEnv } from '../packs/mathLean4Env.js';
 import { DEFAULT_PROTECTED_PREFIXES, type BareGitStore } from '../storage/gitStore.js';
 import { SwarmError } from '../types/errors.js';
 import { buildGitHubDispatchUrl } from '../worker/webhook.js';
+import {
+  importGitHubRepoSnapshot,
+  type GitHubSyncResult,
+} from '../worker/githubSync.js';
 import { loadGitHubActionsWorkflowTemplate } from './docsRoutes.js';
 import { escapeHtml } from './explorer/renderers.js';
 import {
@@ -70,6 +74,8 @@ export const CreateRepoWorkspaceInputSchema = z
     acceptance_test_path: z.string().trim().min(1).max(200).optional(),
     acceptance_test_content: z.string().max(65_536).optional(),
     problem_statement_md: z.string().trim().max(32_768).optional(),
+    auto_pr: z.boolean().optional(),
+    import_snapshot: z.boolean().optional(),
     visibility: z.enum(['public', 'private']).optional(),
   })
   .strict();
@@ -108,9 +114,11 @@ export interface CreatedRepoWorkspaceResult {
   spec_node_id: string;
   task_node_id: string;
   workflow_yaml: string;
+  github_sync: GitHubSyncResult | null;
   urls: {
     explore_dag: string;
     explore_node: string;
+    manage_studio: string;
     llms_txt: string;
     repo_tree: string;
     start_teammate: string;
@@ -197,13 +205,13 @@ function normalizeProtectedPaths(rawPaths?: string[]): string[] {
   return Array.from(new Set([...DEFAULT_PROTECTED_PREFIXES, '.github/', ...extras]));
 }
 
-export function createSelfServeRepoWorkspace(
+export async function createSelfServeRepoWorkspace(
   db: Database.Database,
   git: BareGitStore,
   agent: AgentContext,
   rawInput: unknown,
-  opts?: { baseUrl?: string; apiUrl?: string },
-): CreatedRepoWorkspaceResult {
+  opts?: { baseUrl?: string; apiUrl?: string; githubFetchImpl?: typeof globalThis.fetch },
+): Promise<CreatedRepoWorkspaceResult> {
   if (agent.readOnly) {
     throw new SwarmError(
       'UNAUTHORIZED',
@@ -295,12 +303,31 @@ export function createSelfServeRepoWorkspace(
       webhook_secret: input.github_token,
       ...(normalizedRepo ? { github_repo: normalizedRepo } : {}),
       ...(testCommand ? { test_command: testCommand } : {}),
+      auto_pr: input.auto_pr !== false,
       protected_paths: protectedPaths,
       require_precheck: false,
     },
     environment_version: input.environment_version,
     initial_files: initialFiles,
   });
+
+  // U2-1: Fail-soft initial GitHub default-branch snapshot import so zero-clone
+  // `caisson://w/{slug}/files/{+path}` works immediately for agents.
+  let githubSync: GitHubSyncResult | null = null;
+  if (
+    webhookMode === 'github_repository_dispatch' &&
+    normalizedRepo &&
+    input.import_snapshot !== false
+  ) {
+    githubSync = await importGitHubRepoSnapshot({
+      db,
+      git,
+      workspaceId: workspace.workspace_id,
+      githubRepo: normalizedRepo,
+      githubToken: input.github_token,
+      fetchImpl: opts?.githubFetchImpl,
+    });
+  }
 
   // 1. Create frozen SpecAndTests parent node
   const specPath = input.acceptance_test_path?.trim() || 'spec/acceptance_spec.md';
@@ -362,6 +389,7 @@ export function createSelfServeRepoWorkspace(
 
   const exploreDagUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}`;
   const exploreNodeUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}/nodes/${encodeURIComponent(taskNode.node_id)}`;
+  const manageStudioUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/manage`;
   const llmsTxtUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/llms.txt`;
   const repoTreeUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/tree.md`;
   const startTeammateUrl = `${baseUrl}/start?workspace=${encodeURIComponent(workspace.slug)}`;
@@ -406,9 +434,11 @@ export function createSelfServeRepoWorkspace(
     spec_node_id: specNode.node_id,
     task_node_id: taskNode.node_id,
     workflow_yaml: workflowYaml,
+    github_sync: githubSync,
     urls: {
       explore_dag: exploreDagUrl,
       explore_node: exploreNodeUrl,
+      manage_studio: manageStudioUrl,
       llms_txt: llmsTxtUrl,
       repo_tree: repoTreeUrl,
       start_teammate: startTeammateUrl,
@@ -556,15 +586,23 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
       ].join('\n')
     : '';
 
+  const createdRepoSyncNoticeHtml = opts.createdRepo?.github_sync
+    ? opts.createdRepo.github_sync.ok
+      ? `  <div class="alert alert-ok" data-github-sync="ok"><strong>GitHub Repo Snapshot Imported:</strong> ${escapeHtml(opts.createdRepo.github_sync.notice)} Zero-clone MCP reads (<code class="mono">caisson://w/${escapeHtml(opts.createdRepo.slug)}/files/...</code>) are ready immediately.</div>`
+      : `  <div class="alert" style="background:#fffbeb;border:1px solid #fde68a;color:#92400e" data-github-sync="failed"><strong>GitHub Snapshot Import Notice (Fail-Soft):</strong> ${escapeHtml(opts.createdRepo.github_sync.notice)}</div>`
+    : '';
+
   const createdRepoHtml = opts.createdRepo
     ? [
         '<div class="card" style="border-color:#059669;border-width:2px">',
         '  <div class="alert alert-ok"><strong>GitHub Actions BYOV Workspace Created!</strong> Commit the workflow file below to your repo and invite teammates to collaborate airlocked.</div>',
+        createdRepoSyncNoticeHtml,
         `  <p style="margin:0 0 0.45rem"><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdRepo.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdRepo.slug)}</code>) · <strong>Mode:</strong> <span class="badge badge-cloud">${escapeHtml(opts.createdRepo.webhook_mode)}</span></p>`,
         opts.createdRepo.github_repo
           ? `  <p style="margin:0 0 0.45rem"><strong>GitHub Repo:</strong> <code class="mono">${escapeHtml(opts.createdRepo.github_repo)}</code> · <strong>Open Task Node:</strong> <code class="mono">${escapeHtml(opts.createdRepo.task_node_id)}</code></p>`
           : `  <p style="margin:0 0 0.45rem"><strong>Webhook Endpoint:</strong> <code class="mono">${escapeHtml(opts.createdRepo.dispatch_url)}</code> · <strong>Open Task Node:</strong> <code class="mono">${escapeHtml(opts.createdRepo.task_node_id)}</code></p>`,
         '  <div class="link-row">',
+        `    <a href="/w/${encodeURIComponent(opts.createdRepo.slug)}/manage"><strong>Manage DAG &amp; Team Studio →</strong></a>`,
         `    <a href="${escapeHtml(opts.createdRepo.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
         `    <a href="${escapeHtml(opts.createdRepo.urls.explore_node)}">View Task Node</a>`,
         `    <a href="/join/help/${encodeURIComponent(opts.createdRepo.slug)}/${encodeURIComponent(opts.createdRepo.task_node_id)}">Airlocked Help Card</a>`,
@@ -598,6 +636,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
         '  <div class="alert alert-ok"><strong>Public Lean 4 Workspace Live &amp; Stage-A Frozen!</strong></div>',
         `  <p><strong>Workspace:</strong> <code class="mono">${escapeHtml(opts.createdLean.workspace_id)}</code> · <strong>Target:</strong> <code class="mono">${escapeHtml(opts.createdLean.target_declaration)}</code></p>`,
         '  <div class="link-row">',
+        `    <a href="/w/${encodeURIComponent(opts.createdLean.slug)}/manage"><strong>Manage Multi-Lemma DAG Studio →</strong></a>`,
         `    <a href="${escapeHtml(opts.createdLean.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
         `    <a href="${escapeHtml(opts.createdLean.urls.explore_node)}">View Target Lemma</a>`,
         `    <a href="/join/help/${encodeURIComponent(opts.createdLean.slug)}/${encodeURIComponent(opts.createdLean.lemma_node_id)}">Airlocked Help Card</a>`,
@@ -755,6 +794,7 @@ export interface WorkspaceWizardRouterOptions {
   envDir?: string;
   rateLimiter?: WorkspaceWizardRateLimiter;
   leanRateLimiter?: LeanWizardRateLimiter;
+  githubFetchImpl?: typeof globalThis.fetch;
 }
 
 export function createWorkspaceWizardRouter(
@@ -800,7 +840,7 @@ export function createWorkspaceWizardRouter(
     });
   });
 
-  router.post('/v1/onboarding/repo-workspace', (req, res) => {
+  router.post('/v1/onboarding/repo-workspace', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     let agent: AgentContext;
     try {
@@ -830,7 +870,11 @@ export function createWorkspaceWizardRouter(
       for (const k of ['slug', 'test_command', 'acceptance_test_path', 'acceptance_test_content', 'problem_statement_md']) {
         if (typeof body[k] === 'string' && body[k].trim() === '') delete body[k];
       }
-      const created = createSelfServeRepoWorkspace(db, git, agent, body, { baseUrl, apiUrl });
+      const created = await createSelfServeRepoWorkspace(db, git, agent, body, {
+        baseUrl,
+        apiUrl,
+        githubFetchImpl: opts?.githubFetchImpl,
+      });
       repoLimiter.record(agent.operatorId, ip);
       res.status(201).json(created);
     } catch (err) {
@@ -897,7 +941,7 @@ export function createWorkspaceWizardRouter(
     );
   });
 
-  router.post('/new', (req, res) => {
+  router.post('/new', async (req, res) => {
     setHtmlHeaders(res);
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
     const mode: 'repo' | 'lean' = rawBody.mode === 'lean' ? 'lean' : 'repo';
@@ -1024,7 +1068,7 @@ export function createWorkspaceWizardRouter(
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const createdRepo = createSelfServeRepoWorkspace(
+      const createdRepo = await createSelfServeRepoWorkspace(
         db,
         git,
         agent,
@@ -1047,7 +1091,7 @@ export function createWorkspaceWizardRouter(
             ? { acceptance_test_content: formValues.acceptance_test_content }
             : {}),
         },
-        { baseUrl, apiUrl },
+        { baseUrl, apiUrl, githubFetchImpl: opts?.githubFetchImpl },
       );
       repoLimiter.record(agent.operatorId, ip);
       res.status(201).send(

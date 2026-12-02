@@ -717,7 +717,7 @@ function renderMeDashboardHtml(
       : workspaces
           .map(
             (w) => `<tr>
-              <td><a href="/explore/w/${encodeURIComponent(w.slug)}"><strong>${escapeHtml(w.title)}</strong></a><div class="mono muted">${escapeHtml(w.workspace_id)}</div></td>
+              <td><a href="/explore/w/${encodeURIComponent(w.slug)}"><strong>${escapeHtml(w.title)}</strong></a><div class="mono muted">${escapeHtml(w.workspace_id)}${w.role === 'owner' || w.role === 'auditor' ? ` · <a href="/w/${encodeURIComponent(w.slug)}/manage"><strong>Manage Studio →</strong></a>` : ''}</div></td>
               <td><span class="badge ${w.visibility === 'private' ? 'badge-claimed' : 'badge-open'}">${escapeHtml(w.visibility)}</span> <span class="badge badge-category">${escapeHtml(w.role)}</span></td>
               <td>${w.open_nodes} open · ${w.verified_nodes} verified</td>
               <td><strong>${w.my_artifacts_count}</strong></td>

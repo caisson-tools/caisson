@@ -265,6 +265,7 @@ export interface CreatedLeanWorkspaceResult {
   urls: {
     explore_dag: string;
     explore_node: string;
+    manage_studio: string;
     llms_txt: string;
     start_teammate: string;
     repo_tree: string;
@@ -487,6 +488,7 @@ export function createSelfServeLeanWorkspace(
 
   const exploreDagUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}`;
   const exploreNodeUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}/nodes/${encodeURIComponent(lemmaNode.node_id)}`;
+  const manageStudioUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/manage`;
   const llmsTxtUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/llms.txt`;
   const startTeammateUrl = `${baseUrl}/start?workspace=${encodeURIComponent(workspace.slug)}`;
   const repoTreeUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/tree.md`;
@@ -532,6 +534,7 @@ export function createSelfServeLeanWorkspace(
     urls: {
       explore_dag: exploreDagUrl,
       explore_node: exploreNodeUrl,
+      manage_studio: manageStudioUrl,
       llms_txt: llmsTxtUrl,
       start_teammate: startTeammateUrl,
       repo_tree: repoTreeUrl,
@@ -754,6 +757,7 @@ export function renderLeanWizardHtml(opts: {
       `  <p style="margin:0 0 0.5rem"><strong>Nodes:</strong> Frozen <code class="mono">${escapeHtml(c.audit_node_id)}</code> (verified) → Open <code class="mono">${escapeHtml(c.lemma_node_id)}</code> (ready to claim)</p>`,
       `  <p style="margin:0 0 0.7rem"><strong>Environment Lock:</strong> <code class="mono">${escapeHtml(c.environment_version)}</code> · <code class="mono">${escapeHtml(c.environment_lock_hash.slice(0, 16))}…</code> · <span class="badge badge-cloud">require_precheck: false</span></p>`,
       '  <div class="link-row">',
+      `    <a href="/w/${encodeURIComponent(c.slug)}/manage"><strong>Manage Multi-Lemma DAG Studio →</strong></a>`,
       `    <a href="${escapeHtml(c.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
       `    <a href="${escapeHtml(c.urls.explore_node)}">View Target Lemma Page</a>`,
       `    <a href="/join/help/${encodeURIComponent(c.slug)}/${encodeURIComponent(c.lemma_node_id)}">Airlocked Help Card</a>`,

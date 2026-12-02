@@ -680,6 +680,10 @@ export interface ProofReceiptData {
   targetDeclaration?: string | null;
   relayHref?: string | null;
   downstreamNodeTitle?: string | null;
+  patchHref?: string | null;
+  githubPrUrl?: string | null;
+  githubPrNumber?: number | null;
+  githubPrStatus?: string | null;
 }
 
 export function formatDurationLabel(ms: number | null | undefined): string | null {
@@ -735,15 +739,30 @@ export function renderProofReceiptCard(data: ProofReceiptData): string {
         ? `/join/relay/new?artifact=${encodeURIComponent(data.artifactLinkId)}`
         : `/join/relay/new?node=${encodeURIComponent(data.id)}`);
 
+  const safePrUrl =
+    data.githubPrUrl && /^https:\/\/[^\s"'<>]+$/i.test(data.githubPrUrl.trim())
+      ? data.githubPrUrl.trim()
+      : null;
+  const prBadgeHtml = safePrUrl
+    ? `<a class="pill" style="background:#0f172a;color:#f8fafc;border-color:#0f172a" href="${escapeHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer">Draft PR${data.githubPrNumber ? ` #${data.githubPrNumber}` : ''} on GitHub ↗</a>`
+    : '';
+  const patchBtnHtml = data.patchHref
+    ? `<a class="pill" style="background:#ffffff;color:#0f172a;border-color:#94a3b8" href="${escapeHtml(data.patchHref)}" download>Download .patch</a>`
+    : '';
+
   const nudgeHtml = [
     '  <div class="contextual-nudge" data-nudge="proof-receipt-handoff">',
     `    <div><strong>Hand off a Warm Relay:</strong> Share this cached proof${data.downstreamNodeTitle ? ` into <em>${escapeHtml(data.downstreamNodeTitle)}</em>` : ''} so a teammate skips cold start and you earn cross-operator reuse credit.</div>`,
     '    <div class="contextual-nudge-actions">',
+    patchBtnHtml ? `      ${patchBtnHtml}` : '',
+    prBadgeHtml ? `      ${prBadgeHtml}` : '',
     `      <a class="btn-claim" href="${escapeHtml(relayHref)}">Create Warm Relay →</a>`,
     '      <a class="pill" href="/me#golden-invites">Gift 2× Quota (Golden Invite)</a>',
     '    </div>',
     '  </div>',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   return [
     '<section class="receipt-card" aria-label="Kernel-Verified Proof Receipt">',
@@ -753,6 +772,9 @@ export function renderProofReceiptCard(data: ProofReceiptData): string {
     `      ${modeBadge}`,
     `      <span class="badge badge-verified">Verified</span>`,
     `      <span class="badge badge-axioms">${escapeHtml(data.environmentVersion)}</span>`,
+    safePrUrl
+      ? `      <a class="badge badge-specialty" href="${escapeHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">GitHub Draft PR${data.githubPrNumber ? ` #${data.githubPrNumber}` : ''} ↗</a>`
+      : '',
     '    </div>',
     '  </div>',
     '  <div class="receipt-grid">',

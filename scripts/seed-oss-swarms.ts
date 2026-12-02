@@ -668,6 +668,7 @@ export const OSS_SWARM_BLUEPRINTS: ReadonlyArray<OssSwarmBlueprint> = [
       '- **Zero local setup (`require_precheck: false`):** Reuses the pre-warmed Node 22 + TypeScript 5.8 + Vitest cloud sandbox.',
       '- **Contract-first TDD:** Every open `Implementation` node is paired with a frozen `SpecAndTests` Vitest contract.',
       '- **Shared Memory:** Reuse verified helper `art_oss_backlog_helper_tokens` (`src/helpers/tokenUtils.ts`) and read cached dead ends before coding.',
+      '- **Staging PR & `.patch` Workflow (`caisson-tools/caisson`):** Every verified artifact can be downloaded in 1 click at `/explore/artifacts/<artifactId>.patch` (`git am`-ready). Maintainers running with `CAISSON_OSS_BACKLOG_AUTO_PR=1` and GitHub Actions BYOV (`github_repo: caisson-tools/caisson`, `staging_branch: staging-self-assembly`) automatically open Draft PRs (`caisson/<node_id>-<short_sha>`) linking the Caisson Proof Receipt, Attribution Tree, and `derived_from` credits — see `/docs/github-actions.md`.',
       '',
     ].join('\n'),
     indexTs: OSS_BACKLOG_INDEX_TS,
@@ -1063,6 +1064,14 @@ function seedSingleOssSwarm(
     require_precheck: false,
     allow_tmp_exec: true,
     protected_paths: PROTECTED_PATHS,
+    ...(bp.workspaceId === OSS_BACKLOG_WS_ID
+      ? {
+          github_repo: 'caisson-tools/caisson',
+          staging_branch: 'staging-self-assembly',
+          auto_pr: process.env.CAISSON_OSS_BACKLOG_AUTO_PR === '1',
+          staging_workflow_doc: '/docs/github-actions.md',
+        }
+      : {}),
   };
 
   const ownerSignoff = (specHash: string, label: string) =>

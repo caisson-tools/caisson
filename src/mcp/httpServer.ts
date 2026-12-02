@@ -46,6 +46,7 @@ import {
   createWorkspaceWizardRouter,
   type WorkspaceWizardRateLimiter,
 } from '../web/workspaceWizardRoutes.js';
+import { createWorkspaceManageRouter } from '../web/workspaceManageRoutes.js';
 import {
   createOnboardingRouter,
   type OnboardingRateLimiter,
@@ -361,8 +362,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     }
   });
 
-  // Async BYOV Webhook Callback Endpoint (04 §3.3)
-  app.post('/v1/verifications/:runId/callback', (req, res) => {
+  // Async BYOV Webhook Callback Endpoint (04 §3.3, U2-1 Auto Draft PR on verified pass)
+  app.post('/v1/verifications/:runId/callback', async (req, res) => {
     try {
       const auth = req.headers.authorization;
       if (!auth?.startsWith('Bearer ')) {
@@ -386,8 +387,21 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
 
       const result = VerifierResultSchema.parse(req.body);
       const computeMs = Math.max(0, Date.now() - Date.parse(run.created_at));
-      const outcome = finalizeVerificationRun({ db, git, runId: run.id, result, computeMs });
-      res.status(200).json({ run_id: run.id, ...outcome });
+      const { prSyncPromise, ...outcome } = finalizeVerificationRun({
+        db,
+        git,
+        runId: run.id,
+        result,
+        computeMs,
+        webBaseUrl,
+        githubFetchImpl: deps.githubFetchImpl,
+      });
+      const githubPr = prSyncPromise ? await prSyncPromise : null;
+      res.status(200).json({
+        run_id: run.id,
+        ...outcome,
+        ...(githubPr ? { github_pr: githubPr } : {}),
+      });
     } catch (err) {
       res.status(400).json(
         new SwarmError('INVALID_INPUT', err instanceof Error ? err.message : String(err)).toEnvelope(),
@@ -473,6 +487,16 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       envDir: deps.envDir,
       rateLimiter: deps.workspaceWizardRateLimiter,
       leanRateLimiter: deps.leanWizardRateLimiter,
+      githubFetchImpl: deps.githubFetchImpl,
+    }),
+  );
+  // Epic 10 Group 2 (U2-1 & U2-2): Web Multi-Node DAG & Workspace Management Studio (`/w/:slug/manage`)
+  // and owner-only on-demand GitHub HEAD resync (`POST /v1/workspaces/:id/sync-github`)
+  app.use(
+    createWorkspaceManageRouter(db, git, {
+      baseUrl: webBaseUrl,
+      apiUrl,
+      githubFetchImpl: deps.githubFetchImpl,
     }),
   );
   app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));

@@ -288,6 +288,37 @@ export class BareGitStore {
     }));
   }
 
+  /**
+   * Generates a standard `git format-patch` unified diff for a verified commit.
+   * For root commits (no parent), optionally scopes the diff to `filePathIfRoot`.
+   */
+  formatCommitPatch(repoDir: string, commitSha: string, filePathIfRoot?: string): string | null {
+    const sha = commitSha.trim();
+    if (!/^[a-f0-9]{7,40}$/i.test(sha)) {
+      return null;
+    }
+    try {
+      const parentLine = git(repoDir, ['rev-list', '--parents', '-n', '1', sha]);
+      const parts = parentLine.split(/\s+/).filter(Boolean);
+      const hasParent = parts.length > 1;
+      const args = hasParent
+        ? ['format-patch', '-1', '--stdout', sha]
+        : ['format-patch', '-1', '--stdout', '--root', sha];
+      if (!hasParent && filePathIfRoot) {
+        args.push('--', assertSafeRelPath(filePathIfRoot));
+      }
+      const raw = execFileSync('git', ['--git-dir', repoDir, ...args], {
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (!raw || raw.trim().length === 0) return null;
+      return raw.endsWith('\n') ? raw : `${raw}\n`;
+    } catch {
+      return null;
+    }
+  }
+
   private commitOverlay(
     repoDir: string,
     targetRef: string,

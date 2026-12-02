@@ -62,8 +62,8 @@ caisson.tools {
 		reverse_proxy mcp-server:8787
 	}
 
-	# Self-serve onboarding, Personal Hub (/me, /me/*, /logout, /v1/me/* & /v1/auth/*), Warm Relay / Airlocked Help (/join/* & /v1/network/*), unified /new (Lean 4 + GitHub Actions BYOV) wizard, live /docs/*.md, workspace discovery, Stuck-State Markdown, Repo Browser, Web Explorer (incl. /explore/u/* contributor profiles & Atom feeds), and public APIs
-	@dynamic_web path /start /start/* /logout /join /join/* /v1/network /v1/network/* /me /me/* /v1/me /v1/me/* /v1/auth /v1/auth/* /new /new/* /docs /docs/* /v1/onboarding /v1/onboarding/* /w /w/* /artifacts/* /explore /explore/u/* /explore/* /v1/packs /v1/packs/* /v1/bounties /v1/bounties/*
+	# Self-serve onboarding, Personal Hub (/me, /me/*, /logout, /v1/me/* & /v1/auth/*), Warm Relay / Airlocked Help (/join/* & /v1/network/*), unified /new (Lean 4 + GitHub Actions BYOV) wizard, live /docs/*.md, workspace discovery + /w/:slug/manage studio, Stuck-State Markdown, Repo Browser, Web Explorer (incl. /explore/artifacts/*.patch & /explore/u/* contributor profiles), and authenticated /v1/artifacts/*.patch + /v1/workspaces/*/sync-github routes
+	@dynamic_web path /start /start/* /logout /join /join/* /v1/network /v1/network/* /me /me/* /v1/me /v1/me/* /v1/auth /v1/auth/* /new /new/* /docs /docs/* /v1/onboarding /v1/onboarding/* /w /w/* /artifacts/* /v1/artifacts /v1/artifacts/* /v1/workspaces /v1/workspaces/* /explore /explore/u/* /explore/* /v1/packs /v1/packs/* /v1/bounties /v1/bounties/*
 	handle @dynamic_web {
 		reverse_proxy mcp-server:8787 {
 			header_up X-Real-IP {remote_host}

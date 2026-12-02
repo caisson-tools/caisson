@@ -21,7 +21,10 @@ import {
   getOperatorHandleMap,
   resolveOperatorByHandleOrId,
 } from '../../auth/operatorIdentity.js';
+import type { AgentContext } from '../../auth/agentAuth.js';
+import { authenticateWebRequest, resolveSessionAgent } from '../../auth/webSession.js';
 import { getOperatorAccount } from '../../economy/scLedger.js';
+import { SwarmError } from '../../types/errors.js';
 import { getArtifactLineage } from '../../memo/artifactIndex.js';
 import {
   computeOperatorBadges,
@@ -143,6 +146,9 @@ function extractProofReceiptMeta(params: {
   usedAxioms?: string[];
   verifierVersion: string | null;
   targetDeclaration: string | null;
+  githubPrUrl: string | null;
+  githubPrNumber: number | null;
+  githubPrStatus: string | null;
 } {
   const cfg = safeParseJson(params.verifierConfigRaw);
   const vr = safeParseJson(params.verifierResultRaw);
@@ -210,6 +216,22 @@ function extractProofReceiptMeta(params: {
       ? metrics.target_declaration.trim()
       : null;
 
+  const rawPrUrl =
+    typeof metrics.github_pr_url === 'string' && metrics.github_pr_url.trim()
+      ? metrics.github_pr_url.trim()
+      : typeof metrics.pr_url === 'string' && metrics.pr_url.trim()
+        ? metrics.pr_url.trim()
+        : null;
+  const githubPrUrl = rawPrUrl && /^https:\/\/[^\s"'<>]+$/i.test(rawPrUrl) ? rawPrUrl : null;
+  const githubPrNumber =
+    typeof metrics.github_pr_number === 'number' && Number.isFinite(metrics.github_pr_number)
+      ? metrics.github_pr_number
+      : null;
+  const githubPrStatus =
+    typeof metrics.github_pr_status === 'string' && metrics.github_pr_status.trim()
+      ? metrics.github_pr_status.trim()
+      : null;
+
   return {
     isLean,
     zeroLocalLean,
@@ -218,6 +240,9 @@ function extractProofReceiptMeta(params: {
     usedAxioms,
     verifierVersion,
     targetDeclaration,
+    githubPrUrl,
+    githubPrNumber,
+    githubPrStatus,
   };
 }
 
@@ -667,6 +692,7 @@ export function renderWorkspaceDagHtml(
   db: Database.Database,
   slugOrId: string,
   baseUrl = 'https://caisson.tools',
+  opts?: { showManageLink?: boolean },
 ): string | null {
   const payload = buildPublicDagPayload(db, slugOrId);
   if (!payload) return null;
@@ -762,7 +788,10 @@ export function renderWorkspaceDagHtml(
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.55rem">${escapeHtml(ws.id)} · ${escapeHtml(ws.domain_pack_ref ?? 'generic-byov')} · ${escapeHtml(ws.environment_version)} · lock ${escapeHtml(String(ws.environment_lock_hash).slice(0, 12))}…</div>`,
     wsSkillTagsHtml ? `<div style="display:flex;gap:0.35rem;flex-wrap:wrap;margin-bottom:0.8rem">${wsSkillTagsHtml}</div>` : '',
-    `<div style="margin-bottom:1rem;display:flex;gap:1rem;flex-wrap:wrap;font-size:0.9rem">`,
+    `<div style="margin-bottom:1rem;display:flex;gap:1rem;flex-wrap:wrap;font-size:0.9rem;align-items:center">`,
+    opts?.showManageLink
+      ? `  <a class="btn-filter" href="/w/${encodeURIComponent(ws.slug)}/manage">Manage DAG &amp; Team Studio →</a>`
+      : '',
     `  <a href="/explore/tasks?workspace=${encodeURIComponent(ws.slug)}">Open Tasks</a>`,
     `  <a href="/explore/w/${encodeURIComponent(ws.slug)}/leaderboard">Sprint Leaderboard</a>`,
     `  <a href="/w/${encodeURIComponent(ws.slug)}/tree.md">Repo Tree (.md)</a>`,
@@ -955,6 +984,10 @@ export function renderNodeProofViewerHtml(
       targetDeclaration: receiptMeta.targetDeclaration,
       relayHref: receiptRelayHref,
       downstreamNodeTitle: openDownstreamChild?.title ?? null,
+      patchHref: primaryArtifact ? `/explore/artifacts/${encodeURIComponent(primaryArtifact.id)}.patch` : null,
+      githubPrUrl: receiptMeta.githubPrUrl,
+      githubPrNumber: receiptMeta.githubPrNumber,
+      githubPrStatus: receiptMeta.githubPrStatus,
     };
     proofReceiptCardHtml = renderProofReceiptCard(receiptData);
   }
@@ -1239,6 +1272,10 @@ export function renderArtifactAttributionHtml(
         targetDeclaration: receiptMeta.targetDeclaration,
         relayHref: `/join/relay/new?artifact=${encodeURIComponent(art.id)}${openDownstreamForArt ? `&node=${encodeURIComponent(openDownstreamForArt.id)}` : ''}`,
         downstreamNodeTitle: openDownstreamForArt?.title ?? null,
+        patchHref: `/explore/artifacts/${encodeURIComponent(art.id)}.patch`,
+        githubPrUrl: receiptMeta.githubPrUrl,
+        githubPrNumber: receiptMeta.githubPrNumber,
+        githubPrStatus: receiptMeta.githubPrStatus,
       })
     : '';
 
@@ -1272,7 +1309,7 @@ export function renderArtifactAttributionHtml(
     `  <h1 style="margin:0">${escapeHtml(art.title)}</h1>`,
     `  <span class="badge badge-${isDeadEnd ? 'dead_end' : 'verified'}">${escapeHtml(art.artifact_type)}</span>`,
     `</div>`,
-    `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(art.id)} · content_hash: ${escapeHtml(String(art.content_hash).slice(0, 16))}… · <a href="/artifacts/${encodeURIComponent(art.id)}.md">Raw Markdown</a></div>`,
+    `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(art.id)} · content_hash: ${escapeHtml(String(art.content_hash).slice(0, 16))}… · <a href="/artifacts/${encodeURIComponent(art.id)}.md">Raw Markdown</a>${!isDeadEnd ? ` · <a href="/explore/artifacts/${encodeURIComponent(art.id)}.patch" download>Download .patch</a>` : ''}${receiptMeta.githubPrUrl ? ` · <a href="${escapeHtml(receiptMeta.githubPrUrl)}" target="_blank" rel="noopener noreferrer">Draft PR${receiptMeta.githubPrNumber ? ` #${receiptMeta.githubPrNumber}` : ''} ↗</a>` : ''}</div>`,
     proofReceiptCardHtml,
     deadEndNudgeHtml,
     `<div class="stats-row">`,
@@ -2188,6 +2225,92 @@ export function renderContributorProfileHtml(
   });
 }
 
+function parseGitPayloadUri(uri: string): { commitSha: string; filePath?: string } | null {
+  const m = String(uri ?? '').match(/^git:\/\/[^@]+@([a-f0-9]{7,40})(?:\/(.*))?$/i);
+  if (!m?.[1]) return null;
+  const filePath = m[2] && m[2].trim().length > 0 ? m[2].trim() : undefined;
+  return { commitSha: m[1], filePath };
+}
+
+/**
+ * Generates a unified `.patch` export for an artifact with strict privacy airlock:
+ *   - `publicOnly: true` -> returns `null` (404) for any private artifact or private workspace.
+ *   - `publicOnly: false` with `agent` -> allows public artifacts OR private workspace artifacts
+ *     when the caller is the workspace owner or a member (otherwise returns `null` for anti-enumeration 404).
+ */
+export function buildArtifactPatch(
+  db: Database.Database,
+  git: BareGitStore,
+  artifactId: string,
+  opts: { publicOnly: boolean; agent?: AgentContext },
+): { patch: string; filename: string; visibility: 'public' | 'private' } | null {
+  const row = db
+    .prepare(`
+      SELECT a.id, a.workspace_id, a.visibility AS art_visibility, a.payload_uri,
+             w.slug AS workspace_slug, w.visibility AS ws_visibility,
+             w.owner_operator_id, w.git_repo_uri
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      WHERE a.id = ?
+    `)
+    .get(artifactId) as any;
+
+  if (!row) return null;
+  const isPublic = row.art_visibility === 'public' && row.ws_visibility === 'public';
+
+  if (opts.publicOnly) {
+    if (!isPublic) return null;
+  } else if (!isPublic) {
+    const agent = opts.agent;
+    if (!agent || agent.readOnly) return null;
+    const isOwner = row.owner_operator_id === agent.operatorId;
+    const isMember = Boolean(
+      db
+        .prepare(
+          `SELECT 1 FROM workspace_members wm
+           JOIN agent_identities ag ON ag.id = wm.agent_id
+           WHERE wm.workspace_id = ? AND (wm.agent_id = ? OR (ag.operator_id = ? AND ag.revoked_at IS NULL))
+           LIMIT 1`,
+        )
+        .get(row.workspace_id, agent.agentId, agent.operatorId),
+    );
+    if (!isOwner && !isMember) return null;
+  }
+
+  const parsed = parseGitPayloadUri(row.payload_uri);
+  if (!parsed) return null;
+
+  const patch = git.formatCommitPatch(row.git_repo_uri, parsed.commitSha, parsed.filePath);
+  if (!patch) return null;
+
+  const safeName = String(row.id).replace(/[^a-zA-Z0-9._-]/g, '_');
+  return {
+    patch,
+    filename: `${safeName}.patch`,
+    visibility: isPublic ? 'public' : 'private',
+  };
+}
+
+function isSignedInWorkspaceManager(
+  db: Database.Database,
+  slugOrId: string,
+  req: express.Request,
+): boolean {
+  const session = resolveSessionAgent(db, req);
+  if (!session) return false;
+  const ws = db
+    .prepare('SELECT id, owner_operator_id FROM workspaces WHERE slug = ? OR id = ?')
+    .get(slugOrId, slugOrId) as { id: string; owner_operator_id: string } | undefined;
+  if (!ws) return false;
+  if (ws.owner_operator_id === session.operatorId) return true;
+  const member = db
+    .prepare(
+      `SELECT role FROM workspace_members WHERE workspace_id = ? AND agent_id = ?`,
+    )
+    .get(ws.id, session.agentId) as { role: string } | undefined;
+  return member?.role === 'owner' || member?.role === 'auditor';
+}
+
 export function createExplorerRouter(
   db: Database.Database,
   git: BareGitStore,
@@ -2239,7 +2362,18 @@ export function createExplorerRouter(
   });
 
   router.get('/explore/w/:slug', (req, res) => {
-    sendExplorerHtml(req, res, renderWorkspaceDagHtml(db, req.params.slug, baseUrl), 5);
+    const showManageLink = isSignedInWorkspaceManager(db, req.params.slug, req);
+    const html = renderWorkspaceDagHtml(db, req.params.slug, baseUrl, { showManageLink });
+    if (showManageLink && html !== null) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Vary', 'Cookie');
+      res.setHeader('Content-Security-Policy', EXPLORER_CSP);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(html);
+      return;
+    }
+    sendExplorerHtml(req, res, html, 5);
   });
 
   router.get('/explore/w/:slug/nodes/:nodeId', (req, res) => {
@@ -2250,6 +2384,55 @@ export function createExplorerRouter(
       60,
       EXPLORER_RECEIPT_CSP,
     );
+  });
+
+  // U2-1: Public-only privacy-airlocked 1-click `.patch` export (strict 404 on private artifacts)
+  router.get('/explore/artifacts/:artifactId.patch', (req, res) => {
+    const exported = buildArtifactPatch(db, git, req.params.artifactId, { publicOnly: true });
+    if (!exported) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+      return;
+    }
+    const etag = `"${crypto.createHash('sha256').update(exported.patch, 'utf8').digest('hex').slice(0, 16)}"`;
+    res.setHeader('Content-Type', 'text/x-patch; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('ETag', etag);
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.status(200).send(exported.patch);
+  });
+
+  // U2-1: Authenticated `.patch` export supporting authorized private workspaces (Bearer or session cookie)
+  router.get('/v1/artifacts/:artifactId.patch', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    let agent: AgentContext;
+    try {
+      const auth = authenticateWebRequest(db, req, {
+        baseUrl,
+        requireCsrfOnCookie: false,
+        missingAuthMessage: 'Authentication required. Pass Authorization: Bearer <token> or sign in at /me.',
+      });
+      agent = auth.agent;
+    } catch (err) {
+      const swErr = err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', 'Authentication required');
+      res.status(401).json(swErr.toEnvelope());
+      return;
+    }
+
+    const exported = buildArtifactPatch(db, git, req.params.artifactId, { publicOnly: false, agent });
+    if (!exported) {
+      res.status(404).json(new SwarmError('NOT_FOUND', 'Artifact patch not found').toEnvelope());
+      return;
+    }
+    res.setHeader('Content-Type', 'text/x-patch; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).send(exported.patch);
   });
 
   router.get('/explore/artifacts/:artifactId', (req, res) => {

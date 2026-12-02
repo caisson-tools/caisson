@@ -121,7 +121,17 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
           const retry = await queue.maybeRequeueTransientError(run, outcome.result, deps.now);
           if (retry.retried) return true;
         }
-        finalizeVerificationRun({ db, git, runId: run.id, result: outcome.result, computeMs: Date.now() - t0 });
+        const fin = finalizeVerificationRun({
+          db,
+          git,
+          runId: run.id,
+          result: outcome.result,
+          computeMs: Date.now() - t0,
+          webBaseUrl: process.env.CAISSON_WEB_BASE_URL ?? cfg.publicBaseUrl,
+        });
+        if (fin.prSyncPromise) {
+          await fin.prSyncPromise;
+        }
       }
       return true;
     }
