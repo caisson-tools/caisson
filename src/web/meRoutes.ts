@@ -16,6 +16,16 @@ import {
   type AgentContext,
 } from '../auth/agentAuth.js';
 import {
+  authenticateWebRequest,
+  clearSessionCookie,
+  isCsrfError,
+  renderSignedInStripHtml,
+  resolveSessionAgent,
+  setSessionCookie,
+  verifySameOriginCsrf,
+  type WebSessionAgent,
+} from '../auth/webSession.js';
+import {
   buildGitHubOAuthAuthorizeUrl,
   completeGitHubOAuthCallback,
   ensureOperatorProfile,
@@ -623,13 +633,22 @@ function renderMeSignInHtml(opts: { baseUrl: string; errorMessage?: string }): s
 
 function renderMeDashboardHtml(
   summary: OperatorPersonalSummary,
-  opts?: { notice?: string; newlyMintedKey?: string; errorMessage?: string },
+  opts?: {
+    notice?: string;
+    newlyMintedKey?: string;
+    errorMessage?: string;
+    currentAgentId?: string;
+    hasCookieSession?: boolean;
+  },
 ): string {
   const { profile, keys, workspaces, memoized_artifacts, reused_by, perks, recommended_next_nodes, events, golden_invites, warm_relays } =
     summary;
 
+  const signedInStripHtml = opts?.hasCookieSession
+    ? renderSignedInStripHtml({ handle: profile.handle, atHandle: profile.at_handle })
+    : '';
   const noticeHtml = opts?.notice
-    ? `<div class="card" style="border-color:#10b981;background:#ecfdf5;color:#065f46"><strong>${escapeHtml(opts.notice)}</strong>${opts.newlyMintedKey ? `<div class="mono" style="margin-top:0.45rem;background:#ffffff;padding:0.45rem 0.65rem;border:1px solid #6ee7b7;border-radius:6px">${escapeHtml(opts.newlyMintedKey)}</div>` : ''}</div>`
+    ? `<div class="card" style="border-color:#10b981;background:#ecfdf5;color:#065f46"><strong>${escapeHtml(opts.notice)}</strong>${opts.newlyMintedKey ? `<div class="mono" style="margin-top:0.45rem;background:#ffffff;padding:0.45rem 0.65rem;border:1px solid #6ee7b7;border-radius:6px;word-break:break-all">${escapeHtml(opts.newlyMintedKey)}</div>` : ''}</div>`
     : '';
   const errHtml = opts?.errorMessage
     ? `<div class="card" style="border-color:#fca5a5;background:#fef2f2;color:#991b1b"><strong>Error:</strong> ${escapeHtml(opts.errorMessage)}</div>`
@@ -677,12 +696,17 @@ function renderMeDashboardHtml(
   const keysRowsHtml = keys.items
     .map(
       (k) => `<tr>
-        <td class="mono">${escapeHtml(k.agent_id)}</td>
+        <td class="mono">${escapeHtml(k.agent_id)}${opts?.currentAgentId === k.agent_id ? ' <span class="badge badge-open">this session</span>' : ''}</td>
         <td><strong>${escapeHtml(k.display_name)}</strong>${k.device_label ? ` <span class="muted">(${escapeHtml(k.device_label)})</span>` : ''}</td>
         <td class="mono">${escapeHtml(k.api_key_prefix)}…</td>
         <td><span class="badge badge-category">${escapeHtml(k.rate_limit_tier)}</span></td>
         <td>${k.verified_merge_count} merges · ${k.downstream_reuse_count} reuses</td>
         <td><span class="badge ${k.active ? 'badge-verified' : 'badge-dead_end'}">${k.active ? 'active' : 'revoked'}</span></td>
+        <td>${
+          k.active
+            ? `<form method="POST" action="/me/keys/revoke" style="margin:0"><input type="hidden" name="agent_id" value="${escapeHtml(k.agent_id)}"><button type="submit" style="background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:6px;padding:0.2rem 0.55rem;font-size:0.76rem;font-weight:600;cursor:pointer">Revoke</button></form>`
+            : '<span class="muted" style="font-size:0.78rem">—</span>'
+        }</td>
       </tr>`,
     )
     .join('\n');
@@ -741,6 +765,7 @@ function renderMeDashboardHtml(
           .join('\n')}</ul>`;
 
   const bodyHtml = [
+    signedInStripHtml,
     noticeHtml,
     errHtml,
     `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap">`,
@@ -748,14 +773,15 @@ function renderMeDashboardHtml(
     `    <h1 style="margin:0 0 0.2rem">Personal Hub · ${escapeHtml(profile.at_handle)}</h1>`,
     `    <div class="mono muted" style="font-size:0.82rem">${escapeHtml(profile.operator_id)}${profile.github_login ? ` · GitHub: @${escapeHtml(profile.github_login)}` : ''} · ${keys.active_count} active key${keys.active_count === 1 ? '' : 's'}</div>`,
     `  </div>`,
-    `  <div style="display:flex;gap:0.5rem;flex-wrap:wrap">`,
+    `  <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center">`,
     `    <a class="pill" href="/explore/u/${encodeURIComponent(profile.handle)}">Public Profile (${escapeHtml(profile.at_handle)})</a>`,
     `    <a class="pill" href="/explore/u/${encodeURIComponent(profile.handle)}/feed.xml">Public Atom Feed</a>`,
+    `    <form method="POST" action="/logout" style="margin:0;display:inline"><button type="submit" class="pill" style="cursor:pointer;background:#ffffff">Sign out</button></form>`,
     `  </div>`,
     `</div>`,
     `<div class="stats-row">`,
-    `  <div class="stat-pill"><span class="muted">Swarm Credits</span><strong>${perks.swarm_credits.balance_sc} SC</strong><span class="muted" style="font-size:0.76rem">est. mint: ${perks.swarm_credits.estimated_mint_sc} SC · tau ${perks.swarm_credits.trust_tau}</span></div>`,
-    `  <div class="stat-pill"><span class="muted">Hourly Quota (${escapeHtml(perks.quota.plan_tier)})</span><strong>${perks.quota.remaining_this_hour}/${perks.quota.hourly_limit} left</strong><span class="muted" style="font-size:0.76rem">sc_overflow_compute: ${perks.quota.sc_overflow_compute_enabled ? 'ON' : 'OFF'} (${perks.quota.overflow_runs_available_standard} std burst runs)</span></div>`,
+    `  <div class="stat-pill"><span class="muted">Swarm Credits (Settled)</span><strong>${perks.swarm_credits.balance_sc} SC</strong><span class="muted" style="font-size:0.76rem">est. total: ${perks.swarm_credits.estimated_mint_sc} SC · Trust Ramp (tau): ${perks.swarm_credits.trust_tau}</span></div>`,
+    `  <div class="stat-pill"><span class="muted">Hourly Cloud Quota (${escapeHtml(perks.quota.plan_tier)})</span><strong>${perks.quota.remaining_this_hour}/${perks.quota.hourly_limit} left</strong><span class="muted" style="font-size:0.76rem">Overflow Burst (<code class="mono">sc_overflow_compute</code>): ${perks.quota.sc_overflow_compute_enabled ? 'ON' : 'OFF'} (${perks.quota.overflow_runs_available_standard} extra runs)</span></div>`,
     `  <div class="stat-pill"><span class="muted">My Memoized Artifacts</span><strong>${memoized_artifacts.length}</strong><span class="muted" style="font-size:0.76rem">across ${keys.total_count} linked key${keys.total_count === 1 ? '' : 's'}</span></div>`,
     `  <div class="stat-pill"><span class="muted">Downstream Reuses</span><strong>${reused_by.filter((r) => r.cross_operator).length}</strong><span class="muted" style="font-size:0.76rem">cross-operator citations</span></div>`,
     `  <div class="stat-pill"><span class="muted">Unread Events</span><strong>${events.unread_count}</strong><span class="muted" style="font-size:0.76rem">webhook: ${profile.webhook_configured ? escapeHtml(profile.webhook_format) : 'off'}</span></div>`,
@@ -768,9 +794,15 @@ function renderMeDashboardHtml(
     `  <h2 style="margin-top:0;font-size:1.05rem">Who Reused Your Work (${reused_by.length})</h2>`,
     reusedHtml,
     `</div>`,
-    `<div class="card">`,
-    `  <h2 style="margin-top:0;font-size:1.05rem">Swarm Credit Perks &amp; Badge Progress (${perks.badges.earned.length} earned)</h2>`,
-    `  <p class="muted" style="margin-top:0;font-size:0.86rem">Public verified merges: <strong>${perks.swarm_credits.public_verified_merges}</strong> · ${perks.swarm_credits.merges_until_full_trust > 0 ? `${perks.swarm_credits.merges_until_full_trust} more public merge(s) to unlock full SC trust ramp (tau = 1.0 when bonded)` : 'Full public merge trust threshold met'} · <code class="mono">sc_overflow_compute</code> burns ${perks.quota.overflow_standard_cost_sc}–${perks.quota.overflow_heavy_cost_sc} SC per overflow verification run.</p>`,
+    `<div class="card" id="sc-perks">`,
+    `  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.5rem">`,
+    `    <h2 style="margin:0;font-size:1.05rem">Swarm Credit Perks &amp; Badge Progress (${perks.badges.earned.length} earned)</h2>`,
+    `    <form method="POST" action="/me/overflow" style="margin:0;display:inline">`,
+    `      <input type="hidden" name="enabled" value="${perks.quota.sc_overflow_compute_enabled ? '0' : '1'}">`,
+    `      <button type="submit" class="btn-filter" style="font-size:0.82rem;padding:0.35rem 0.75rem">${perks.quota.sc_overflow_compute_enabled ? 'Disable Overflow Burst (sc_overflow_compute)' : 'Enable Overflow Burst (sc_overflow_compute)'}</button>`,
+    `    </form>`,
+    `  </div>`,
+    `  <p class="muted" style="margin-top:0;font-size:0.86rem"><strong>Trust Ramp (tau = ${perks.swarm_credits.trust_tau}):</strong> New accounts start at 0.1× citation weight and graduate to full 1.0× weight after 3 verified public merges + identity bonding (${perks.swarm_credits.public_verified_merges} public merge${perks.swarm_credits.public_verified_merges === 1 ? '' : 's'} so far${perks.swarm_credits.merges_until_full_trust > 0 ? `; ${perks.swarm_credits.merges_until_full_trust} more needed` : '; merge threshold met'}). <strong>Overflow Cloud Burst (<code class="mono">sc_overflow_compute</code>):</strong> automatically burns ${perks.quota.overflow_standard_cost_sc}–${perks.quota.overflow_heavy_cost_sc} SC per extra cloud run when your hourly quota runs out.</p>`,
     `  <ul>${badgesProgressHtml}</ul>`,
     `</div>`,
     `<div class="card" id="golden-invites">`,
@@ -782,9 +814,52 @@ function renderMeDashboardHtml(
     goldenInvitesHtml,
     warmRelaysHtml,
     `</div>`,
-    `<div class="card">`,
-    `  <h2 style="margin-top:0;font-size:1.05rem">Recent Reuse, Dead-End &amp; Unlock Events (${events.recent.length})</h2>`,
+    `<div class="card" id="events">`,
+    `  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.65rem;flex-wrap:wrap;margin-bottom:0.55rem">`,
+    `    <h2 style="margin:0;font-size:1.05rem">Recent Reuse, Dead-End &amp; Unlock Events (${events.recent.length})</h2>`,
+    events.unread_count > 0
+      ? `    <form method="POST" action="/me/events/read" style="margin:0"><button type="submit" class="btn-filter" style="font-size:0.82rem;padding:0.35rem 0.75rem">Mark All Read (${events.unread_count})</button></form>`
+      : `    <span class="muted" style="font-size:0.82rem">All caught up</span>`,
+    `  </div>`,
     eventsHtml,
+    `</div>`,
+    `<div class="card" id="profile-settings">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Profile &amp; Overflow Settings</h2>`,
+    `  <form method="POST" action="/me/profile">`,
+    `    <input type="hidden" name="sc_overflow_compute_present" value="1">`,
+    `    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.85rem;margin-bottom:0.85rem">`,
+    `      <div><label for="me_handle" style="display:block;font-weight:600;font-size:0.86rem;margin-bottom:0.25rem">Handle (<code class="mono">@handle</code>)</label><input id="me_handle" name="handle" type="text" required minlength="2" maxlength="32" value="${escapeHtml(profile.handle)}" class="search-input" style="width:100%"></div>`,
+    `      <div><label for="me_display_name" style="display:block;font-weight:600;font-size:0.86rem;margin-bottom:0.25rem">Display Name</label><input id="me_display_name" name="display_name" type="text" maxlength="64" value="${escapeHtml(profile.display_name ?? '')}" class="search-input" style="width:100%"></div>`,
+    `    </div>`,
+    `    <div style="margin-bottom:0.85rem">`,
+    `      <label for="me_bio" style="display:block;font-weight:600;font-size:0.86rem;margin-bottom:0.25rem">Short Bio (shown on your public contributor profile)</label>`,
+    `      <textarea id="me_bio" name="bio" rows="2" maxlength="400" class="search-input" style="width:100%;font-family:inherit">${escapeHtml(profile.bio)}</textarea>`,
+    `    </div>`,
+    `    <div style="margin-bottom:0.85rem">`,
+    `      <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.88rem;cursor:pointer">`,
+    `        <input type="checkbox" name="sc_overflow_compute_enabled" value="1"${profile.sc_overflow_compute_enabled ? ' checked' : ''}>`,
+    `        <span><strong>Enable Overflow Cloud Burst (<code class="mono">sc_overflow_compute</code>)</strong> — spend 1–2 SC per extra cloud run when hourly quota is reached</span>`,
+    `      </label>`,
+    `    </div>`,
+    `    <button type="submit" class="btn-filter">Save Profile Settings</button>`,
+    `  </form>`,
+    `</div>`,
+    `<div class="card" id="webhook-settings">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Discord, Slack &amp; HTTP Webhook Notifications</h2>`,
+    `  <p class="muted" style="margin-top:0;font-size:0.85rem">Receive instant notifications when another operator reuses your verified artifact, avoids a dead end you logged, or unlocks a downstream task. Leave the URL blank to disable.</p>`,
+    `  <form method="POST" action="/me/webhook">`,
+    `    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.85rem;margin-bottom:0.85rem">`,
+    `      <div><label for="me_webhook_url" style="display:block;font-weight:600;font-size:0.86rem;margin-bottom:0.25rem">Webhook URL (HTTPS)</label><input id="me_webhook_url" name="webhook_url" type="url" maxlength="512" value="${escapeHtml(profile.webhook_url ?? '')}" placeholder="https://discord.com/api/webhooks/... or https://hooks.slack.com/..." class="search-input" style="width:100%"></div>`,
+    `      <div><label for="me_webhook_format" style="display:block;font-weight:600;font-size:0.86rem;margin-bottom:0.25rem">Payload Format</label><select id="me_webhook_format" name="webhook_format" class="search-input" style="width:100%"><option value="auto"${profile.webhook_format === 'auto' ? ' selected' : ''}>Auto-detect (Discord / Slack / JSON)</option><option value="discord"${profile.webhook_format === 'discord' ? ' selected' : ''}>Discord</option><option value="slack"${profile.webhook_format === 'slack' ? ' selected' : ''}>Slack</option><option value="generic"${profile.webhook_format === 'generic' ? ' selected' : ''}>Generic Signed HTTP JSON</option></select></div>`,
+    `      <div><label for="me_webhook_secret" style="display:block;font-weight:600;font-size:0.86rem;margin-bottom:0.25rem">HMAC Signing Secret (optional)</label><input id="me_webhook_secret" name="webhook_secret" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep existing" class="search-input" style="width:100%"></div>`,
+    `    </div>`,
+    `    <div style="display:flex;gap:0.65rem;flex-wrap:wrap;align-items:center">`,
+    `      <button type="submit" class="btn-filter">Save Webhook</button>`,
+    `    </div>`,
+    `  </form>`,
+    profile.webhook_configured
+      ? `  <form method="POST" action="/me/webhook/test" style="margin-top:0.75rem"><button type="submit" class="pill" style="cursor:pointer;background:#eff6ff;color:#1d4ed8;border-color:#93c5fd">Send Test Webhook Ping →</button></form>`
+      : '',
     `</div>`,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Your Workspaces (${workspaces.length})</h2>`,
@@ -795,10 +870,18 @@ function renderMeDashboardHtml(
     `  <p class="muted" style="margin-top:0;font-size:0.86rem">Pass <code class="mono">scope: "my_memory"</code> (or <code class="mono">author_boost</code>) to <code class="mono">query_cache</code> so your agents automatically reuse these verified helpers and dead ends across machines and projects.</p>`,
     `  <table><thead><tr><th>Artifact</th><th>Workspace</th><th>Type</th><th>Reuses</th><th>Author Key</th></tr></thead><tbody>${artifactsRowsHtml}</tbody></table>`,
     `</div>`,
-    `<div class="card">`,
+    `<div class="card" id="keys">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Linked Agent Keys (${keys.active_count} active / ${keys.total_count} total)</h2>`,
-    `  <p class="muted" style="margin-top:0;font-size:0.86rem">Add another machine without fragmenting your identity: <code class="mono">npx -y caisson-cli connect --link --token &lt;YOUR_TOKEN&gt; --device laptop --apply</code> or <code class="mono">POST /v1/me/keys</code>.</p>`,
-    `  <table><thead><tr><th>Agent ID</th><th>Label</th><th>Prefix</th><th>Tier</th><th>Stats</th><th>Status</th></tr></thead><tbody>${keysRowsHtml}</tbody></table>`,
+    `  <p class="muted" style="margin-top:0;font-size:0.86rem">Mint another device key below without fragmenting your <code class="mono">@handle</code>, Swarm Credit balance, or personal memory — or run <code class="mono">npx -y caisson-cli connect --link --token &lt;YOUR_TOKEN&gt; --device laptop --apply</code>.</p>`,
+    `  <form method="POST" action="/me/keys/link" style="margin-bottom:1rem;padding:0.85rem;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">`,
+    `    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:0.75rem;margin-bottom:0.7rem">`,
+    `      <div><label for="link_device" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Device Label</label><input id="link_device" name="device_label" type="text" maxlength="64" placeholder="e.g. work-laptop" class="search-input" style="width:100%"></div>`,
+    `      <div><label for="link_client" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Client</label><select id="link_client" name="client" class="search-input" style="width:100%"><option value="claude-code">Claude Code</option><option value="cursor">Cursor</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity</option><option value="cloud-sandbox">Cloud Sandbox</option><option value="generic">Generic MCP</option></select></div>`,
+    `      <div><label for="link_name" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Display Name (optional)</label><input id="link_name" name="display_name" type="text" maxlength="64" placeholder="Auto-filled from device" class="search-input" style="width:100%"></div>`,
+    `    </div>`,
+    `    <button type="submit" class="btn-filter">Link New Device Key →</button>`,
+    `  </form>`,
+    `  <table><thead><tr><th>Agent ID</th><th>Label</th><th>Prefix</th><th>Tier</th><th>Stats</th><th>Status</th><th>Action</th></tr></thead><tbody>${keysRowsHtml}</tbody></table>`,
     `</div>`,
   ].join('\n');
 
@@ -869,20 +952,59 @@ export function createMeRouter(
   const router = express.Router();
   const baseUrl = (opts?.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
 
-  // ---------------------------------------------------------------------------
-  // Personal Hub HTML (`GET /me` and `POST /me`)
-  // ---------------------------------------------------------------------------
-  router.get('/me', (req, res) => {
+  const setMeHtmlHeaders = (res: express.Response) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', ME_CSP);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+  };
+
+  // ---------------------------------------------------------------------------
+  // Browser Sign-Out (`POST /logout`) — clears `caisson_session` cookie (U1-1)
+  // ---------------------------------------------------------------------------
+  router.post('/logout', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const existingSession = resolveSessionAgent(db, req);
+    if (existingSession) {
+      const csrf = verifySameOriginCsrf(req, baseUrl);
+      if (!csrf.ok) {
+        res
+          .status(403)
+          .json(
+            new SwarmError(
+              'UNAUTHORIZED',
+              `Cross-site logout blocked: ${csrf.reason ?? 'CSRF verification failed.'}`,
+              false,
+              { csrf: true },
+            ).toEnvelope(),
+          );
+        return;
+      }
+    }
+    clearSessionCookie(res, req);
+    if ((req.headers.accept ?? '').includes('application/json')) {
+      res.status(200).json({ ok: true, signed_out: true });
+      return;
+    }
+    res.redirect(303, '/me');
+  });
+
+  // ---------------------------------------------------------------------------
+  // Personal Hub HTML (`GET /me`, `POST /me`, and interactive `POST /me/*` SSR forms)
+  // ---------------------------------------------------------------------------
+  router.get('/me', (req, res) => {
+    setMeHtmlHeaders(res);
 
     if (req.headers.authorization?.startsWith('Bearer ')) {
       try {
         const agent = authenticateBearerHeader(db, req.headers.authorization);
         const summary = buildOperatorPersonalSummary(db, agent, baseUrl);
-        res.status(200).send(renderMeDashboardHtml(summary));
+        res.status(200).send(
+          renderMeDashboardHtml(summary, {
+            currentAgentId: agent.agentId,
+            hasCookieSession: false,
+          }),
+        );
         return;
       } catch (err) {
         res.status(401).send(
@@ -895,14 +1017,23 @@ export function createMeRouter(
       }
     }
 
+    const sessionAgent: WebSessionAgent | null = resolveSessionAgent(db, req);
+    if (sessionAgent) {
+      const summary = buildOperatorPersonalSummary(db, sessionAgent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          currentAgentId: sessionAgent.agentId,
+          hasCookieSession: true,
+        }),
+      );
+      return;
+    }
+
     res.status(200).send(renderMeSignInHtml({ baseUrl }));
   });
 
   router.post('/me', (req, res) => {
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Security-Policy', ME_CSP);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
+    setMeHtmlHeaders(res);
 
     const rawToken =
       (typeof req.body?.token === 'string' && req.body.token.trim()) ||
@@ -917,13 +1048,334 @@ export function createMeRouter(
 
     try {
       const agent = authenticateApiKey(db, rawToken);
+      setSessionCookie(res, req, { operatorId: agent.operatorId, agentId: agent.agentId });
       const summary = buildOperatorPersonalSummary(db, agent, baseUrl);
-      res.status(200).send(renderMeDashboardHtml(summary));
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          currentAgentId: agent.agentId,
+          hasCookieSession: true,
+        }),
+      );
     } catch (err) {
       res.status(401).send(
         renderMeSignInHtml({
           baseUrl,
           errorMessage: err instanceof Error ? err.message : 'Invalid or revoked API token',
+        }),
+      );
+    }
+  });
+
+  const handleMeFormAuth = (
+    req: express.Request,
+    res: express.Response,
+  ): { agent: AgentContext; hasCookieSession: boolean } | null => {
+    setMeHtmlHeaders(res);
+    try {
+      const auth = authenticateWebRequest(db, req, {
+        baseUrl,
+        missingAuthMessage: 'Please sign in at /me to update your Personal Hub settings.',
+      });
+      return { agent: auth.agent, hasCookieSession: auth.authMethod === 'cookie' };
+    } catch (err) {
+      const status = isCsrfError(err) ? 403 : 401;
+      res.status(status).send(
+        renderMeSignInHtml({
+          baseUrl,
+          errorMessage: err instanceof Error ? err.message : 'Authentication failed',
+        }),
+      );
+      return null;
+    }
+  };
+
+  router.post('/me/profile', async (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const patch: {
+        handle?: string;
+        display_name?: string | null;
+        bio?: string;
+        sc_overflow_compute_enabled?: boolean;
+      } = {};
+      if (typeof body.handle === 'string' && body.handle.trim()) {
+        patch.handle = body.handle.trim();
+      }
+      if (typeof body.display_name === 'string') {
+        patch.display_name = body.display_name.trim() || null;
+      }
+      if (typeof body.bio === 'string') {
+        patch.bio = body.bio;
+      }
+      if (body.sc_overflow_compute_present === '1' || body.sc_overflow_compute_enabled !== undefined) {
+        patch.sc_overflow_compute_enabled =
+          body.sc_overflow_compute_enabled === '1' ||
+          body.sc_overflow_compute_enabled === 'true' ||
+          body.sc_overflow_compute_enabled === 'on' ||
+          body.sc_overflow_compute_enabled === true;
+      }
+      const updated = await updateOperatorProfile(db, auth.agent.operatorId, patch, {
+        allowInsecureWebhook: opts?.allowInsecureWebhook,
+      });
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Profile updated for ${updated.at_handle}.`,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      const status = err instanceof SwarmError && err.code === 'CONFLICT' ? 409 : 400;
+      res.status(status).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/overflow', async (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const enabled = body.enabled === '1' || body.enabled === 'true' || body.enabled === true;
+    try {
+      await updateOperatorProfile(
+        db,
+        auth.agent.operatorId,
+        { sc_overflow_compute_enabled: enabled },
+        { allowInsecureWebhook: opts?.allowInsecureWebhook },
+      );
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Overflow Cloud Burst (sc_overflow_compute) is now ${enabled ? 'ENABLED' : 'DISABLED'}.`,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/webhook', async (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const rawUrl = typeof body.webhook_url === 'string' ? body.webhook_url.trim() : '';
+      const rawFormat =
+        typeof body.webhook_format === 'string' &&
+        ['auto', 'generic', 'discord', 'slack'].includes(body.webhook_format)
+          ? (body.webhook_format as WebhookFormat)
+          : undefined;
+      const rawSecret = typeof body.webhook_secret === 'string' ? body.webhook_secret.trim() : '';
+      const updated = await updateOperatorProfile(
+        db,
+        auth.agent.operatorId,
+        {
+          webhook_url: rawUrl || null,
+          ...(rawFormat ? { webhook_format: rawFormat } : {}),
+          ...(rawSecret ? { webhook_secret: rawSecret } : {}),
+        },
+        { allowInsecureWebhook: opts?.allowInsecureWebhook },
+      );
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: updated.webhook_configured
+            ? `Webhook saved (${updated.webhook_format}).`
+            : 'Webhook notifications disabled.',
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/webhook/test', async (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    try {
+      const profile = ensureOperatorProfile(db, auth.agent.operatorId);
+      if (!profile.webhook_url) {
+        throw new SwarmError('INVALID_INPUT', 'Save an HTTPS webhook URL before sending a test ping.');
+      }
+      const syntheticEvent: OperatorEventRecord = {
+        id: 'oevt_test_ping',
+        operator_id: profile.operator_id,
+        event_type: 'badge_earned',
+        visibility: 'public',
+        workspace_id: null,
+        node_id: null,
+        artifact_id: null,
+        actor_operator_id: null,
+        title: `Webhook test for ${profile.at_handle}`,
+        summary: 'Your Caisson operator webhook is configured and reachable.',
+        payload: { test: true, handle: profile.handle },
+        dedupe_key: null,
+        read_at: null,
+        webhook_delivered_at: null,
+        webhook_last_error: null,
+        created_at: new Date().toISOString(),
+      };
+      const delivery = await dispatchOperatorEventWebhook(db, syntheticEvent, {
+        allowInsecure: opts?.allowInsecureWebhook,
+        baseUrl,
+      });
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      if (delivery.delivered) {
+        res.status(200).send(
+          renderMeDashboardHtml(summary, {
+            notice: `Test webhook delivered (${delivery.format ?? 'generic'}, HTTP ${delivery.status ?? 200}).`,
+            currentAgentId: auth.agent.agentId,
+            hasCookieSession: auth.hasCookieSession,
+          }),
+        );
+      } else {
+        res.status(502).send(
+          renderMeDashboardHtml(summary, {
+            errorMessage: `Webhook delivery failed: ${delivery.error ?? `HTTP ${delivery.status ?? 'error'}`}`,
+            currentAgentId: auth.agent.agentId,
+            hasCookieSession: auth.hasCookieSession,
+          }),
+        );
+      }
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/keys/link', (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const linked = linkAgentKeyToOperator(db, {
+        operatorId: auth.agent.operatorId,
+        authenticatingAgentId: auth.agent.agentId,
+        displayName: typeof body.display_name === 'string' && body.display_name.trim() ? body.display_name.trim() : undefined,
+        client: typeof body.client === 'string' && body.client.trim() ? body.client.trim() : undefined,
+        deviceLabel: typeof body.device_label === 'string' && body.device_label.trim() ? body.device_label.trim() : undefined,
+        inheritMemberships: true,
+      });
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(201).send(
+        renderMeDashboardHtml(summary, {
+          notice: `New linked device key minted (${linked.agent_id}). Copy and store it now — shown once:`,
+          newlyMintedKey: linked.api_key,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/keys/revoke', (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const targetAgentId = typeof body.agent_id === 'string' ? body.agent_id.trim() : '';
+    try {
+      if (!targetAgentId) {
+        throw new SwarmError('INVALID_INPUT', 'Missing agent_id to revoke.');
+      }
+      const revoked = revokeOperatorKey(db, {
+        operatorId: auth.agent.operatorId,
+        targetAgentId,
+      });
+      if (targetAgentId === auth.agent.agentId && auth.hasCookieSession) {
+        clearSessionCookie(res, req);
+        res.status(200).send(
+          renderMeSignInHtml({
+            baseUrl,
+            errorMessage: `Key ${revoked.agent_id} was revoked and your browser session was signed out.`,
+          }),
+        );
+        return;
+      }
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Revoked key ${revoked.agent_id} (${revoked.remaining_active_keys} active key${revoked.remaining_active_keys === 1 ? '' : 's'} remaining).`,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      const status = err instanceof SwarmError && err.code === 'NOT_FOUND' ? 404 : 400;
+      res.status(status).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/events/read', (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const singleId = typeof body.event_id === 'string' && body.event_id.trim() ? [body.event_id.trim()] : undefined;
+    try {
+      const outcome = markOperatorEventsRead(db, auth.agent.operatorId, singleId);
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Marked ${outcome.updated} event${outcome.updated === 1 ? '' : 's'} as read.`,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
         }),
       );
     }
@@ -1123,6 +1575,11 @@ export function createMeRouter(
         sendSwarmError(res, err);
         return;
       }
+    } else {
+      const sessionAgent = resolveSessionAgent(db, req);
+      if (sessionAgent) {
+        linkOperatorId = sessionAgent.operatorId;
+      }
     }
 
     const client = typeof req.query.client === 'string' ? req.query.client : undefined;
@@ -1170,6 +1627,11 @@ export function createMeRouter(
         fetchImpl: opts?.githubFetchImpl,
       });
 
+      setSessionCookie(res, req, {
+        operatorId: outcome.profile.operator_id,
+        agentId: outcome.linked_key.agent_id,
+      });
+
       if ((req.headers.accept ?? '').includes('application/json')) {
         res.status(200).json(outcome);
         return;
@@ -1191,6 +1653,8 @@ export function createMeRouter(
         renderMeDashboardHtml(summary, {
           notice: `Signed in via GitHub (@${outcome.github_user.login}) as ${outcome.profile.at_handle}! Save your shown-once API key:`,
           newlyMintedKey: outcome.linked_key.api_key,
+          currentAgentId: outcome.linked_key.agent_id,
+          hasCookieSession: true,
         }),
       );
     } catch (err) {

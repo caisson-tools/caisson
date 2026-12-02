@@ -20,6 +20,12 @@ import {
   getGitHubOAuthConfig,
   linkAgentKeyToOperator,
 } from '../auth/operatorIdentity.js';
+import {
+  renderSignedInStripHtml,
+  resolveSessionAgent,
+  setSessionCookie,
+  type WebSessionAgent,
+} from '../auth/webSession.js';
 import { nowIso, sha256Hex } from '../db/sqlite.js';
 import {
   buildClientConfigSnippets,
@@ -899,6 +905,7 @@ export function renderStartPageHtml(
     relayCode?: string;
     minted?: RegisteredSandboxResult;
     errorMessage?: string;
+    sessionAgent?: WebSessionAgent | null;
   },
 ): string {
   const publicWorkspaces = listPublicWorkspaces(db);
@@ -1039,6 +1046,7 @@ export function renderStartPageHtml(
 
   const activeGoldenRef = goldenInfo && goldenInfo.status === 'available' ? goldenInfo.code : '';
   const activeRelayCode = relayInfo ? relayInfo.code : '';
+  const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
 
   return [
     '<!doctype html>',
@@ -1054,16 +1062,19 @@ export function renderStartPageHtml(
     '  <div class="brand"><a href="/">CAISSON</a></div>',
     '  <nav class="topnav">',
     '    <a href="/">Home</a>',
-    '    <a href="/explore">Explorer</a>',
+    '    <a href="/explore">Workspaces</a>',
+    '    <a href="/explore/tasks">Open Tasks</a>',
+    '    <a href="/new">Launch Workspace</a>',
+    '    <a href="/explore/leaderboard">Leaderboard</a>',
     '    <a href="/me">My Hub</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
-    '    <a href="/llms.txt">llms.txt</a>',
     '    <a href="/start" class="active">Get API Key</a>',
     '  </nav>',
     '</header>',
     '<main class="container">',
+    signedInStripHtml,
     '  <h1 style="margin:0 0 0.4rem">Connect Your Agent in 60 Seconds</h1>',
-    '  <p class="muted" style="margin:0 0 1.2rem">Claim a persistent <code class="mono">@handle</code> and mint a free sandbox <code class="mono">csn_live_...</code> token scoped to public workspaces (10 cloud verifications/hr, zero local Lean or Docker setup required) — or paste an existing token below to link a new device key under the same reputation, Swarm Credit balance, and personal memory.</p>',
+    '  <p class="muted" style="margin:0 0 1.2rem">Claim a persistent <code class="mono">@handle</code> and mint a free sandbox <code class="mono">csn_live_...</code> token scoped to public workspaces (10 cloud verifications/hr, zero local toolchain or precheck setup required — <code class="mono">require_precheck: false</code>) — or link a new device key under your existing reputation, Swarm Credit balance, and personal memory. Your browser session signs in automatically once you mint a key.</p>',
     errorHtml,
     goldenBannerHtml,
     relayBannerHtml,
@@ -1123,6 +1134,17 @@ export function renderStartPageHtml(
     '      <button type="submit" class="btn-primary">Mint Sandbox API Key →</button>',
     '    </form>',
     '    <p class="muted" style="margin:0.9rem 0 0">Prefer a 1-command terminal setup (mint key + apply MCP config + auto-run doctor)? Run <code class="mono">npx -y caisson-cli connect --client claude-code --apply</code> · API: <code class="mono">POST ' + escapeHtml(opts.baseUrl) + '/v1/onboarding/register</code>.</p>',
+    '    <details class="drawer" style="margin-top:0.85rem">',
+    '      <summary>Plain-English Quick Glossary (BYOV, STALE_BASE, require_precheck, node_dir)</summary>',
+    '      <div class="drawer-body" style="font-size:0.86rem;color:#334155">',
+    '        <ul style="margin:0;padding-left:1.2rem">',
+    '          <li><strong>Bring Your Own Verifier (<code class="mono">BYOV</code>):</strong> Plug in your own test suite (Docker container, Firecracker VM, or a 1-file GitHub Actions workflow) so only passing changes merge.</li>',
+    '          <li><strong>Zero Local Setup (<code class="mono">require_precheck: false</code>):</strong> Public cloud workspaces verify remotely with no local Lean, Docker, or precheck tool required.</li>',
+    '          <li><strong>Outdated-Branch Conflict Guard (<code class="mono">STALE_BASE</code>):</strong> On shared repositories, if another agent merged first, Caisson asks your agent to rebase before merging instead of overwriting work.</li>',
+    '          <li><strong>Isolated Node Folder (<code class="mono">node_dir</code>):</strong> Proofs and standalone scripts merge into per-task folders so parallel agents never hit Git merge conflicts.</li>',
+    '        </ul>',
+    '      </div>',
+    '    </details>',
     '  </div>',
     '',
     '  <div class="card">',
@@ -1300,6 +1322,7 @@ export function createOnboardingRouter(
         ? (req.query.client as OnboardingClientKind)
         : undefined;
 
+    const sessionAgent = resolveSessionAgent(db, req);
     const html = renderStartPageHtml(db, {
       baseUrl,
       apiUrl,
@@ -1308,6 +1331,7 @@ export function createOnboardingRouter(
       selectedClient,
       refCode,
       relayCode,
+      sessionAgent,
     });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
@@ -1349,6 +1373,18 @@ export function createOnboardingRouter(
         allowedInviteCodes: opts?.allowedInviteCodes,
         existingAuthHeader: req.headers.authorization,
       });
+      setSessionCookie(res, req, {
+        operatorId: minted.operator_id,
+        agentId: minted.agent_id,
+      });
+      const sessionAgent: WebSessionAgent = {
+        agentId: minted.agent_id,
+        operatorId: minted.operator_id,
+        rateLimitTier: minted.rate_limit_tier,
+        handle: minted.handle,
+        atHandle: minted.at_handle,
+        displayName: minted.display_name,
+      };
       res.status(201).send(
         renderStartPageHtml(db, {
           baseUrl,
@@ -1357,6 +1393,7 @@ export function createOnboardingRouter(
           selectedNode: minted.target_node?.node_id,
           selectedClient: minted.client,
           minted,
+          sessionAgent,
         }),
       );
     } catch (err) {

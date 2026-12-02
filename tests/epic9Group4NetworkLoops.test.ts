@@ -492,6 +492,9 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
       expect(startGiftHtml).toContain('20 cloud verifications/hr');
       expect(startGiftHtml).toContain(`name="ref" value="${goldenCode1}"`);
 
+      // Record Alice's auto-settled SC balance from her own public merge BEFORE Bob signs up
+      const aliceBalanceBeforeBob = getOperatorBalance(db, aliceReg.operator_id).balance_sc;
+
       // 6. Friend (@bob-gold) redeems Golden Invite via POST /v1/onboarding/register -> instant standard tier (20/hr)!
       const bobRegRes = await fetch(`${baseUrl}/v1/onboarding/register`, {
         method: 'POST',
@@ -515,8 +518,8 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
       });
       expect(doubleRedeemRes.status).toBe(409);
 
-      // 8. ANTI-SYBIL CHECK #3: ZERO SC & NO Network Builder badge on bare signup!
-      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(0);
+      // 8. ANTI-SYBIL CHECK #3: ZERO extra SC & NO Network Builder badge on bare signup!
+      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(aliceBalanceBeforeBob);
       const afterSignupSummary = (await (
         await fetch(`${baseUrl}/v1/me/summary`, {
           headers: { Authorization: `Bearer ${aliceReg.api_key}` },
@@ -567,7 +570,7 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
         },
         bobAgent,
       );
-      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(0);
+      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(aliceBalanceBeforeBob);
 
       // 10. Bob lands a REAL verified merge -> Alice earns "Network Builder" badge + 5 SC bonus!
       const bobPass = await submitAndFinalizePass({
@@ -579,7 +582,8 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
         summary: 'Bob real verified merge',
       });
 
-      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(5);
+      const aliceBalanceAfterBobMerge = getOperatorBalance(db, aliceReg.operator_id).balance_sc;
+      expect(aliceBalanceAfterBobMerge).toBe(aliceBalanceBeforeBob + 5);
       expect(verifyLedgerIntegrity(db).ok).toBe(true);
 
       const creditedStatus = (await (
@@ -623,8 +627,8 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
         content: 'export const priv = 1;\n',
         summary: 'Private merge',
       });
-      // Alice's balance remains strictly 5 SC (no illegal SC minting from private workspace!)
-      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(5);
+      // Alice's balance remains strictly unchanged (no illegal SC minting from private workspace!)
+      expect(getOperatorBalance(db, aliceReg.operator_id).balance_sc).toBe(aliceBalanceAfterBobMerge);
       expect(verifyLedgerIntegrity(db).ok).toBe(true);
     } finally {
       await closeServer(server);
@@ -911,6 +915,10 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
       expect(relayHtml).toContain(`ref=${giftCode}`);
       expect(relayHtml).toContain(step1Pass.artifactId);
 
+      // Record Alice's auto-settled SC balance from Step 1 BEFORE Bob signs up
+      const aliceBalanceBeforeBobE2e = getOperatorBalance(db, aliceDev1.operator_id).balance_sc;
+      expect(aliceBalanceBeforeBobE2e).toBeGreaterThanOrEqual(5);
+
       // 4. Bob signs up redeeming BOTH the Golden Invite (`ref`) and Warm Relay (`relay_code`)
       const bobReg = (await (
         await fetch(`${baseUrl}/v1/onboarding/register`, {
@@ -923,8 +931,8 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
       expect(bobReg.hourly_verification_quota).toBe(20);
       expect(bobReg.configs.task_prompt).toContain(`derived_from=["${step1Pass.artifactId}"]`);
 
-      // Anti-Sybil: Alice still has 0 SC and NO Network Builder badge before Bob merges
-      expect(getOperatorBalance(db, aliceDev1.operator_id).balance_sc).toBe(0);
+      // Anti-Sybil: Alice earns ZERO extra SC and NO Network Builder badge on bare signup before Bob merges
+      expect(getOperatorBalance(db, aliceDev1.operator_id).balance_sc).toBe(aliceBalanceBeforeBobE2e);
 
       // 5. Bob solves Step 2 citing Alice's verified helper in derived_from
       const step2Pass = await submitAndFinalizePass({
@@ -938,11 +946,13 @@ describe('Epic 9 Group 4 — Viral "Grateful Friend" Network Loops (G4-1..G4-4)'
       });
 
       // 6. Full Attribution Check:
-      //    - Alice earned 5 SC Golden Invite referral bonus (with intact double-entry ledger)
+      //    - Alice earned +5 SC Golden Invite referral bonus + downstream reuse SC (with intact double-entry ledger)
       //    - Alice earned "Network Builder" + "Cross-Operator Reused" badges
       //    - Alice earned +15 S(o) external reuse credit + downstream_reuse & badge_earned events
       //    - Bob unlocked his own 5 Golden Invites from his 1st verified merge!
-      expect(getOperatorBalance(db, aliceDev1.operator_id).balance_sc).toBe(5);
+      expect(getOperatorBalance(db, aliceDev1.operator_id).balance_sc).toBeGreaterThanOrEqual(
+        aliceBalanceBeforeBobE2e + 5,
+      );
       expect(verifyLedgerIntegrity(db).ok).toBe(true);
 
       const aliceSummary = (await (

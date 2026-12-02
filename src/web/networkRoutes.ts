@@ -13,7 +13,6 @@ import type Database from 'better-sqlite3';
 import express from 'express';
 import { z } from 'zod';
 import {
-  authenticateApiKey,
   authenticateBearerHeader,
   type AgentContext,
 } from '../auth/agentAuth.js';
@@ -21,6 +20,13 @@ import {
   ensureOperatorProfile,
   getOperatorHandleMap,
 } from '../auth/operatorIdentity.js';
+import {
+  authenticateWebRequest,
+  isCsrfError,
+  renderSignedInStripHtml,
+  resolveSessionAgent,
+  type WebSessionAgent,
+} from '../auth/webSession.js';
 import {
   buildHumanGoAheadPrompt,
   buildWorkspaceTaskPrompt,
@@ -1589,7 +1595,10 @@ function renderCreateWarmRelayPageHtml(opts: {
   workspaceId?: string;
   created?: WarmRelayResolved;
   errorMessage?: string;
+  sessionAgent?: WebSessionAgent | null;
 }): string {
+  const signedIn = Boolean(opts.sessionAgent);
+  const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
   const errHtml = opts.errorMessage
     ? `<div class="card" style="border-color:#fca5a5;background:#fef2f2;color:#991b1b"><strong>Could not create Warm Relay:</strong> ${escapeHtml(opts.errorMessage)}</div>`
     : '';
@@ -1604,17 +1613,19 @@ function renderCreateWarmRelayPageHtml(opts: {
       ].join('\n')
     : '';
 
+  const apiKeyFieldHtml = signedIn
+    ? `<details style="margin-bottom:0.85rem;font-size:0.86rem"><summary style="cursor:pointer;color:#475569;font-weight:600">Using browser session (${escapeHtml(opts.sessionAgent!.atHandle)}) — override with a different API key (optional)</summary><div style="margin-top:0.5rem"><label for="relay_api_key" style="display:block;font-weight:600;margin-bottom:0.3rem">Caisson API Key (optional)</label><input id="relay_api_key" name="api_key" type="password" autocomplete="off" placeholder="Leave blank to use your signed-in session" class="search-input" style="width:100%"></div></details>`
+    : `<div style="margin-bottom:0.85rem"><label for="relay_api_key" style="display:block;font-weight:600;margin-bottom:0.3rem">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/me">sign in</a> or <a href="/start">mint a key</a></label><input id="relay_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..." class="search-input" style="width:100%"></div>`;
+
   const bodyHtml = [
+    signedInStripHtml,
     `<h1 style="margin:0 0 0.3rem">Create a 1-Click Warm Relay Link</h1>`,
     `<p class="muted" style="margin-top:0">Point a friend to a downstream or open node with your verified helper or ruled-out dead end already waiting in cache — so they get a fast win while you earn cross-operator reuse credit.</p>`,
     errHtml,
     createdHtml,
     `<div class="card">`,
     `  <form method="POST" action="/join/relay/new">`,
-    `    <div style="margin-bottom:0.85rem">`,
-    `      <label for="relay_api_key" style="display:block;font-weight:600;margin-bottom:0.3rem">Your Caisson API Key (<code class="mono">csn_live_...</code>)</label>`,
-    `      <input id="relay_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..." class="search-input" style="width:100%">`,
-    `    </div>`,
+    `    ${apiKeyFieldHtml}`,
     `    <div style="margin-bottom:0.85rem">`,
     `      <label for="source_artifact_id" style="display:block;font-weight:600;margin-bottom:0.3rem">Verified Helper or Dead-End Artifact ID (optional if targeting a node directly)</label>`,
     `      <input id="source_artifact_id" name="source_artifact_id" type="text" value="${escapeHtml(opts.sourceArtifactId ?? '')}" placeholder="art_..." class="search-input" style="width:100%">`,
@@ -1732,11 +1743,13 @@ export function createNetworkRouter(
   // --- G4-1: Warm Relay Web Creator & Landing Page ---
 
   router.get('/join/relay/new', (req, res) => {
+    const sessionAgent = resolveSessionAgent(db, req);
     const html = renderCreateWarmRelayPageHtml({
       baseUrl,
       sourceArtifactId: typeof req.query.artifact === 'string' ? req.query.artifact.trim() : undefined,
       targetNodeId: typeof req.query.node === 'string' ? req.query.node.trim() : undefined,
       workspaceId: typeof req.query.workspace === 'string' ? req.query.workspace.trim() : undefined,
+      sessionAgent,
     });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
@@ -1752,6 +1765,7 @@ export function createNetworkRouter(
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const sessionAgent = resolveSessionAgent(db, req);
     const rawKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
     const sourceArtifactId =
       typeof body.source_artifact_id === 'string' && body.source_artifact_id.trim()
@@ -1764,9 +1778,11 @@ export function createNetworkRouter(
     const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined;
 
     try {
-      const agent = rawKey
-        ? authenticateApiKey(db, rawKey)
-        : authenticateBearerHeader(db, req.headers.authorization);
+      const { agent } = authenticateWebRequest(db, req, {
+        bodyToken: rawKey,
+        baseUrl,
+        missingAuthMessage: 'Missing API key. Sign in at /me or paste your Caisson API key.',
+      });
       const created = createWarmRelayLink(
         db,
         git,
@@ -1784,16 +1800,18 @@ export function createNetworkRouter(
           sourceArtifactId,
           targetNodeId,
           created,
+          sessionAgent,
         }),
       );
     } catch (err) {
-      const status = err instanceof SwarmError ? mapSwarmStatus(err) : 400;
+      const status = isCsrfError(err) ? 403 : err instanceof SwarmError ? mapSwarmStatus(err) : 400;
       res.status(status).send(
         renderCreateWarmRelayPageHtml({
           baseUrl,
           sourceArtifactId,
           targetNodeId,
           errorMessage: err instanceof Error ? err.message : String(err),
+          sessionAgent,
         }),
       );
     }

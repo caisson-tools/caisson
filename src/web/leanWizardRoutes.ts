@@ -11,7 +11,14 @@ import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { addNode, createWorkspace } from '../admin/workspaceAdmin.js';
 import { runStageAStaticCheck, type StageAResult } from '../audit/stageA.js';
-import { authenticateApiKey, authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
+import { authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
+import {
+  authenticateWebRequest,
+  isCsrfError,
+  renderSignedInStripHtml,
+  resolveSessionAgent,
+  type WebSessionAgent,
+} from '../auth/webSession.js';
 import {
   buildClientConfigSnippets,
   formatWorkspaceInviteCard,
@@ -716,8 +723,11 @@ export function renderLeanWizardHtml(opts: {
     summary?: string;
     lean_source?: string;
   };
+  sessionAgent?: WebSessionAgent | null;
 }): string {
   const fv = opts.formValues ?? {};
+  const signedIn = Boolean(opts.sessionAgent);
+  const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
   const errorHtml = opts.errorMessage
     ? [
         '<div class="alert alert-err">',
@@ -779,13 +789,17 @@ export function renderLeanWizardHtml(opts: {
     '  <div class="brand"><a href="/">CAISSON</a></div>',
     '  <nav class="topnav">',
     '    <a href="/">Home</a>',
-    '    <a href="/explore">Explorer</a>',
-    '    <a href="/new/lean" class="active">Post Lean Theorem</a>',
+    '    <a href="/explore">Workspaces</a>',
+    '    <a href="/explore/tasks">Open Tasks</a>',
+    '    <a href="/new" class="active">Launch Workspace</a>',
+    '    <a href="/explore/leaderboard">Leaderboard</a>',
+    '    <a href="/me">My Hub</a>',
     '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/start">Get API Key</a>',
     '  </nav>',
     '</header>',
     '<main class="container">',
+    signedInStripHtml,
     '  <h1 style="margin:0 0 0.35rem">Post &amp; Verify Your Own Lean 4 Theorem</h1>',
     '  <p class="muted" style="margin:0 0 0.7rem">Paste any pure-Mathlib Lean 4.33.1 theorem statement. Caisson runs instant Stage-A static purity validation, binds your workspace to the pre-warmed Mathlib cache, freezes the <code class="mono">FormalizationAudit</code> gate, and gives you a live <code class="mono">/explore</code> DAG and shareable Teammate Invite Card.</p>',
     '  <div class="pill-row">',
@@ -802,10 +816,9 @@ export function renderLeanWizardHtml(opts: {
     '      <button type="button" class="btn-secondary" id="load-example-btn">Load Example Theorem</button>',
     '    </div>',
     '    <form method="POST" action="/new/lean">',
-    '      <div class="field">',
-    '        <label for="api_key">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/start">need a free key?</a></label>',
-    '        <input id="api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_... (used only to authenticate this request; never embedded in public invite cards)">',
-    '      </div>',
+    signedIn
+      ? `      <details style="margin-bottom:0.95rem;font-size:0.86rem"><summary style="cursor:pointer;color:#475569;font-weight:600">Using browser session (${escapeHtml(opts.sessionAgent!.atHandle)}) — override with a different API key (optional)</summary><div class="field" style="margin-top:0.55rem;margin-bottom:0"><label for="api_key">Your Caisson API Key (optional)</label><input id="api_key" name="api_key" type="password" autocomplete="off" placeholder="Leave blank to use your signed-in session"></div></details>`
+      : '      <div class="field"><label for="api_key">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/start">need a free key?</a> or <a href="/me">sign in</a></label><input id="api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_... (used only to authenticate this request; never embedded in public invite cards)"></div>',
     '      <div class="form-grid">',
     '        <div class="field">',
     '          <label for="title">Theorem / Problem Title</label>',
@@ -982,8 +995,9 @@ export function createLeanWizardRouter(
     }
   });
 
-  router.get('/new/lean', (_req, res) => {
-    const html = renderLeanWizardHtml({ baseUrl, pinned });
+  router.get('/new/lean', (req, res) => {
+    const sessionAgent = resolveSessionAgent(db, req);
+    const html = renderLeanWizardHtml({ baseUrl, pinned, sessionAgent });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', WIZARD_CSP);
@@ -998,6 +1012,7 @@ export function createLeanWizardRouter(
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+    const sessionAgent = resolveSessionAgent(db, req);
     const formValues = {
       title: typeof rawBody.title === 'string' ? rawBody.title : '',
       slug: typeof rawBody.slug === 'string' ? rawBody.slug : '',
@@ -1008,21 +1023,21 @@ export function createLeanWizardRouter(
 
     let agent: AgentContext;
     try {
-      if (req.headers.authorization?.startsWith('Bearer ')) {
-        agent = authenticateBearerHeader(db, req.headers.authorization);
-      } else if (typeof rawBody.api_key === 'string' && rawBody.api_key.trim()) {
-        agent = authenticateApiKey(db, rawBody.api_key.trim());
-      } else {
-        throw new SwarmError('UNAUTHORIZED', 'Missing API key. Mint a free sandbox token at /start first.');
-      }
+      const auth = authenticateWebRequest(db, req, {
+        bodyToken: typeof rawBody.api_key === 'string' ? rawBody.api_key : undefined,
+        baseUrl,
+        missingAuthMessage: 'Missing API key. Sign in at /me or mint a free sandbox token at /start first.',
+      });
+      agent = auth.agent;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Authentication failed';
-      res.status(401).send(
+      res.status(isCsrfError(err) ? 403 : 401).send(
         renderLeanWizardHtml({
           baseUrl,
           pinned,
           errorMessage: msg,
           formValues,
+          sessionAgent,
         }),
       );
       return;
@@ -1038,6 +1053,7 @@ export function createLeanWizardRouter(
           pinned,
           errorMessage: `Rate limit exceeded (${gate.reason}). Please retry in ${gate.retryAfterSeconds} seconds.`,
           formValues,
+          sessionAgent,
         }),
       );
       return;
@@ -1064,6 +1080,7 @@ export function createLeanWizardRouter(
           baseUrl,
           pinned,
           created,
+          sessionAgent,
         }),
       );
     } catch (err) {
@@ -1079,6 +1096,7 @@ export function createLeanWizardRouter(
           errorMessage: err instanceof Error ? err.message : String(err),
           validationErrors,
           formValues,
+          sessionAgent,
         }),
       );
     }

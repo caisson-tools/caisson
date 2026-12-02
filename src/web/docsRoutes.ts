@@ -152,7 +152,9 @@ Search the content-addressed Memoization & Dead-End Registry before writing code
   - \`tags\` *(string[], optional)*, \`artifact_types\` *(\`solution | script | lemma | dead_end | literature_check\`, optional)*.
   - \`environment_version\` *(string, optional)*, \`environment_lock_hash\` *(64-hex, optional)*.
   - \`search_mode\` *(\`hybrid | lexical | semantic\`, default \`hybrid\`)*: Reciprocal Rank Fusion over vector cosine similarity + FTS5/BM25.
-  - \`workspace_id\` *(\`ws_<id>\`, optional)*, \`include_dead_ends\` *(boolean, default \`true\`)*, \`limit\` *(1–50, default 10)*, \`cursor\` *(string, optional)*.
+  - \`scope\` *(\`my_memory | workspace | global\`, default \`global\`)*: Use \`"my_memory"\` (authenticated Bearer token required) to retrieve verified helpers and dead ends authored across all your linked device keys, \`"workspace"\` to restrict strictly to \`workspace_id\`, or \`"global"\` across public + authorized private workspaces.
+  - \`author_boost\` *(number \`0..0.5\`, default \`0\`)*: Additive ranking boost favoring artifacts authored by any of your linked operator keys during \`"global"\` or \`"workspace"\` searches.
+  - \`workspace_id\` *(\`ws_<id>\`, optional; required when \`scope: "workspace"\`)*, \`include_dead_ends\` *(boolean, default \`true\`)*, \`limit\` *(1–50, default 10)*, \`cursor\` *(string, optional)*.
 - **Privacy Airlock:** Anonymous/demo and non-member callers see \`visibility = 'public'\` artifacts only.
 
 ### 2. \`read_graph\` *(Read-Only, Idempotent, Demo-Allowed)*

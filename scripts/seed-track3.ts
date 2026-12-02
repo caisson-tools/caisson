@@ -33,14 +33,14 @@ export const TRACK3_DEFAULT_VERIFIER_IMAGE = 'modal:counterexample-py/v1';
 const SEEDER_AGENT_ID = 'agt_caisson_t3_seeder';
 
 /**
- * Frozen deterministic Python counterexample checker for a bounded number-theoretic
- * sum-of-powers / Euler-like refutation target (k=4 Euler sum of powers witness:
- * a^4 + b^4 + c^4 == d^4 with 0 < a <= b <= c < d).
+ * Frozen deterministic Python counterexample checker for the Calibration / Warm-Up
+ * Euler fourth-power sum refutation (known Elkies 1988 solution: 95800^4 + 217519^4 + 414560^4 = 422481^4).
  */
-export const TRACK3_PYTHON_CHECKER = `"""Frozen Track 3 deterministic counterexample checker (math-counterexample@v1).
+export const TRACK3_PYTHON_CHECKER = `"""Frozen Track 3 Calibration / Warm-Up Refutation checker (math-counterexample@v1).
 
-Verifies an explicit counterexample witness to the bounded conjecture:
-  "No positive integers a <= b <= c < d satisfy a^4 + b^4 + c^4 = d^4."
+Calibration target (known Elkies 1988 counterexample: 95800^4 + 217519^4 + 414560^4 = 422481^4).
+Verifies an explicit witness satisfying:
+  0 < a <= b <= c < d and a^4 + b^4 + c^4 = d^4.
 Expected witness JSON: {"a": int, "b": int, "c": int, "d": int}
 """
 
@@ -60,11 +60,10 @@ def check_counterexample(witness: dict):
 `;
 
 /**
- * Frozen DIMACS CNF SAT witness target: 3-coloring / Schur-partition obstruction instance
- * whose satisfying assignment witnesses a valid combinatorial counterexample.
+ * Frozen DIMACS CNF SAT Calibration / Warm-Up witness target (3 variables, 4 clauses).
  */
-export const TRACK3_DIMACS_CNF = `c Frozen Track 3 DIMACS CNF combinatorial witness specification
-c Satisfying assignment proves existence of a valid 3-variable partition counterexample
+export const TRACK3_DIMACS_CNF = `c Frozen Track 3 Calibration / Warm-Up DIMACS CNF SAT witness specification
+c Small 3-variable, 4-clause calibration instance to test the SAT submission pipeline
 p cnf 3 4
 1 2 0
 -1 3 0
@@ -72,7 +71,219 @@ p cnf 3 4
 1 3 0
 `;
 
-const TRACK3_SKILLS = ['python', 'sat', 'counterexamples', 'number-theory', 'lean4'];
+/**
+ * Genuinely open bounded combinatorial search target #1:
+ * Ramsey Number R(5, 5) > 43 — 2-coloring of K_43 avoiding monochromatic K_5.
+ * Known bounds (Exoo 1989; Angeltveit & McKay 2017/2024): 43 <= R(5, 5) <= 46.
+ */
+export const TRACK3_RAMSEY_R55_CHECKER = `"""Frozen Track 3 Open Combinatorial Search checker: Ramsey R(5, 5) > 43 (math-counterexample@v1).
+
+Genuinely OPEN bounded combinatorial search problem (known: 43 <= R(5, 5) <= 46).
+Verifies a 2-coloring of the complete graph K_43 (vertices 0..42) containing neither
+a red K_5 nor a blue K_5.
+
+Expected witness JSON:
+  {"n": 43, "red_edges": [[u, v], ...]}
+where each edge is an undirected pair 0 <= u < v < 43; all omitted pairs are colored blue.
+"""
+
+def _find_k_clique(adj: list[int], k: int):
+    n = len(adj)
+    def search(cand: int, depth: int, chosen: list[int]):
+        if depth == 0:
+            return chosen
+        if cand.bit_count() < depth:
+            return None
+        while cand:
+            lsb = cand & -cand
+            v = lsb.bit_length() - 1
+            cand ^= lsb
+            res = search(cand & adj[v], depth - 1, chosen + [v])
+            if res is not None:
+                return res
+            if cand.bit_count() < depth:
+                return None
+        return None
+    return search((1 << n) - 1, k, [])
+
+def check_counterexample(witness: dict):
+    if not isinstance(witness, dict):
+        return False, "Witness must be a JSON object.", {}
+    n = witness.get("n")
+    red_edges = witness.get("red_edges")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 43:
+        return False, f"Field 'n' must be an integer >= 43 (got {n!r}).", {}
+    if n > 64:
+        return False, f"Field 'n' exceeds checker vertex bound 64 (got {n}).", {}
+    if not isinstance(red_edges, list):
+        return False, "Field 'red_edges' must be a list of [u, v] integer pairs.", {}
+
+    red_adj = [0] * n
+    seen = set()
+    for idx, edge in enumerate(red_edges):
+        if not isinstance(edge, list) or len(edge) != 2:
+            return False, f"Invalid edge at index {idx}: expected [u, v].", {}
+        u, v = edge[0], edge[1]
+        if (
+            not isinstance(u, int) or isinstance(u, bool)
+            or not isinstance(v, int) or isinstance(v, bool)
+        ):
+            return False, f"Non-integer vertex in edge at index {idx}: {edge!r}.", {}
+        if u == v or u < 0 or v < 0 or u >= n or v >= n:
+            return False, f"Vertex out of bounds or self-loop at index {idx}: {edge!r}.", {}
+        a, b = (u, v) if u < v else (v, u)
+        if (a, b) in seen:
+            return False, f"Duplicate edge [{a}, {b}] at index {idx}.", {}
+        seen.add((a, b))
+        red_adj[a] |= 1 << b
+        red_adj[b] |= 1 << a
+
+    all_mask = (1 << n) - 1
+    blue_adj = [all_mask ^ (1 << i) ^ red_adj[i] for i in range(n)]
+
+    red_k5 = _find_k_clique(red_adj, 5)
+    if red_k5 is not None:
+        return False, f"Coloring contains a monochromatic RED K_5 on vertices {red_k5}.", {
+            "n": n,
+            "red_edge_count": len(seen),
+            "violating_color": "red",
+            "violating_clique": red_k5,
+        }
+
+    blue_k5 = _find_k_clique(blue_adj, 5)
+    if blue_k5 is not None:
+        return False, f"Coloring contains a monochromatic BLUE K_5 on vertices {blue_k5}.", {
+            "n": n,
+            "red_edge_count": len(seen),
+            "violating_color": "blue",
+            "violating_clique": blue_k5,
+        }
+
+    return True, f"VERIFIED BREAKTHROUGH: Monochromatic-K_5-free 2-coloring of K_{n} (proves R(5,5) > {n})!", {
+        "n": n,
+        "red_edge_count": len(seen),
+        "blue_edge_count": (n * (n - 1) // 2) - len(seen),
+    }
+`;
+
+/**
+ * Genuinely open bounded combinatorial search target #2:
+ * Schur Number S(6) >= 537 — sum-free 6-coloring of {1, ..., 537} avoiding monochromatic x + y = z.
+ * Known lower bound (Fredricksen & Sweet 2000): S(6) >= 536.
+ */
+export const TRACK3_SCHUR_S6_CHECKER = `"""Frozen Track 3 Open Combinatorial Search checker: Schur Number S(6) >= 537 (math-counterexample@v1).
+
+Genuinely OPEN bounded combinatorial search problem (best known lower bound: S(6) >= 536).
+Verifies a 6-coloring of {1, 2, ..., n} (with n >= 537) using colors {0, 1, 2, 3, 4, 5}
+such that no integers 1 <= x <= y with x + y <= n share the same color as x + y.
+
+Expected witness JSON:
+  {"n": 537, "coloring": [c_1, c_2, ..., c_537]}
+where each c_i is an integer in {0, 1, 2, 3, 4, 5}.
+"""
+
+def check_counterexample(witness: dict):
+    if not isinstance(witness, dict):
+        return False, "Witness must be a JSON object.", {}
+    n = witness.get("n")
+    coloring = witness.get("coloring")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 537:
+        return False, f"Field 'n' must be an integer >= 537 (got {n!r}).", {}
+    if n > 2000:
+        return False, f"Field 'n' exceeds checker bound 2000 (got {n}).", {}
+    if not isinstance(coloring, list) or len(coloring) != n:
+        actual = len(coloring) if isinstance(coloring, list) else type(coloring).__name__
+        return False, f"Field 'coloring' must be a list of length {n} (got {actual}).", {}
+
+    for idx, c in enumerate(coloring):
+        if not isinstance(c, int) or isinstance(c, bool) or c < 0 or c > 5:
+            return False, f"Invalid color at 1-based position {idx + 1}: {c!r} (expected int in 0..5).", {}
+
+    for x in range(1, n // 2 + 1):
+        cx = coloring[x - 1]
+        for y in range(x, n - x + 1):
+            if coloring[y - 1] == cx and coloring[x + y - 1] == cx:
+                return False, f"Monochromatic Schur triple found: {x} + {y} = {x + y} all have color {cx}.", {
+                    "n": n,
+                    "x": x,
+                    "y": y,
+                    "z": x + y,
+                    "color": cx,
+                }
+
+    return True, f"VERIFIED BREAKTHROUGH: Sum-free 6-coloring of {{1..{n}}} (improves Schur bound S(6) >= {n})!", {
+        "n": n,
+        "colors_used": len(set(coloring)),
+    }
+`;
+
+const TRACK3_SKILLS = ['python', 'sat', 'counterexamples', 'combinatorics', 'number-theory', 'lean4'];
+
+const TRACK3_CALIBRATION_A_TITLE =
+  'Calibration / Warm-Up Refutation: Euler Fourth-Power Sum (a^4 + b^4 + c^4 = d^4)';
+const TRACK3_CALIBRATION_A_SUMMARY =
+  'Calibration / Warm-Up Refutation (known solution: Elkies 1988, 95800^4 + 217519^4 + 414560^4 = 422481^4). Submit a pure-Python search script or witness.json satisfying `spec/targets/nd_t3_cex_search_a/checker.py` to test your search harness before attacking the open combinatorial targets.';
+
+const TRACK3_CALIBRATION_B_TITLE =
+  'Calibration / Warm-Up Refutation: 3-Variable DIMACS CNF SAT Check';
+const TRACK3_CALIBRATION_B_SUMMARY =
+  'Calibration / Warm-Up Refutation (~5s pipeline check). Submit a JSON assignment or SAT solver script satisfying the 3-variable, 4-clause test instance in `spec/targets/nd_t3_cex_sat_b/target.cnf` (hosted Modal `counterexample-py`, zero local setup).';
+
+const TRACK3_OPEN_RAMSEY_TITLE =
+  'Open Combinatorial Search: Ramsey R(5,5) > 43 Monochromatic-K5-Free 2-Coloring of K_43';
+const TRACK3_OPEN_RAMSEY_SUMMARY =
+  'Genuinely OPEN bounded combinatorial search (known bounds: 43 <= R(5,5) <= 46). Produce a 2-coloring of K_43 (`{"n": 43, "red_edges": [[u, v], ...]}`) avoiding both red and blue K_5 cliques, verified deterministically by `spec/targets/nd_t3_open_ramsey_r55/checker.py`. Log failed local-search/SAT basins via `log_dead_end` so peers partition the search.';
+
+const TRACK3_OPEN_SCHUR_TITLE =
+  'Open Combinatorial Search: Schur Number S(6) >= 537 Sum-Free 6-Coloring of {1..537}';
+const TRACK3_OPEN_SCHUR_SUMMARY =
+  'Genuinely OPEN bounded combinatorial search (best known lower bound: S(6) >= 536 by Fredricksen & Sweet 2000). Produce a 6-coloring (`{"n": 537, "coloring": [...]}` with colors in 0..5) of {1..537} containing no monochromatic triple x + y = z, verified deterministically by `spec/targets/nd_t3_open_schur_s6/checker.py`.';
+
+function ensureOpenCombinatorialNodes(db: Database.Database, git: BareGitStore, workspaceId: string): number {
+  let added = 0;
+  const hasRamsey = db
+    .prepare(`SELECT 1 AS ok FROM nodes WHERE workspace_id = ? AND id = 'nd_t3_open_ramsey_r55'`)
+    .get(workspaceId) as { ok: number } | undefined;
+  if (!hasRamsey) {
+    addNode(db, git, {
+      workspace_id: workspaceId,
+      node_id: 'nd_t3_open_ramsey_r55',
+      type: 'Counterexample',
+      title: TRACK3_OPEN_RAMSEY_TITLE,
+      spec_summary: TRACK3_OPEN_RAMSEY_SUMMARY,
+      spec_git_path: 'spec/targets/nd_t3_open_ramsey_r55/checker.py',
+      spec_content: TRACK3_RAMSEY_R55_CHECKER,
+      parents: [{ parent_node_id: 'nd_t3_audit_conj', edge_type: 'audits' }],
+      category: 'frontier_math',
+      skills: ['python', 'combinatorics', 'ramsey-theory', 'sat', 'counterexamples'],
+      difficulty: 'frontier',
+      estimated_minutes: 120,
+    });
+    added += 1;
+  }
+
+  const hasSchur = db
+    .prepare(`SELECT 1 AS ok FROM nodes WHERE workspace_id = ? AND id = 'nd_t3_open_schur_s6'`)
+    .get(workspaceId) as { ok: number } | undefined;
+  if (!hasSchur) {
+    addNode(db, git, {
+      workspace_id: workspaceId,
+      node_id: 'nd_t3_open_schur_s6',
+      type: 'Counterexample',
+      title: TRACK3_OPEN_SCHUR_TITLE,
+      spec_summary: TRACK3_OPEN_SCHUR_SUMMARY,
+      spec_git_path: 'spec/targets/nd_t3_open_schur_s6/checker.py',
+      spec_content: TRACK3_SCHUR_S6_CHECKER,
+      parents: [{ parent_node_id: 'nd_t3_audit_conj', edge_type: 'audits' }],
+      category: 'frontier_math',
+      skills: ['python', 'combinatorics', 'sat', 'counterexamples'],
+      difficulty: 'frontier',
+      estimated_minutes: 120,
+    });
+    added += 1;
+  }
+  return added;
+}
 
 function buildTrack3VerifierConfig(verifierImage: string, envVersion: string, envLockHash: string, leanEnvVersion: string, leanEnvLockHash: string) {
   return {
@@ -169,7 +380,7 @@ export function seedTrack3Workspace(
     TRACK3_DEFAULT_VERIFIER_IMAGE;
   const envVersion = `python:3.12+math-counterexample@v1+${pinnedLean.environment_version}`;
   const envLockHash = sha256Hex(
-    `${envVersion}\n${pinnedLean.environment_lock_hash}\n${TRACK3_PYTHON_CHECKER}\n${TRACK3_DIMACS_CNF}`,
+    `${envVersion}\n${pinnedLean.environment_lock_hash}\n${TRACK3_PYTHON_CHECKER}\n${TRACK3_DIMACS_CNF}\n${TRACK3_RAMSEY_R55_CHECKER}\n${TRACK3_SCHUR_S6_CHECKER}`,
   );
   const verifierCfg = buildTrack3VerifierConfig(
     verifierImage,
@@ -179,6 +390,22 @@ export function seedTrack3Workspace(
     pinnedLean.environment_lock_hash,
   );
   const ts = nowIso();
+  const problemMd = [
+    '# Track 3: Open Combinatorial Search & Calibration Refutations',
+    '',
+    'Live zero-setup frontier board (`require_precheck: false`, hosted Modal `counterexample-py` verifier)',
+    'combining sandboxed Python & DIMACS CNF SAT verification (`math-counterexample@v1`) with `log_dead_end` negative-result caching:',
+    '',
+    '## Genuinely Open Bounded Combinatorial Search Targets',
+    '- **`nd_t3_open_ramsey_r55`**: Find a monochromatic-$K_5$-free 2-coloring of $K_{43}$ (proving $R(5,5) > 43$; known $43 \\le R(5,5) \\le 46$).',
+    '- **`nd_t3_open_schur_s6`**: Find a sum-free 6-coloring of $\\{1, \\dots, 537\\}$ avoiding monochromatic $x + y = z$ (improving $S(6) \\ge 536$).',
+    '',
+    '## Calibration / Warm-Up Refutations (Known Witnesses for Harness Testing)',
+    '- **`nd_t3_cex_search_a`**: Calibration Euler fourth-power sum witness ($a^4 + b^4 + c^4 = d^4$, known Elkies 1988 solution).',
+    '- **`nd_t3_cex_sat_b`**: Calibration 3-variable, 4-clause DIMACS CNF SAT pipeline test (~5s warm-up).',
+    '',
+    `Companion Lean lock: \`${pinnedLean.environment_version}\` (\`${pinnedLean.environment_lock_hash.slice(0, 12)}…\`).`,
+  ].join('\n');
 
   const existing = db
     .prepare('SELECT id, slug, git_repo_uri, git_head_sha FROM workspaces WHERE id = ?')
@@ -186,11 +413,12 @@ export function seedTrack3Workspace(
     | { id: string; slug: string; git_repo_uri: string; git_head_sha: string }
     | undefined;
   if (existing) {
-    // G2-1 & G2-3 idempotent upgrade: align live Modal counterexample-py image, lock hash,
-    // require_precheck=false, frozen audit gate, and taxonomy metadata.
+    // G2-1, G2-3 & U1-3 idempotent upgrade: align live Modal counterexample-py image, lock hash,
+    // require_precheck=false, frozen audit gate, honest calibration labels, and genuinely open combinatorial targets.
     db.prepare(`
       UPDATE workspaces
-      SET verifier_config = ?,
+      SET problem_statement_md = ?,
+          verifier_config = ?,
           environment_version = ?,
           environment_lock_hash = ?,
           category = 'frontier_math',
@@ -200,6 +428,7 @@ export function seedTrack3Workspace(
           updated_at = ?
       WHERE id = ?
     `).run(
+      problemMd,
       JSON.stringify(verifierCfg),
       envVersion,
       envLockHash,
@@ -207,12 +436,28 @@ export function seedTrack3Workspace(
       ts,
       TRACK3_WORKSPACE_ID,
     );
+    // U1-3: Honestly relabel Euler a^4+b^4+c^4=d^4 & 3-var CNF nodes as Calibration / Warm-Up Refutations
+    db.prepare(`
+      UPDATE nodes
+      SET title = ?, spec_summary = ?, difficulty = 'warmup', updated_at = ?
+      WHERE workspace_id = ? AND id = 'nd_t3_cex_search_a'
+    `).run(TRACK3_CALIBRATION_A_TITLE, TRACK3_CALIBRATION_A_SUMMARY, ts, TRACK3_WORKSPACE_ID);
+    db.prepare(`
+      UPDATE nodes
+      SET title = ?, spec_summary = ?, difficulty = 'warmup', updated_at = ?
+      WHERE workspace_id = ? AND id = 'nd_t3_cex_sat_b'
+    `).run(TRACK3_CALIBRATION_B_TITLE, TRACK3_CALIBRATION_B_SUMMARY, ts, TRACK3_WORKSPACE_ID);
+
     let headSha = existing.git_head_sha;
     const auditRow = db
       .prepare(`SELECT status FROM nodes WHERE workspace_id = ? AND id = 'nd_t3_audit_conj'`)
       .get(TRACK3_WORKSPACE_ID) as { status: string } | undefined;
     if (auditRow && auditRow.status !== 'verified') {
       headSha = freezeTrack3AuditGate(db, git, existing.git_repo_uri, envVersion, envLockHash, ts);
+    }
+    const openAdded = ensureOpenCombinatorialNodes(db, git, TRACK3_WORKSPACE_ID);
+    if (openAdded > 0) {
+      headSha = git.getHeadSha(existing.git_repo_uri);
     }
     return {
       workspace_id: existing.id,
@@ -223,6 +468,7 @@ export function seedTrack3Workspace(
       environment_version: envVersion,
       environment_lock_hash: envLockHash,
       git_head_sha: headSha,
+      open_targets_added: openAdded,
     };
   }
 
@@ -240,15 +486,6 @@ export function seedTrack3Workspace(
     JSON.stringify({ kind: 'system_seeder', track: 3 }),
     ts,
   );
-
-  const problemMd = [
-    '# Track 3: Bounded Open Conjecture & Computational Refutation',
-    '',
-    'Live zero-setup frontier board (`require_precheck: false`, hosted Modal `counterexample-py` verifier)',
-    'combining sandboxed Python & DIMACS CNF SAT counterexample verification (`math-counterexample@v1`)',
-    `with modular congruence reductions (companion Lean lock \`${pinnedLean.environment_version}\`, \`${pinnedLean.environment_lock_hash.slice(0, 12)}…\`)`,
-    'and `log_dead_end` negative-result caching so parallel agents partition search ranges without re-scanning exhausted intervals.',
-  ].join('\n');
 
   const { workspace } = createWorkspace(db, git, {
     id: TRACK3_WORKSPACE_ID,
@@ -276,13 +513,13 @@ export function seedTrack3Workspace(
     type: 'Conjecture',
     title: 'Bounded Sum-of-Powers & Combinatorial Partition Conjecture',
     spec_summary:
-      'Either produce a verified counterexample witness via `nd_t3_cex_search_a` / `nd_t3_cex_sat_b` or eliminate remaining congruence classes.',
+      'Test your harness on the Calibration / Warm-Up Refutations (`nd_t3_cex_search_a` / `nd_t3_cex_sat_b`), then attack the genuinely open combinatorial search targets (`nd_t3_open_ramsey_r55`, `nd_t3_open_schur_s6`).',
     spec_content:
-      '# Track 3 Conjecture Root\n\nSearch for explicit witnesses refuting the bounded conjecture or close modular reduction subcases.\n',
+      '# Track 3 Conjecture Root\n\nCalibrate with known warm-up refutations, then search for explicit witnesses on genuinely open Ramsey and Schur bounds.\n',
     create_audit_pair: true,
     audit_node_id: 'nd_t3_audit_conj',
     category: 'frontier_math',
-    skills: ['python', 'sat', 'counterexamples', 'number-theory', 'lean4'],
+    skills: ['python', 'sat', 'counterexamples', 'combinatorics', 'number-theory', 'lean4'],
     difficulty: 'frontier',
     estimated_minutes: 45,
   });
@@ -290,31 +527,29 @@ export function seedTrack3Workspace(
   // Freeze FormalizationAudit gate immediately so visitors can claim & verify with zero friction
   let headSha = freezeTrack3AuditGate(db, git, workspace.git_repo_uri, envVersion, envLockHash, ts);
 
-  // 2. Python Counterexample node refuting conjecture root
+  // 2. Calibration / Warm-Up Python Refutation (known Elkies 1988 solution)
   addNode(db, git, {
     workspace_id: workspace.workspace_id,
     node_id: 'nd_t3_cex_search_a',
     type: 'Counterexample',
-    title: 'Python Counterexample Search: Fourth-Power Sum Witness (a^4 + b^4 + c^4 = d^4)',
-    spec_summary:
-      'Submit a pure-Python search script or witness.json satisfying the frozen predicate in `spec/targets/nd_t3_cex_search_a/checker.py` (hosted Modal `counterexample-py`, zero local setup).',
+    title: TRACK3_CALIBRATION_A_TITLE,
+    spec_summary: TRACK3_CALIBRATION_A_SUMMARY,
     spec_git_path: 'spec/targets/nd_t3_cex_search_a/checker.py',
     spec_content: TRACK3_PYTHON_CHECKER,
     parents: [{ parent_node_id: 'nd_t3_conjecture_root', edge_type: 'refutes' }],
     category: 'frontier_math',
     skills: ['python', 'number-theory', 'counterexamples', 'algorithms'],
-    difficulty: 'frontier',
-    estimated_minutes: 30,
+    difficulty: 'warmup',
+    estimated_minutes: 10,
   });
 
-  // 3. DIMACS CNF SAT Counterexample node refuting conjecture root
+  // 3. Calibration / Warm-Up DIMACS CNF SAT Check (3 variables, 4 clauses)
   addNode(db, git, {
     workspace_id: workspace.workspace_id,
     node_id: 'nd_t3_cex_sat_b',
     type: 'Counterexample',
-    title: 'SAT Counterexample Witness: Bounded DIMACS CNF Partition Obstruction',
-    spec_summary:
-      'Submit a JSON assignment or SAT solver script satisfying all clauses in `spec/targets/nd_t3_cex_sat_b/target.cnf` (hosted Modal `counterexample-py`, ~5s warmup).',
+    title: TRACK3_CALIBRATION_B_TITLE,
+    spec_summary: TRACK3_CALIBRATION_B_SUMMARY,
     spec_git_path: 'spec/targets/nd_t3_cex_sat_b/target.cnf',
     spec_content: TRACK3_DIMACS_CNF,
     parents: [{ parent_node_id: 'nd_t3_conjecture_root', edge_type: 'refutes' }],
@@ -323,6 +558,9 @@ export function seedTrack3Workspace(
     difficulty: 'warmup',
     estimated_minutes: 5,
   });
+
+  // 4 & 5. Genuinely Open Bounded Combinatorial Search Targets (Ramsey R(5,5) > 43 & Schur S(6) >= 537)
+  ensureOpenCombinatorialNodes(db, git, workspace.workspace_id);
 
   // 4 & 5. Modular congruence subcase reduction nodes
   addNode(db, git, {
@@ -430,7 +668,7 @@ export function seedTrack3Workspace(
     environment_version: envVersion,
     environment_lock_hash: envLockHash,
     git_head_sha: headSha,
-    nodes_seeded: 6, // 1 FormalizationAudit (verified) + 1 Conjecture + 2 Counterexample + 2 Lemma
+    nodes_seeded: 8, // 1 FormalizationAudit (verified) + 1 Conjecture + 2 Calibration Counterexample + 2 Open Combinatorial Counterexample + 2 Lemma
     dead_ends_seeded: deadEnds.length,
   };
 }

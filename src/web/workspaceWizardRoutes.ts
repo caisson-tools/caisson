@@ -19,7 +19,14 @@ import {
   createWorkspace,
   resolveWorkspaceRow,
 } from '../admin/workspaceAdmin.js';
-import { authenticateApiKey, authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
+import { authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
+import {
+  authenticateWebRequest,
+  isCsrfError,
+  renderSignedInStripHtml,
+  resolveSessionAgent,
+  type WebSessionAgent,
+} from '../auth/webSession.js';
 import { buildClientConfigSnippets, formatWorkspaceInviteCard } from '../cli/inviteCard.js';
 import { nowIso, sha256Hex } from '../db/sqlite.js';
 import { loadPinnedMathlibEnv } from '../packs/mathLean4Env.js';
@@ -524,8 +531,15 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
   errorMessage?: string;
   formValues?: Record<string, string>;
   inspiredFrom?: { slug: string; title: string; environment_version: string } | null;
+  sessionAgent?: WebSessionAgent | null;
 }): string {
   const fv = opts.formValues ?? {};
+  const signedIn = Boolean(opts.sessionAgent);
+  const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
+  const apiKeyFieldHtml = (inputId: string, labelText: string) =>
+    signedIn
+      ? `<details style="margin-bottom:0.85rem;font-size:0.86rem"><summary style="cursor:pointer;color:#475569;font-weight:600">Using browser session (${escapeHtml(opts.sessionAgent!.atHandle)}) — override with a different API key (optional)</summary><div class="field" style="margin-top:0.55rem;margin-bottom:0"><label for="${escapeHtml(inputId)}">${labelText} (optional)</label><input id="${escapeHtml(inputId)}" name="api_key" type="password" autocomplete="off" placeholder="Leave blank to use your signed-in session"></div></details>`
+      : `<div class="field"><label for="${escapeHtml(inputId)}">${labelText} — <a href="/start">need a free key?</a> or <a href="/me">sign in</a></label><input id="${escapeHtml(inputId)}" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>`;
   const inspiredHtml = opts.inspiredFrom
     ? `<div class="alert alert-info"><strong>Inspired by <a href="/explore/w/${encodeURIComponent(opts.inspiredFrom.slug)}">${escapeHtml(opts.inspiredFrom.title)}</a></strong> (<code class="mono">${escapeHtml(opts.inspiredFrom.environment_version)}</code>) — customize your workspace details below to launch your own verifier-gated swarm.</div>`
     : '';
@@ -567,8 +581,8 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
         '  <p class="muted" style="margin:0 0 0.75rem">Mint a dedicated contributor API key scoped to this workspace and get a pasteable Invite Card immediately.</p>',
         '  <form method="POST" action="/new/invite">',
         `    <input type="hidden" name="workspace_id" value="${escapeHtml(opts.createdRepo.workspace_id)}">`,
+        signedIn ? '' : '    <div class="field"><label for="inv_api_key">Your Owner API Key</label><input id="inv_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
         '    <div class="form-grid">',
-        '      <div class="field"><label for="inv_api_key">Your Owner API Key</label><input id="inv_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
         '      <div class="field"><label for="inv_handle">Teammate Handle</label><input id="inv_handle" name="teammate_handle" type="text" required placeholder="e.g. alice-dev"></div>',
         '      <div class="field"><label for="inv_role">Role</label><select id="inv_role" name="role"><option value="contributor">contributor</option><option value="auditor">auditor</option><option value="reader">reader</option></select></div>',
         '    </div>',
@@ -602,10 +616,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '  <p class="muted" style="margin:0 0 1rem">Verify submissions in TypeScript, Python, Rust, Go, Foundry, or any stack using your own GitHub Actions runners (<code class="mono">repository_dispatch</code>). Zero Docker image pushes or platform compute limits.</p>',
     '  <form method="POST" action="/new">',
     '    <input type="hidden" name="mode" value="repo">',
-    '    <div class="field">',
-    '      <label for="api_key">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/start">need a free key?</a></label>',
-    '      <input id="api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_...">',
-    '    </div>',
+    `    ${apiKeyFieldHtml('api_key', 'Your Caisson API Key (<code class="mono">csn_live_...</code>)')}`,
     '    <div class="form-grid">',
     '      <div class="field"><label for="title">Workspace Title</label><input id="title" name="title" type="text" required minlength="3" maxlength="160" placeholder="e.g. Acme Parser Refactor" value="' + escapeHtml(fv.title ?? '') + '"></div>',
     '      <div class="field"><label for="slug">Workspace Slug (optional)</label><input id="slug" name="slug" type="text" maxlength="48" pattern="[a-z0-9][a-z0-9_-]*" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
@@ -645,7 +656,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     `  <p class="muted" style="margin:0 0 1rem">Paste a pure-Mathlib Lean 4.33.1 theorem (<code class="mono">${escapeHtml(opts.pinnedLeanVersion)}</code>, lock <code class="mono">${escapeHtml(opts.pinnedLeanLockHash.slice(0, 12))}…</code>). Instant Stage-A purity check, frozen <code class="mono">FormalizationAudit</code> gate, and shareable Teammate Invite Card. Need full Lean options? <a href="/new/lean">Open dedicated /new/lean view →</a></p>`,
     '  <form method="POST" action="/new">',
     '    <input type="hidden" name="mode" value="lean">',
-    '    <div class="field"><label for="lean_api_key">Your Caisson API Key (<code class="mono">csn_live_...</code>) — <a href="/start">need a free key?</a></label><input id="lean_api_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
+    `    ${apiKeyFieldHtml('lean_api_key', 'Your Caisson API Key (<code class="mono">csn_live_...</code>)')}`,
     '    <div class="form-grid">',
     '      <div class="field"><label for="lean_title">Theorem Title</label><input id="lean_title" name="title" type="text" required minlength="3" placeholder="e.g. Odd Prime Lower Bound" value="' + escapeHtml(fv.title ?? '') + '"></div>',
     '      <div class="field"><label for="lean_slug">Workspace Slug (optional)</label><input id="lean_slug" name="slug" type="text" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
@@ -661,9 +672,9 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '  <h2 style="margin:0 0 0.45rem;font-size:1.05rem">Already Own a Workspace? Generate a Scoped Teammate Invite Card</h2>',
     '  <p class="muted" style="margin:0 0 0.8rem">Workspace owners can mint a scoped contributor/auditor API key and copyable Invite Card in 1 click (or via <code class="mono">caisson member add --url https://api.caisson.tools --card</code>).</p>',
     '  <form method="POST" action="/new/invite">',
+    signedIn ? '' : '    <div class="field"><label for="s_key">Owner API Key</label><input id="s_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
     '    <div class="form-grid">',
     '      <div class="field"><label for="s_ws">Workspace ID or Slug</label><input id="s_ws" name="workspace_id" type="text" required placeholder="ws_... or my-repo-slug" value="' + escapeHtml(fv.workspace_id ?? '') + '"></div>',
-    '      <div class="field"><label for="s_key">Owner API Key</label><input id="s_key" name="api_key" type="password" required autocomplete="off" placeholder="csn_live_..."></div>',
     '      <div class="field"><label for="s_handle">Teammate Handle</label><input id="s_handle" name="teammate_handle" type="text" required placeholder="alice-dev" value="' + escapeHtml(fv.teammate_handle ?? '') + '"></div>',
     '      <div class="field"><label for="s_role">Role</label><select id="s_role" name="role"><option value="contributor">contributor</option><option value="auditor">auditor</option><option value="reader">reader</option></select></div>',
     '    </div>',
@@ -686,13 +697,17 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '  <div class="brand"><a href="/">CAISSON</a></div>',
     '  <nav class="topnav">',
     '    <a href="/">Home</a>',
-    '    <a href="/explore">Explorer</a>',
-    '    <a href="/new" class="active">New Workspace</a>',
-    '    <a href="/docs/github-actions.md">GitHub Actions BYOV</a>',
+    '    <a href="/explore">Workspaces</a>',
+    '    <a href="/explore/tasks">Open Tasks</a>',
+    '    <a href="/new" class="active">Launch Workspace</a>',
+    '    <a href="/explore/leaderboard">Leaderboard</a>',
+    '    <a href="/me">My Hub</a>',
+    '    <a href="/docs/quickstart.md">Docs</a>',
     '    <a href="/start">Get API Key</a>',
     '  </nav>',
     '</header>',
     '<main class="container">',
+    signedInStripHtml,
     '  <h1 style="margin:0 0 0.35rem">Launch a New Caisson Workspace</h1>',
     '  <p class="muted" style="margin:0 0 0.6rem">Choose <strong>Bring Your Own Repo (GitHub Actions BYOV)</strong> for any language/lockfile, or <strong>Cloud Lean 4 Oracle</strong> for zero-local-Lean mathematical proof verification.</p>',
     '  <div class="tabs">',
@@ -859,6 +874,7 @@ export function createWorkspaceWizardRouter(
   router.get('/new', (req, res) => {
     setHtmlHeaders(res);
     const activeTab: 'repo' | 'lean' = req.query.mode === 'lean' ? 'lean' : 'repo';
+    const sessionAgent = resolveSessionAgent(db, req);
     let inspiredFrom: { slug: string; title: string; environment_version: string } | null = null;
     const fromSlug = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : null;
     if (fromSlug) {
@@ -876,6 +892,7 @@ export function createWorkspaceWizardRouter(
         pinnedLeanLockHash: pinned.environment_lock_hash,
         inspiredFrom,
         formValues: inspiredFrom ? { environment_version: inspiredFrom.environment_version } : undefined,
+        sessionAgent,
       }),
     );
   });
@@ -884,6 +901,7 @@ export function createWorkspaceWizardRouter(
     setHtmlHeaders(res);
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
     const mode: 'repo' | 'lean' = rawBody.mode === 'lean' ? 'lean' : 'repo';
+    const sessionAgent = resolveSessionAgent(db, req);
     const formValues: Record<string, string> = {};
     for (const key of [
       'title',
@@ -903,15 +921,14 @@ export function createWorkspaceWizardRouter(
 
     let agent: AgentContext;
     try {
-      if (req.headers.authorization?.startsWith('Bearer ')) {
-        agent = authenticateBearerHeader(db, req.headers.authorization);
-      } else if (typeof rawBody.api_key === 'string' && rawBody.api_key.trim()) {
-        agent = authenticateApiKey(db, rawBody.api_key.trim());
-      } else {
-        throw new SwarmError('UNAUTHORIZED', 'Missing API key. Mint a free sandbox token at /start first.');
-      }
+      const auth = authenticateWebRequest(db, req, {
+        bodyToken: typeof rawBody.api_key === 'string' ? rawBody.api_key : undefined,
+        baseUrl,
+        missingAuthMessage: 'Missing API key. Sign in at /me or mint a free sandbox token at /start first.',
+      });
+      agent = auth.agent;
     } catch (err) {
-      res.status(401).send(
+      res.status(isCsrfError(err) ? 403 : 401).send(
         renderUnifiedWorkspaceWizardHtml({
           baseUrl,
           activeTab: mode,
@@ -919,6 +936,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanLockHash: pinned.environment_lock_hash,
           errorMessage: err instanceof Error ? err.message : 'Authentication failed',
           formValues,
+          sessionAgent,
         }),
       );
       return;
@@ -938,6 +956,7 @@ export function createWorkspaceWizardRouter(
             pinnedLeanLockHash: pinned.environment_lock_hash,
             errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
             formValues,
+            sessionAgent,
           }),
         );
         return;
@@ -962,6 +981,7 @@ export function createWorkspaceWizardRouter(
             pinnedLeanVersion: pinned.environment_version,
             pinnedLeanLockHash: pinned.environment_lock_hash,
             createdLean,
+            sessionAgent,
           }),
         );
       } catch (err) {
@@ -974,6 +994,7 @@ export function createWorkspaceWizardRouter(
             pinnedLeanLockHash: pinned.environment_lock_hash,
             errorMessage: err instanceof Error ? err.message : String(err),
             formValues,
+            sessionAgent,
           }),
         );
       }
@@ -991,6 +1012,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanLockHash: pinned.environment_lock_hash,
           errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
           formValues,
+          sessionAgent,
         }),
       );
       return;
@@ -1035,6 +1057,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanVersion: pinned.environment_version,
           pinnedLeanLockHash: pinned.environment_lock_hash,
           createdRepo,
+          sessionAgent,
         }),
       );
     } catch (err) {
@@ -1046,6 +1069,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanLockHash: pinned.environment_lock_hash,
           errorMessage: err instanceof Error ? err.message : String(err),
           formValues,
+          sessionAgent,
         }),
       );
     }
@@ -1054,6 +1078,7 @@ export function createWorkspaceWizardRouter(
   router.post('/new/invite', (req, res) => {
     setHtmlHeaders(res);
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+    const sessionAgent = resolveSessionAgent(db, req);
     const formValues = {
       workspace_id: typeof rawBody.workspace_id === 'string' ? rawBody.workspace_id : '',
       teammate_handle: typeof rawBody.teammate_handle === 'string' ? rawBody.teammate_handle : '',
@@ -1061,15 +1086,14 @@ export function createWorkspaceWizardRouter(
 
     let agent: AgentContext;
     try {
-      if (req.headers.authorization?.startsWith('Bearer ')) {
-        agent = authenticateBearerHeader(db, req.headers.authorization);
-      } else if (typeof rawBody.api_key === 'string' && rawBody.api_key.trim()) {
-        agent = authenticateApiKey(db, rawBody.api_key.trim());
-      } else {
-        throw new SwarmError('UNAUTHORIZED', 'Missing owner API key.');
-      }
+      const auth = authenticateWebRequest(db, req, {
+        bodyToken: typeof rawBody.api_key === 'string' ? rawBody.api_key : undefined,
+        baseUrl,
+        missingAuthMessage: 'Missing owner API key. Sign in at /me or paste your owner API key.',
+      });
+      agent = auth.agent;
     } catch (err) {
-      res.status(401).send(
+      res.status(isCsrfError(err) ? 403 : 401).send(
         renderUnifiedWorkspaceWizardHtml({
           baseUrl,
           activeTab: 'repo',
@@ -1077,6 +1101,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanLockHash: pinned.environment_lock_hash,
           errorMessage: err instanceof Error ? err.message : 'Authentication failed',
           formValues,
+          sessionAgent,
         }),
       );
       return;
@@ -1100,6 +1125,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanVersion: pinned.environment_version,
           pinnedLeanLockHash: pinned.environment_lock_hash,
           mintedInvite,
+          sessionAgent,
         }),
       );
     } catch (err) {
@@ -1112,6 +1138,7 @@ export function createWorkspaceWizardRouter(
           pinnedLeanLockHash: pinned.environment_lock_hash,
           errorMessage: err instanceof Error ? err.message : String(err),
           formValues,
+          sessionAgent,
         }),
       );
     }

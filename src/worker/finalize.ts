@@ -6,6 +6,10 @@ import {
   settleBountyOnVerificationPass,
   type BountySettlementOutcome,
 } from '../economy/bountyEngine.js';
+import {
+  settleWorkspaceSwarmCredits,
+  type MintSettlementResult,
+} from '../economy/scMinting.js';
 import { indexArtifactEmbeddingSync } from '../memo/embeddings.js';
 import {
   emitBadgeEarnedEvents,
@@ -36,6 +40,7 @@ export function finalizeVerificationRun(params: {
   finalStatus: 'pass' | 'fail' | 'error';
   practiceMode?: boolean;
   bountySettlement?: BountySettlementOutcome | null;
+  scSettlement?: MintSettlementResult | null;
 } {
   const { db, git, runId, result, computeMs } = params;
   const run = db.prepare('SELECT * FROM verification_runs WHERE id = ?').get(runId) as any;
@@ -242,12 +247,26 @@ export function finalizeVerificationRun(params: {
       });
     }
 
+    // U1-2: Automatically settle idempotent Swarm Credits for eligible audited/sponsored public workspaces
+    let practiceScSettlement: MintSettlementResult | null = null;
+    if (
+      ws.visibility === 'public' &&
+      (ws.sc_minting_policy === 'audited_public' || ws.sc_minting_policy === 'sponsored_public')
+    ) {
+      try {
+        practiceScSettlement = settleWorkspaceSwarmCredits(db, ws.id, { now: completedAt });
+      } catch {
+        practiceScSettlement = null;
+      }
+    }
+
     return {
       merged: true,
       artifactId,
       commitSha: receipt.commitSha,
       finalStatus: 'pass',
       practiceMode: true,
+      scSettlement: practiceScSettlement,
     };
   }
 
@@ -436,6 +455,20 @@ export function finalizeVerificationRun(params: {
     now: completedAt,
   });
 
+  // U1-2: Automatically settle idempotent Swarm Credits on verified pass for audited/sponsored public workspaces
+  // so operators immediately see real settled balances in /me instead of 0 SC.
+  let scSettlement: MintSettlementResult | null = null;
+  if (
+    ws.visibility === 'public' &&
+    (ws.sc_minting_policy === 'audited_public' || ws.sc_minting_policy === 'sponsored_public')
+  ) {
+    try {
+      scSettlement = settleWorkspaceSwarmCredits(db, ws.id, { now: completedAt });
+    } catch {
+      scSettlement = null;
+    }
+  }
+
   // Workstream E1: Mirror verified repo_root merges to staging branch (never production)
   if (ws.merge_target === 'repo_root') {
     triggerPostMergeSync({
@@ -454,5 +487,6 @@ export function finalizeVerificationRun(params: {
     commitSha: merge.commitSha,
     finalStatus: 'pass',
     ...(bountySettlement ? { bountySettlement } : {}),
+    ...(scSettlement ? { scSettlement } : {}),
   };
 }

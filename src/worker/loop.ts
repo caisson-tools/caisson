@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 import type Database from 'better-sqlite3';
 import { loadConfig, type SwarmConfig } from '../config.js';
 import { openDatabase, sha256Hex } from '../db/sqlite.js';
+import { unitsToSc } from '../economy/scLedger.js';
+import { settleWorkspaceSwarmCredits } from '../economy/scMinting.js';
 import { BareGitStore, DEFAULT_PROTECTED_PREFIXES } from '../storage/gitStore.js';
 import { finalizeVerificationRun } from './finalize.js';
 import { prepareOciInputDir } from './prepareInput.js';
@@ -189,35 +191,71 @@ export interface WorkerPoolOptions {
   maxConcurrency?: number;
   pollIntervalMs?: number;
   reclaimIntervalMs?: number;
+  scSettleIntervalMs?: number;
   queueConfig?: WorkerQueueConfig;
   runVerifier?: typeof runOciVerifier;
 }
 
 /**
+ * U1-2: Idempotently settles newly accrued Swarm Credits across all eligible public workspaces.
+ * Private or zero-sum workspaces are skipped strictly by SQL filter and ledger policy.
+ */
+export function settleEligiblePublicWorkspaces(
+  db: Database.Database,
+  now?: string,
+): { workspaces_checked: number; total_newly_minted_sc: number; total_newly_minted_units: number } {
+  const rows = db
+    .prepare(
+      `SELECT id FROM workspaces WHERE visibility = 'public' AND sc_minting_policy IN ('audited_public', 'sponsored_public') ORDER BY id ASC`,
+    )
+    .all() as Array<{ id: string }>;
+
+  let totalUnits = 0;
+  for (const row of rows) {
+    try {
+      const res = settleWorkspaceSwarmCredits(db, row.id, { now });
+      totalUnits += res.total_newly_minted_units;
+    } catch {
+      // Fail-soft per workspace so one bad row never blocks periodic worker ticks
+    }
+  }
+  return {
+    workspaces_checked: rows.length,
+    total_newly_minted_units: totalUnits,
+    total_newly_minted_sc: unitsToSc(totalUnits),
+  };
+}
+
+/**
  * Multi-slot resilient worker pool supporting concurrent run execution,
- * periodic stalled-run heartbeat recovery, and graceful shutdown (E3-3).
+ * periodic stalled-run heartbeat recovery, periodic idempotent SC settlement,
+ * and graceful shutdown (E3-3, U1-2).
  */
 export class WorkerPool {
   readonly queue: ResilientWorkerQueue;
   readonly maxConcurrency: number;
   private readonly pollIntervalMs: number;
   private readonly reclaimIntervalMs: number;
+  private readonly scSettleIntervalMs: number;
   private readonly deps: WorkerPoolOptions;
   private running = false;
   private inFlight = 0;
   private activePromises = new Set<Promise<void>>();
   private pollTimer: NodeJS.Timeout | null = null;
   private reclaimTimer: NodeJS.Timeout | null = null;
+  private scSettleTimer: NodeJS.Timeout | null = null;
 
   processedCount = 0;
   reclaimedRequeuedCount = 0;
   reclaimedFailedCount = 0;
+  settledScUnitsCount = 0;
 
   constructor(opts: WorkerPoolOptions) {
     this.deps = opts;
     this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? opts.cfg.workerConcurrency ?? 2);
     this.pollIntervalMs = Math.max(50, opts.pollIntervalMs ?? 500);
     this.reclaimIntervalMs = Math.max(1_000, opts.reclaimIntervalMs ?? 15_000);
+    this.scSettleIntervalMs = Math.max(1_000, opts.scSettleIntervalMs ?? 60_000);
     this.queue = new ResilientWorkerQueue(opts.db, opts.queueConfig);
   }
 
@@ -269,6 +307,16 @@ export class WorkerPool {
     return res;
   }
 
+  runSwarmCreditSettlementSweep(now?: string): {
+    workspaces_checked: number;
+    total_newly_minted_sc: number;
+    total_newly_minted_units: number;
+  } {
+    const res = settleEligiblePublicWorkspaces(this.deps.db, now);
+    this.settledScUnitsCount += res.total_newly_minted_units;
+    return res;
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
@@ -282,6 +330,14 @@ export class WorkerPool {
         console.error(`[caisson-worker:${this.queue.workerId}] reclaim error:`, err);
       });
     }, this.reclaimIntervalMs);
+    this.scSettleTimer = setInterval(() => {
+      if (!this.running) return;
+      try {
+        this.runSwarmCreditSettlementSweep();
+      } catch (err) {
+        console.error(`[caisson-worker:${this.queue.workerId}] sc settlement error:`, err);
+      }
+    }, this.scSettleIntervalMs);
   }
 
   async stop(): Promise<void> {
@@ -293,6 +349,10 @@ export class WorkerPool {
     if (this.reclaimTimer) {
       clearInterval(this.reclaimTimer);
       this.reclaimTimer = null;
+    }
+    if (this.scSettleTimer) {
+      clearInterval(this.scSettleTimer);
+      this.scSettleTimer = null;
     }
     await Promise.allSettled(Array.from(this.activePromises));
   }

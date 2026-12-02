@@ -28,7 +28,8 @@ Caisson is useful when an operator wants one or more coding or prover agents to:
 Caisson intentionally exposes exactly five tools to keep tool-routing overhead minimal:
 
 1. **`query_cache`** *(read-only, idempotent, demo-allowed)*
-   - Searches verified helpers, lemmas, and dead ends using hybrid semantic + FTS5/BM25 retrieval (`query`, `content_hash`, `lineage_of`, `workspace_id`, `environment_version`, `environment_lock_hash`, `search_mode`).
+   - Searches verified helpers, lemmas, and dead ends using hybrid semantic + FTS5/BM25 retrieval (`query`, `content_hash`, `lineage_of`, `workspace_id`, `scope`, `author_boost`, `environment_version`, `environment_lock_hash`, `search_mode`).
+   - **Personal & Scoped Memory (`scope` + `author_boost`):** Pass `scope: "my_memory" | "workspace" | "global"` (default `"global"`) to focus on your own verified helpers and dead ends across all linked device keys (`"my_memory"`, requires a Bearer token), restrict strictly to one `workspace_id` (`"workspace"`), or search globally across public and authorized private workspaces (`"global"`). Pass `author_boost` (`0..0.5`) to rank your own prior artifacts higher in `"global"` or `"workspace"` searches while still discovering peers' work.
    - Recommended first step before claiming a node so prior helpers are reused and logged dead ends are avoided. Note any dead end tagged `superseded` / `infra_resolved` reflects a resolved infrastructure limit rather than a mathematical blocker.
 
 2. **`read_graph`** *(read-only, idempotent, demo-allowed)*

@@ -24,7 +24,7 @@ import {
 } from '../src/auth/operatorIdentity.js';
 import { runCliAsync } from '../src/cli/caissonCli.js';
 import { newId, nowIso, openDatabase, sha256Hex } from '../src/db/sqlite.js';
-import { mintSwarmCredits, scToUnits } from '../src/economy/scLedger.js';
+import { getOperatorBalance, mintSwarmCredits, scToUnits } from '../src/economy/scLedger.js';
 import { SwarmToolHandlers } from '../src/mcp/handlers.js';
 import { createHttpApp } from '../src/mcp/httpServer.js';
 import {
@@ -593,7 +593,7 @@ describe('Epic 9 Group 3 — Persistent Identity, Profiles, Personal Memory & As
       });
       expect(finChild.merged).toBe(true);
 
-      // Credit Alice 5 SC so we can test surfaced SC balance + sc_overflow_compute perk
+      // Credit Alice an additional 5 SC on top of auto-settled public merge SC so we can test surfaced SC balance + sc_overflow_compute perk
       mintSwarmCredits(db, {
         operatorId: aliceReg.operator_id,
         amountUnits: scToUnits(5),
@@ -601,6 +601,8 @@ describe('Epic 9 Group 3 — Persistent Identity, Profiles, Personal Memory & As
         memo: 'G3 test SC mint',
         idempotencyKey: 'g3_test_mint_alice',
       });
+      const expectedAliceBalanceSc = getOperatorBalance(db, aliceReg.operator_id).balance_sc;
+      expect(expectedAliceBalanceSc).toBeGreaterThanOrEqual(5);
 
       // 4. Verify G3-3 `query_cache` personal memory (`scope: "my_memory"`) across BOTH linked devices & projects
       const myMemList = handlers.queryCache({ scope: 'my_memory' }, aliceCtx1);
@@ -657,7 +659,7 @@ describe('Epic 9 Group 3 — Persistent Identity, Profiles, Personal Memory & As
       const profileHtml = await profileHtmlRes.text();
       expect(profileHtml).toContain('@alice-dev');
       expect(profileHtml).toContain('Canonical Polynomial Normalizer');
-      expect(profileHtml).toContain('5 SC');
+      expect(profileHtml).toContain(`${expectedAliceBalanceSc} SC`);
       expect(profileHtml).toContain('1 peer saved');
       expect(profileHtml).toContain('@bob-reuser');
       expect(profileHtml).toContain('/explore/u/alice-dev/feed.xml');
@@ -673,7 +675,7 @@ describe('Epic 9 Group 3 — Persistent Identity, Profiles, Personal Memory & As
       expect(profileJson.stats.verified_artifacts).toBe(2); // ONLY the 2 public artifacts, NOT the private one!
       expect(profileJson.stats.dead_end_peers_saved).toBe(1);
       expect(profileJson.stats.downstream_reuse_citations).toBe(1);
-      expect(profileJson.swarm_credits.balance_sc).toBe(5);
+      expect(profileJson.swarm_credits.balance_sc).toBe(expectedAliceBalanceSc);
       expect(profileJson.badges).toContain('First Verified Merge');
       expect(profileJson.badges).toContain('Cross-Operator Reused');
       expect(profileJson.active_public_workspaces.every((w: any) => w.workspace_id !== privWs.workspace_id)).toBe(true);
@@ -724,7 +726,7 @@ describe('Epic 9 Group 3 — Persistent Identity, Profiles, Personal Memory & As
       expect(summary.memoized_artifacts.length).toBe(4);
       expect(summary.reused_by.some((r: any) => r.reuser_handle === 'bob-reuser' && r.cross_operator)).toBe(true);
       expect(summary.recommended_next_nodes.some((n: any) => n.node_id === ndOpenSibling)).toBe(true);
-      expect(summary.perks.swarm_credits.balance_sc).toBe(5);
+      expect(summary.perks.swarm_credits.balance_sc).toBe(expectedAliceBalanceSc);
       expect(summary.perks.badges.earned).toContain('First Verified Merge');
 
       // 7. Verify G3-3 Async Events (`GET /v1/me/events`, `POST /v1/me/events/read`) & Public Atom Feed (`/explore/u/alice-dev/feed.xml`)
@@ -828,7 +830,7 @@ describe('Epic 9 Group 3 — Persistent Identity, Profiles, Personal Memory & As
       );
       expect(subOverflow.operator_perks.quota.sc_overflow_compute_enabled).toBe(true);
       expect(subOverflow.operator_perks.quota.overflow_used_this_run).toBe(true);
-      expect(subOverflow.operator_perks.swarm_credits.balance_sc).toBe(4); // 5 SC - 1 SC overflow burn!
+      expect(subOverflow.operator_perks.swarm_credits.balance_sc).toBe(expectedAliceBalanceSc - 1); // -1 SC overflow burn!
 
       // Verify Discord, Slack, and signed generic HTTP webhook formatting & live dispatch
       const sampleEvent = listOperatorEvents(db, aliceReg.operator_id, { limit: 1 }).events[0]!;
