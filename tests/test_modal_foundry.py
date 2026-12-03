@@ -95,6 +95,9 @@ def _install_modal_stub_if_needed() -> dict:
         def __call__(self, *args, **kwargs):
             return self.fn(*args, **kwargs)
 
+        def local(self, *args, **kwargs):
+            return self.fn(*args, **kwargs)
+
         def remote(self, *args, **kwargs):
             return self.fn(*args, **kwargs)
 
@@ -220,10 +223,11 @@ class ModalFoundryWorkerTests(unittest.TestCase):
                 kwargs = {**kwargs, "dir": tempfile.gettempdir()}
             return real_tmpdir(*args, **kwargs)
 
+        invoke_local = getattr(worker.verify_foundry_evm, "local", worker.verify_foundry_evm)
         with patch.object(worker.tempfile, "TemporaryDirectory", side_effect=compat_tmpdir), \
                 patch.object(os, "chown", create=True), \
                 patch.object(worker.subprocess, "run", side_effect=fake_run):
-            res = worker.verify_foundry_evm(bundle)
+            res = invoke_local(bundle)
         self.assertEqual(res["status"], "pass")
         self.assertEqual(len(captured_cmds), 1)
         cmd, _kwargs = captured_cmds[0]
@@ -248,7 +252,7 @@ class ModalFoundryWorkerTests(unittest.TestCase):
         with patch.object(worker.tempfile, "TemporaryDirectory", side_effect=compat_tmpdir), \
                 patch.object(os, "chown", create=True), \
                 patch.object(worker.subprocess, "run", side_effect=fake_nonzero_pass):
-            bad_res = worker.verify_foundry_evm(bundle)
+            bad_res = invoke_local(bundle)
         self.assertEqual(bad_res["status"], "error")
         self.assertIn("non-zero exit with pass", bad_res["logs"])
 
