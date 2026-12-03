@@ -399,6 +399,7 @@ def main() -> None:
     cnf_candidates = [p for p in target_files if p.suffix == ".cnf"]
 
     check_t0 = time.monotonic()
+    reported_score: float | None = None
     if checker_candidates:
         try:
             checker_fn = load_target_checker(checker_candidates[0])
@@ -415,10 +416,14 @@ def main() -> None:
             passed = bool(res[0])
             msg = str(res[1]) if len(res) > 1 else ("Counterexample verified." if passed else "Witness rejected.")
             extra_metrics = res[2] if len(res) > 2 and isinstance(res[2], dict) else {}
+            if len(res) > 3 and isinstance(res[3], (int, float)) and not isinstance(res[3], bool):
+                reported_score = float(res[3])
         elif isinstance(res, dict):
             passed = bool(res.get("ok") or res.get("valid") or res.get("passed"))
             msg = str(res.get("message") or res.get("logs") or "")
             extra_metrics = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
+            if isinstance(res.get("score"), (int, float)) and not isinstance(res.get("score"), bool):
+                reported_score = float(res["score"])
         else:
             passed = bool(res)
             msg = "Counterexample verified." if passed else "Witness failed frozen predicate."
@@ -444,8 +449,12 @@ def main() -> None:
         **extra_metrics,
     }
 
+    if reported_score is None and isinstance(extra_metrics.get("score"), (int, float)) and not isinstance(extra_metrics.get("score"), bool):
+        reported_score = float(extra_metrics["score"])
+
     if passed:
-        write_result("pass", 1.0, metrics, f"VERIFIED [math-counterexample@v1]: {msg}")
+        final_score = reported_score if (reported_score is not None and reported_score == reported_score and abs(reported_score) != float("inf")) else 1.0
+        write_result("pass", final_score, metrics, f"VERIFIED [math-counterexample@v1]: {msg}")
     else:
         write_result("fail", 0.0, {**metrics, "stage_failed": "witness_verification"}, f"REJECTED [math-counterexample@v1]: {msg}")
 

@@ -47,6 +47,7 @@ import {
   type WorkspaceWizardRateLimiter,
 } from '../web/workspaceWizardRoutes.js';
 import { createWorkspaceManageRouter } from '../web/workspaceManageRoutes.js';
+import { createCohortRouter } from '../web/cohortRoutes.js';
 import {
   createOnboardingRouter,
   type OnboardingRateLimiter,
@@ -141,7 +142,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, service: 'caisson', version: '0.4.0' });
+    res.json({ ok: true, service: 'caisson', version: '0.5.0' });
   });
 
   // Public Domain Pack SDK Discovery API (E5-3)
@@ -499,6 +500,14 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       baseUrl: webBaseUrl,
       apiUrl,
       githubFetchImpl: deps.githubFetchImpl,
+    }),
+  );
+  // Epic 10 Group 4 (U4-3): Cohort Workspace Mode (`/w/:slug/cohort`, `/w/:slug/cohort.csv`, `/v1/cohorts/:slug/matrix`)
+  app.use(
+    createCohortRouter(db, git, {
+      baseUrl: webBaseUrl,
+      apiUrl,
+      envDir: deps.envDir,
     }),
   );
   app.use(createDocsRouter({ baseUrl: webBaseUrl, apiUrl }));

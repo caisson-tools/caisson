@@ -279,8 +279,9 @@ export class SwarmToolHandlers {
         )
       : new Map<string, { agent_id: string; expires_at: string }>();
 
+    const isOptimizationWs = ws.workspace_mode === 'optimization';
     const nodes = nodeRows.map((n) => {
-      const isRepeatable = Boolean(n.repeatable);
+      const isRepeatable = Boolean(n.repeatable) || isOptimizationWs;
       const leaseActive = isRepeatable
         ? practiceLeases.has(n.id)
         : n.status === 'claimed' && n.claim_expires_at && n.claim_expires_at > now;
@@ -289,6 +290,13 @@ export class SwarmToolHandlers {
         type: n.type,
         status: isRepeatable ? 'open' : n.status === 'claimed' && !leaseActive ? 'open' : n.status,
         ...(isRepeatable ? { repeatable: true } : {}),
+        ...(isOptimizationWs || n.best_score !== null
+          ? {
+              score_direction: n.score_direction ?? 'maximize',
+              best_score: typeof n.best_score === 'number' ? n.best_score : null,
+              best_artifact_id: n.best_artifact_id ?? null,
+            }
+          : {}),
         title: n.title,
         spec_summary: n.spec_summary,
         parent_ids: parentsByChild.get(n.id) ?? [],
@@ -413,6 +421,7 @@ export class SwarmToolHandlers {
         title: ws.title,
         problem_summary: ws.problem_statement_md.slice(0, 500),
         visibility: ws.visibility,
+        workspace_mode: ws.workspace_mode ?? 'standard',
         domain_pack: ws.domain_pack_ref,
         verifier_type: verifierCfg.type,
         require_precheck: Boolean(verifierCfg.require_precheck ?? verifierCfg.required_precheck),
@@ -750,7 +759,7 @@ export class SwarmToolHandlers {
 
     const now = nowIso();
     const expiresAt = new Date(Date.now() + input.ttl_seconds * 1000).toISOString();
-    const isRepeatable = Boolean(node.repeatable);
+    const isRepeatable = Boolean(node.repeatable) || ws.workspace_mode === 'optimization';
 
     // L1-1: Repeatable practice nodes use isolated per-agent leases so unlimited concurrent/sequential
     // newcomers never block each other or suffer 30-min abandoned lease lockouts.
@@ -938,7 +947,7 @@ export class SwarmToolHandlers {
     const quotaDecision = this.checkHourlyQuota(agent, ws);
     this.checkGlobalComputeCircuitBreaker(ws, verifierCfg, agent, node.id, t0);
     const now = nowIso();
-    const isRepeatable = Boolean(node.repeatable);
+    const isRepeatable = Boolean(node.repeatable) || ws.workspace_mode === 'optimization';
 
     if (isRepeatable) {
       const practiceLease = this.db

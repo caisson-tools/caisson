@@ -48,6 +48,12 @@ import {
   LeanWizardRateLimiter,
   type CreatedLeanWorkspaceResult,
 } from './leanWizardRoutes.js';
+import {
+  createCohortWorkspace,
+  parseCohortProblemsText,
+  type CohortStack,
+  type CreatedCohortWorkspaceResult,
+} from './cohortRoutes.js';
 
 const WIZARD_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
@@ -577,11 +583,12 @@ function renderCopyBlock(id: string, label: string, content: string): string {
 
 export function renderUnifiedWorkspaceWizardHtml(opts: {
   baseUrl: string;
-  activeTab: 'repo' | 'lean';
+  activeTab: 'repo' | 'lean' | 'cohort';
   pinnedLeanVersion: string;
   pinnedLeanLockHash: string;
   createdRepo?: CreatedRepoWorkspaceResult;
   createdLean?: CreatedLeanWorkspaceResult;
+  createdCohort?: CreatedCohortWorkspaceResult;
   mintedInvite?: MintedTeammateInviteResult;
   errorMessage?: string;
   formValues?: Record<string, string>;
@@ -782,6 +789,56 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '</div>',
   ].join('\n');
 
+  const createdCohortHtml = opts.createdCohort
+    ? [
+        '<div class="card" id="cohort-created-card" style="border-color:#059669;border-width:2px">',
+        '  <div class="alert alert-ok"><strong>Cohort Workspace Ready!</strong> Every problem node uses per-participant isolated leases (<code class="mono">repeatable = 1</code>) so students and hackathon teams verify concurrently without blocking each other.</div>',
+        `  <p style="margin:0 0 0.45rem"><strong>Cohort:</strong> <code class="mono">${escapeHtml(opts.createdCohort.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdCohort.slug)}</code>) · <span class="badge badge-cloud">${escapeHtml(opts.createdCohort.stack)}</span> · <strong>Join Code:</strong> <code class="mono">${escapeHtml(opts.createdCohort.cohort_join_code)}</code></p>`,
+        '  <div class="link-row">',
+        `    <a href="${escapeHtml(opts.createdCohort.urls.grading_matrix)}"><strong>Open Grading Matrix (/w/${escapeHtml(opts.createdCohort.slug)}/cohort) →</strong></a>`,
+        `    <a href="${escapeHtml(opts.createdCohort.urls.grading_csv)}">Download CSV</a>`,
+        `    <a href="${escapeHtml(opts.createdCohort.urls.manage_studio)}">Manage Problem Set</a>`,
+        ...(opts.createdCohort.visibility === 'public'
+          ? [`    <a href="${escapeHtml(opts.createdCohort.urls.explore_dag)}">Public DAG Explorer</a>`]
+          : []),
+        '  </div>',
+        renderCopyBlock('cohort-join-link', 'Shareable Student / Team Join Link (/start?cohort=...)', opts.createdCohort.urls.join_url),
+        renderCopyBlock('cohort-handout-md', 'Student / Team Quickstart Handout (Markdown)', opts.createdCohort.student_handout_md),
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const selectedCohortStack = (fv.stack ?? 'node-ts') as CohortStack;
+  const cohortFormHtml = [
+    '<div class="card" id="cohort-wizard-form">',
+    '  <h2 style="margin:0 0 0.45rem;font-size:1.15rem">Class, Seminar &amp; Hackathon Cohort Workspace</h2>',
+    '  <p class="muted" style="margin:0 0 1rem">Spin up a zero-install problem set (<strong>Lean 4.33.1</strong>, <strong>Node-TS</strong>, <strong>Python/SAT</strong>, or <strong>Foundry/EVM</strong>) backed by per-participant repeatable leases (<code class="mono">repeatable = 1</code>), a clean <code class="mono">/start?cohort=&lt;code&gt;</code> Join Link, and an owner-only Grading Matrix + CSV export at <code class="mono">/w/:slug/cohort</code>.</p>',
+    '  <form method="POST" action="/new">',
+    '    <input type="hidden" name="mode" value="cohort">',
+    `    ${apiKeyFieldHtml('cohort_api_key', 'Instructor / Organizer Caisson API Key (<code class="mono">csn_live_...</code>)')}`,
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="cohort_title">Cohort / Assignment Title</label><input id="cohort_title" name="title" type="text" required minlength="3" maxlength="160" placeholder="e.g. CS 410 Formal Verification Lab 1" value="' + escapeHtml(fv.title ?? '') + '"></div>',
+    '      <div class="field"><label for="cohort_slug">Workspace Slug (optional)</label><input id="cohort_slug" name="slug" type="text" maxlength="48" pattern="[a-z0-9][a-z0-9_-]*" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="cohort_stack">Zero-Install Verifier Stack</label><select id="cohort_stack" name="stack">' +
+      `<option value="node-ts"${selectedCohortStack === 'node-ts' ? ' selected' : ''}>Node-TS / Vitest (TypeScript TDD · Zero Setup)</option>` +
+      `<option value="lean4"${selectedCohortStack === 'lean4' ? ' selected' : ''}>Lean 4.33.1 / Mathlib (Zero-Local-Lean Kernel Oracle)</option>` +
+      `<option value="python"${selectedCohortStack === 'python' ? ' selected' : ''}>Python / DIMACS SAT (Counterexample &amp; Algorithms)</option>` +
+      `<option value="foundry"${selectedCohortStack === 'foundry' ? ' selected' : ''}>Foundry / EVM Solidity (Smart-Contract Security)</option>` +
+      '</select></div>',
+    '      <div class="field"><label for="course_or_event">Course / Seminar / Hackathon Label (optional)</label><input id="course_or_event" name="course_or_event" type="text" maxlength="120" placeholder="e.g. Fall 2026 · ETHGlobal Track" value="' + escapeHtml(fv.course_or_event ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="field">',
+    '      <label for="problems_text">Problem Set List (optional — one per line as <code class="mono">Title | Summary</code>; leave blank for starter problem set)</label>',
+    '      <textarea id="problems_text" name="problems_text" class="code-input" style="min-height:110px" placeholder="Problem 1: Slug Normalizer | Implement src/problem1.ts passing frozen Vitest assertions&#10;Problem 2: Balanced Brackets | Implement src/problem2.ts handling (), [], {}">' + escapeHtml(fv.problems_text ?? '') + '</textarea>',
+    '    </div>',
+    visibilityFieldHtml('cohort_visibility'),
+    '    <button type="submit" class="btn-primary">Create Cohort Workspace &amp; Join Link →</button>',
+    '  </form>',
+    '</div>',
+  ].join('\n');
+
   const standaloneInviteCardForm = [
     '<div class="card">',
     '  <h2 style="margin:0 0 0.45rem;font-size:1.05rem">Already Own a Workspace? Generate a Scoped Teammate Invite Card</h2>',
@@ -830,13 +887,15 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '  <div class="tabs">',
     `    <a class="tab-link${opts.activeTab === 'repo' ? ' active' : ''}" href="/new?mode=repo">Bring Your Own Repo (GitHub Actions BYOV)</a>`,
     `    <a class="tab-link${opts.activeTab === 'lean' ? ' active' : ''}" href="/new?mode=lean">Cloud Lean 4 Oracle (Zero-Local-Lean)</a>`,
+    `    <a class="tab-link${opts.activeTab === 'cohort' ? ' active' : ''}" href="/new?mode=cohort">Class / Hackathon Cohort</a>`,
     '  </div>',
     inspiredHtml,
     errorHtml,
     inviteResultHtml,
     createdRepoHtml,
     createdLeanHtml,
-    opts.activeTab === 'lean' ? leanFormHtml : repoFormHtml,
+    createdCohortHtml,
+    opts.activeTab === 'lean' ? leanFormHtml : opts.activeTab === 'cohort' ? cohortFormHtml : repoFormHtml,
     standaloneInviteCardForm,
     '</main>',
     '<footer class="foot">Caisson Self-Serve Workspace &amp; Invite Wizard · Strict Privacy Airlock · Zero-Leak Secrets</footer>',
@@ -995,7 +1054,8 @@ export function createWorkspaceWizardRouter(
 
   router.get('/new', (req, res) => {
     setHtmlHeaders(res);
-    const activeTab: 'repo' | 'lean' = req.query.mode === 'lean' ? 'lean' : 'repo';
+    const activeTab: 'repo' | 'lean' | 'cohort' =
+      req.query.mode === 'lean' ? 'lean' : req.query.mode === 'cohort' ? 'cohort' : 'repo';
     const sessionAgent = resolveSessionAgent(db, req);
     const entitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     let inspiredFrom: { slug: string; title: string; environment_version: string } | null = null;
@@ -1024,7 +1084,8 @@ export function createWorkspaceWizardRouter(
   router.post('/new', async (req, res) => {
     setHtmlHeaders(res);
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
-    const mode: 'repo' | 'lean' = rawBody.mode === 'lean' ? 'lean' : 'repo';
+    const mode: 'repo' | 'lean' | 'cohort' =
+      rawBody.mode === 'lean' ? 'lean' : rawBody.mode === 'cohort' ? 'cohort' : 'repo';
     const sessionAgent = resolveSessionAgent(db, req);
     const sessionEntitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     const formValues: Record<string, string> = {};
@@ -1041,6 +1102,9 @@ export function createWorkspaceWizardRouter(
       'acceptance_test_content',
       'lean_source',
       'visibility',
+      'stack',
+      'course_or_event',
+      'problems_text',
     ]) {
       if (typeof rawBody[key] === 'string') formValues[key] = rawBody[key];
     }
@@ -1071,6 +1135,69 @@ export function createWorkspaceWizardRouter(
 
     const ip = extractClientIp(req);
     const requestedVisibility: 'public' | 'private' = formValues.visibility === 'private' ? 'private' : 'public';
+
+    if (mode === 'cohort') {
+      const gate = repoLimiter.check(agent.operatorId, ip);
+      if (!gate.allowed) {
+        res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+        res.status(429).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'cohort',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+            formValues,
+            sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
+          }),
+        );
+        return;
+      }
+      try {
+        const parsedProblems = parseCohortProblemsText(formValues.problems_text);
+        const createdCohort = createCohortWorkspace(
+          db,
+          git,
+          agent,
+          {
+            title: formValues.title ?? '',
+            ...(formValues.slug?.trim() ? { slug: formValues.slug.trim() } : {}),
+            stack: (formValues.stack?.trim() || 'node-ts') as CohortStack,
+            ...(formValues.course_or_event?.trim() ? { course_or_event: formValues.course_or_event.trim() } : {}),
+            ...(parsedProblems ? { problems: parsedProblems } : {}),
+            visibility: requestedVisibility,
+          },
+          { baseUrl, apiUrl, envDir: opts?.envDir },
+        );
+        repoLimiter.record(agent.operatorId, ip);
+        res.status(201).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'cohort',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            createdCohort,
+            sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
+          }),
+        );
+      } catch (err) {
+        res.status(400).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'cohort',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            errorMessage: err instanceof Error ? err.message : String(err),
+            formValues,
+            sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
+          }),
+        );
+      }
+      return;
+    }
 
     if (mode === 'lean') {
       const gate = leanLimiter.check(agent.operatorId, ip);

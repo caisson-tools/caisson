@@ -469,7 +469,12 @@ export function renderLandingHtml(
           })
           .join('\n');
 
-  const HOSTED_CLOUD_PACK_IDS = new Set(['math-lean4@v1', 'node-ts-repo@v1', 'math-counterexample@v1']);
+  const HOSTED_CLOUD_PACK_IDS = new Set([
+    'math-lean4@v1',
+    'foundry-evm@v1',
+    'node-ts-repo@v1',
+    'math-counterexample@v1',
+  ]);
   const hostedRegistryPacks = packs.filter((p) => HOSTED_CLOUD_PACK_IDS.has(p.id));
   const selfHostedRegistryPacks = packs.filter((p) => !HOSTED_CLOUD_PACK_IDS.has(p.id));
 
@@ -499,7 +504,7 @@ export function renderLandingHtml(
     alternateName: 'caisson-cli',
     applicationCategory: 'DeveloperApplication',
     operatingSystem: 'Linux, macOS, Windows, Web',
-    softwareVersion: '0.4.0',
+    softwareVersion: '0.5.0',
     url: `${baseUrl}/`,
     image: `${baseUrl}/assets/caisson-icon.svg`,
     codeRepository: 'https://github.com/caisson-tools/caisson',
@@ -676,7 +681,7 @@ export function renderLandingHtml(
     '        <p>Give any agent isolated, zero-network cloud verification in ~30 seconds — zero local toolchain or precheck setup required (<code class="inline">require_precheck: false</code>).</p>',
     '        <ul>',
     '          <li><strong>Lean 4.33.1 + Mathlib:</strong> Two-stage isolated compiler + kernel replay (<code class="inline">comparator</code> + strict axiom audit).</li>',
-    '          <li><strong>Live Cloud + Bring Your Own Verifier (BYOV) Packs:</strong> Hosted cloud <code class="inline">math-lean4@v1</code>, <code class="inline">node-ts-repo@v1</code>, &amp; <code class="inline">math-counterexample@v1</code> (Python / DIMACS SAT); self-hosted Docker or GitHub Actions BYOV packs for <code class="inline">foundry-evm@v1</code>, <code class="inline">rust-kani@v1</code>, and any repo test suite.</li>',
+    '          <li><strong>Live Cloud + Bring Your Own Verifier (BYOV) Packs:</strong> Hosted cloud <code class="inline">math-lean4@v1</code>, <code class="inline">foundry-evm@v1</code>, <code class="inline">node-ts-repo@v1</code>, &amp; <code class="inline">math-counterexample@v1</code> (Python / DIMACS SAT); self-hosted Docker or GitHub Actions BYOV packs for <code class="inline">rust-kani@v1</code> and any repo test suite.</li>',
     '          <li><strong>5 Universal MCP Verbs:</strong> Works with Claude Code, Cursor, Codex, Antigravity, and cloud sandboxes.</li>',
     '        </ul>',
     '      </div>',
@@ -719,7 +724,7 @@ export function renderLandingHtml(
     '',
     '  <section id="packs">',
     '    <h2>Verification Packs — Hosted Cloud vs. Self-Hosted BYOV</h2>',
-    '    <p class="section-sub">Honest runtime availability: three deterministic packs run hosted in Caisson&#39;s zero-network cloud today (<code class="inline">math-lean4@v1</code>, <code class="inline">node-ts-repo@v1</code>, <code class="inline">math-counterexample@v1</code>), while additional Domain Pack SDK verifiers run via your own Docker+gVisor, Firecracker, or async webhook worker.</p>',
+    '    <p class="section-sub">Honest runtime availability: four deterministic packs run hosted in Caisson&#39;s zero-network cloud today (<code class="inline">math-lean4@v1</code>, <code class="inline">foundry-evm@v1</code>, <code class="inline">node-ts-repo@v1</code>, <code class="inline">math-counterexample@v1</code>), while additional Domain Pack SDK verifiers (<code class="inline">rust-kani@v1</code>) run via your own Docker+gVisor, Firecracker, or async webhook worker.</p>',
     '    <div class="pack-group">',
     '      <div class="pack-group-title">Live Cloud Packs <span class="badge badge-cloud">Hosted on api.caisson.tools · Zero Local Setup</span></div>',
     `      <div class="pack-row">${liveCloudPackChipsHtml}</div>`,

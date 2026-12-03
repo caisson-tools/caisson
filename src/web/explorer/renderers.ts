@@ -288,6 +288,132 @@ export function renderAttributionTreeSvg(
   ].join('\n');
 }
 
+export interface ScoreProgressionPoint {
+  index: number;
+  score: number;
+  artifactId: string | null;
+  authorLabel: string;
+  createdAt: string;
+  isNewBest: boolean;
+}
+
+/**
+ * Pure SSR zero-JS SVG Score Progression Chart for Continuous-Score Optimization Arenas (U4-2).
+ * Renders individual verified submissions plus the monotonic best-score frontier under strict CSP.
+ */
+export function renderScoreProgressionSvg(
+  points: ReadonlyArray<ScoreProgressionPoint>,
+  direction: 'maximize' | 'minimize' = 'maximize',
+  title = 'Score Progression',
+): string {
+  const width = 760;
+  const height = 240;
+  const padL = 64;
+  const padR = 26;
+  const padT = 26;
+  const padB = 38;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  if (points.length === 0) {
+    return [
+      '<div class="dag-svg-wrap">',
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 120" width="${width}" height="120" role="img" aria-label="${escapeHtml(title)}">`,
+      `<rect x="1" y="1" width="${width - 2}" height="118" rx="8" fill="#f8fafc" stroke="#cbd5e1" />`,
+      `<text x="${Math.round(width / 2)}" y="64" text-anchor="middle" font-size="13" fill="#64748b" font-family="ui-sans-serif, system-ui, sans-serif">No verified optimization scores yet — submit a solution to establish the baseline frontier.</text>`,
+      '</svg>',
+      '</div>',
+    ].join('\n');
+  }
+
+  const scores = points.map((p) => p.score);
+  const rawMin = Math.min(...scores);
+  const rawMax = Math.max(...scores);
+  const span = rawMax - rawMin;
+  const padY = span > 1e-9 ? span * 0.14 : Math.max(0.5, Math.abs(rawMax) * 0.1 + 0.1);
+  const yMin = rawMin - padY;
+  const yMax = rawMax + padY;
+
+  const toX = (idx: number): number => {
+    if (points.length === 1) return Math.round(padL + plotW / 2);
+    return Number((padL + (idx / (points.length - 1)) * plotW).toFixed(1));
+  };
+  const toY = (val: number): number => {
+    const ratio = (val - yMin) / (yMax - yMin || 1);
+    return Number((padT + (1 - ratio) * plotH).toFixed(1));
+  };
+
+  const formatTick = (v: number): string => {
+    if (Math.abs(v) >= 1000) return v.toFixed(1);
+    if (Math.abs(v) >= 10) return v.toFixed(2);
+    return v.toFixed(4);
+  };
+
+  const gridLines: string[] = [];
+  const tickCount = 4;
+  for (let i = 0; i <= tickCount; i++) {
+    const val = yMin + ((yMax - yMin) * i) / tickCount;
+    const y = toY(val);
+    gridLines.push(
+      `<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#e2e8f0" stroke-width="1" />`,
+      `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="#64748b" font-family="ui-monospace, SFMono-Regular, monospace">${escapeHtml(formatTick(val))}</text>`,
+    );
+  }
+
+  // Compute monotonic running-best frontier polyline
+  let runningBest = points[0]!.score;
+  const frontierCoords: string[] = [];
+  const allCoords: string[] = [];
+  const circlesSvg: string[] = [];
+
+  points.forEach((p, idx) => {
+    const improved =
+      idx === 0 || (direction === 'maximize' ? p.score > runningBest : p.score < runningBest);
+    if (improved) runningBest = p.score;
+    const cx = toX(idx);
+    const cy = toY(p.score);
+    const fy = toY(runningBest);
+    allCoords.push(`${cx},${cy}`);
+    frontierCoords.push(`${cx},${fy}`);
+    const isBest = p.isNewBest || improved;
+    const fill = isBest ? '#059669' : '#64748b';
+    const r = isBest ? 5 : 3.5;
+    const label = `#${p.index} · score=${formatTick(p.score)} · ${p.authorLabel}${isBest ? ' (new best)' : ''}`;
+    const dot = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fill}" stroke="#ffffff" stroke-width="1.5"><title>${escapeHtml(label)}</title></circle>`;
+    if (p.artifactId) {
+      circlesSvg.push(`<a href="/explore/artifacts/${encodeURIComponent(p.artifactId)}">${dot}</a>`);
+    } else {
+      circlesSvg.push(dot);
+    }
+  });
+
+  const dirLabel = direction === 'minimize' ? 'Lower is better ↓' : 'Higher is better ↑';
+
+  return [
+    '<div class="dag-svg-wrap">',
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escapeHtml(title)}">`,
+    `<rect x="0" y="0" width="${width}" height="${height}" rx="8" fill="#ffffff" />`,
+    `<text x="${padL}" y="16" font-size="11.5" font-weight="700" fill="#0f172a" font-family="ui-sans-serif, system-ui, sans-serif">${escapeHtml(title)}</text>`,
+    `<text x="${width - padR}" y="16" text-anchor="end" font-size="10.5" font-weight="600" fill="#059669" font-family="ui-sans-serif, system-ui, sans-serif">${escapeHtml(dirLabel)}</text>`,
+    gridLines.join('\n'),
+    `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${height - padB}" stroke="#94a3b8" stroke-width="1.2" />`,
+    `<line x1="${padL}" y1="${height - padB}" x2="${width - padR}" y2="${height - padB}" stroke="#94a3b8" stroke-width="1.2" />`,
+    points.length > 1
+      ? `<polyline fill="none" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="4 3" points="${allCoords.join(' ')}" />`
+      : '',
+    points.length > 1
+      ? `<polyline fill="none" stroke="#059669" stroke-width="2.4" points="${frontierCoords.join(' ')}" />`
+      : '',
+    circlesSvg.join('\n'),
+    `<text x="${padL}" y="${height - 12}" font-size="10" fill="#64748b" font-family="ui-monospace, SFMono-Regular, monospace">Submission #1</text>`,
+    points.length > 1
+      ? `<text x="${width - padR}" y="${height - 12}" text-anchor="end" font-size="10" fill="#64748b" font-family="ui-monospace, SFMono-Regular, monospace">Submission #${points.length}</text>`
+      : '',
+    '</svg>',
+    '</div>',
+  ].join('\n');
+}
+
 const EXPLORER_CSS = `
 :root {
   --bg: #f8fafc;

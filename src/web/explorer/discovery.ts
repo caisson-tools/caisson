@@ -36,6 +36,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   oss_engineering: 'OSS Engineering',
   algorithms: 'Algorithms',
   security_audit: 'Security Audit',
+  education: 'Education / Cohort',
   general: 'General',
 };
 

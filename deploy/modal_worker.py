@@ -107,6 +107,18 @@ counterexample_py_image = (
     )
 )
 
+foundry_evm_image = (
+    modal.Image.from_dockerfile(
+        "packs/foundry-evm/verifier/Dockerfile",
+        context_dir="packs/foundry-evm/verifier",
+        add_python="3.12",
+    ).entrypoint([])
+    if Path("packs/foundry-evm/verifier/Dockerfile").exists()
+    else modal.Image.debian_slim(python_version="3.12").add_local_file(
+        "packs/foundry-evm/verifier/run.py", "/verifier/run.py", copy=True
+    )
+)
+
 
 def _extract_bundle_safely(bundle_tar_b64: str, dest_dir: Path) -> None:
     raw = base64.b64decode(bundle_tar_b64)
@@ -300,13 +312,28 @@ def verify_counterexample_py(bundle_tar_b64: str) -> dict:
     return _run_verifier_subprocess(["python3", "/verifier/run.py"], bundle_tar_b64, timeout_sec=90)
 
 
-SUPPORTED_MODAL_VERIFIERS = ("math-lean4", "node-ts-repo", "counterexample-py")
+@app.function(
+    image=foundry_evm_image,
+    cpu=2.0,
+    memory=4096,
+    timeout=210,
+    block_network=True,
+    restrict_modal_access=True,
+    single_use_containers=True,
+)
+def verify_foundry_evm(bundle_tar_b64: str) -> dict:
+    return _run_verifier_subprocess(["python3", "/verifier/run.py"], bundle_tar_b64, timeout_sec=180)
+
+
+SUPPORTED_MODAL_VERIFIERS = ("math-lean4", "node-ts-repo", "counterexample-py", "foundry-evm")
 
 
 def _normalize_verifier_kind(raw_kind: str) -> str:
     kind = (raw_kind or "").strip().lower()
     if kind in ("counterexample-py", "math-counterexample", "math-counterexample@v1"):
         return "counterexample-py"
+    if kind in ("foundry-evm", "foundry-evm@v1", "foundry"):
+        return "foundry-evm"
     return kind
 
 
@@ -334,6 +361,8 @@ def dispatch_verification():
             return check_math_bundle(bundle_b64)
         if kind == "counterexample-py":
             return verify_counterexample_py.remote(bundle_b64)
+        if kind == "foundry-evm":
+            return verify_foundry_evm.remote(bundle_b64)
         raise HTTPException(
             status_code=400,
             detail=(
@@ -355,6 +384,8 @@ def run_verification_cli(verifier_kind: str = "", bundle_b64: str = "") -> None:
         res = check_math_bundle(bundle_b64)
     elif kind == "counterexample-py":
         res = verify_counterexample_py.remote(bundle_b64)
+    elif kind == "foundry-evm":
+        res = verify_foundry_evm.remote(bundle_b64)
     else:
         res = {
             "status": "error",

@@ -183,13 +183,13 @@ class ModalCounterexampleWorkerTests(unittest.TestCase):
 
         buf_err = io.StringIO()
         with contextlib.redirect_stdout(buf_err):
-            worker.run_verification_cli("foundry-evm", "ZmFrZQ==")
+            worker.run_verification_cli("rust-kani", "ZmFrZQ==")
         err_out = json.loads(buf_err.getvalue())
         self.assertEqual(err_out["status"], "error")
         self.assertEqual(err_out["metrics"]["error_code"], "UNSUPPORTED_MODAL_VERIFIER")
         self.assertEqual(
             err_out["metrics"]["supported_modal_verifiers"],
-            ["math-lean4", "node-ts-repo", "counterexample-py"],
+            ["math-lean4", "node-ts-repo", "counterexample-py", "foundry-evm"],
         )
 
     def test_verify_counterexample_py_runs_setpriv_uid_65532_and_nonzero_exit_guard(self):

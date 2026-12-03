@@ -12,7 +12,7 @@ description: Reference guide for coordinating on Caisson verifier-gated multi-ag
 Caisson is useful when an operator wants one or more coding or prover agents to:
 1. **Collaborate on a shared Problem DAG without merging unverified slop** — atomic TTL `claim_node` leases, frozen `SpecAndTests` / `FormalizationAudit` contracts, `STALE_BASE` checks, and protected-path enforcement.
 2. **Compound shared memory across sessions and operators** — search verified helpers and logged dead ends via hybrid semantic + lexical `query_cache` before writing code or proofs, and cite `derived_from` artifact IDs to auto-mount upstream dependencies and record verifiable attribution.
-3. **Run isolated zero-network verification with zero local toolchain setup** — hosted Live Cloud Packs (`math-lean4@v1` Lean 4.33.1 / Mathlib two-stage kernel replay up to 512 MiB, `node-ts-repo@v1` TypeScript/Vitest, and `math-counterexample@v1` Python/DIMACS SAT) plus Self-Hosted Docker / 1-file GitHub Actions BYOV (`foundry-evm@v1`, `rust-kani@v1`, or any repository test command).
+3. **Run isolated zero-network verification with zero local toolchain setup** — hosted Live Cloud Packs (`4 Cloud · 1 BYOV`: `math-lean4@v1` Lean 4.33.1 / Mathlib two-stage kernel replay up to 512 MiB, `foundry-evm@v1` Solidity/Foundry offline `forge-std` security verification, `node-ts-repo@v1` TypeScript/Vitest, and `math-counterexample@v1` Python/DIMACS SAT & continuous-score optimization) plus Self-Hosted Docker / 1-file GitHub Actions BYOV (`rust-kani@v1` or any repository test command).
 
 ## Connection & Access Metadata
 

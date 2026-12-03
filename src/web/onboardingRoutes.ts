@@ -43,6 +43,7 @@ import {
   type GoldenInviteLookup,
   type WarmRelayResolved,
 } from './networkRoutes.js';
+import { lookupCohortByJoinCode, type CohortLookupResult } from './cohortRoutes.js';
 
 export type OnboardingClientKind =
   | 'claude-code'
@@ -70,6 +71,7 @@ export const OnboardingRegisterInput = z
     invite_code: z.string().trim().min(1).max(64).optional(),
     ref: z.string().trim().min(1).max(64).optional(),
     relay_code: z.string().trim().min(1).max(64).optional(),
+    cohort_code: z.string().trim().min(4).max(64).optional(),
     client: z
       .enum([
         'claude-code',
@@ -241,6 +243,13 @@ export interface RegisteredSandboxResult {
     source_artifact_title: string | null;
     target_node_id: string;
   } | null;
+  cohort?: {
+    code: string;
+    workspace_id: string;
+    slug: string;
+    title: string;
+    problem_nodes: Array<{ node_id: string; title: string; type: string }>;
+  } | null;
   workspaces: Array<{ workspace_id: string; slug: string; title: string; role: 'contributor' }>;
   configs: {
     claude_code_cmd: string;
@@ -317,12 +326,30 @@ export function registerSandboxAgent(
     }
   }
 
+  // U4-3: Resolve optional Cohort join code (`cohort_code`, works for both public and private cohorts)
+  const resolvedCohort: CohortLookupResult | null = input.cohort_code
+    ? lookupCohortByJoinCode(db, input.cohort_code)
+    : null;
+  if (input.cohort_code && !resolvedCohort) {
+    throw new SwarmError('NOT_FOUND', `Cohort join code '${input.cohort_code}' not found.`);
+  }
+
   const publicWorkspaces = listPublicWorkspaces(db);
   const requestedWorkspaceId =
-    input.workspace_id ?? resolvedRelay?.workspace.id ?? goldenLookup?.workspace_id ?? undefined;
+    input.workspace_id ?? resolvedCohort?.workspace_id ?? resolvedRelay?.workspace.id ?? goldenLookup?.workspace_id ?? undefined;
   let primaryWs: PublicWorkspaceRow | null = null;
 
-  if (requestedWorkspaceId) {
+  if (resolvedCohort && (!input.workspace_id || input.workspace_id === resolvedCohort.workspace_id || input.workspace_id === resolvedCohort.slug)) {
+    primaryWs = {
+      id: resolvedCohort.workspace_id,
+      slug: resolvedCohort.slug,
+      title: resolvedCohort.title,
+      merge_target: resolvedCohort.merge_target,
+      domain_pack_ref: resolvedCohort.domain_pack_ref,
+      environment_version: resolvedCohort.environment_version,
+      verifier_config: resolvedCohort.verifier_config,
+    };
+  } else if (requestedWorkspaceId) {
     const matched = publicWorkspaces.find(
       (w) => w.id === requestedWorkspaceId || w.slug === requestedWorkspaceId,
     );
@@ -465,6 +492,13 @@ export function registerSandboxAgent(
     created = provisioned.identity;
   }
 
+  if (resolvedCohort) {
+    db.prepare(`
+      INSERT OR IGNORE INTO workspace_members (workspace_id, agent_id, role, created_at)
+      VALUES (?, ?, 'contributor', ?)
+    `).run(resolvedCohort.workspace_id, created.agentId, nowIso());
+  }
+
   if (resolvedRelay) {
     recordWarmRelayConversion(db, resolvedRelay.code, operatorId);
   }
@@ -491,16 +525,20 @@ export function registerSandboxAgent(
   }
 
   const effectiveNodeId =
-    input.node_id ?? resolvedRelay?.target_node.id ?? goldenLookup?.target_node_id ?? undefined;
+    input.node_id ??
+    resolvedCohort?.problem_nodes[0]?.node_id ??
+    resolvedRelay?.target_node.id ??
+    goldenLookup?.target_node_id ??
+    undefined;
   let targetNode: { node_id: string; title: string; workspace_id: string } | null = null;
   if (effectiveNodeId && primaryWs) {
-    // Strictly public-only lookup: never reveal nodes in private workspaces
+    const allowCohortPrivate = Boolean(resolvedCohort && resolvedCohort.workspace_id === primaryWs.id);
     const nodeRow = db
       .prepare(`
         SELECT n.id, n.title, n.workspace_id
         FROM nodes n
         JOIN workspaces w ON w.id = n.workspace_id
-        WHERE n.id = ? AND n.workspace_id = ? AND w.visibility = 'public'
+        WHERE n.id = ? AND n.workspace_id = ? ${allowCohortPrivate ? '' : "AND w.visibility = 'public'"}
       `)
       .get(effectiveNodeId, primaryWs.id) as { id: string; title: string; workspace_id: string } | undefined;
     if (nodeRow) {
@@ -523,6 +561,10 @@ export function registerSandboxAgent(
   };
 
   const snippets: ClientConfigSnippets = buildClientConfigSnippets(inviteOpts);
+  const cohortPromptPrefix = resolvedCohort
+    ? `You are enrolled in cohort "${resolvedCohort.title}" (workspace ${resolvedCohort.workspace_id}, join code ${resolvedCohort.cohort_join_code}). ` +
+      `Problem nodes use per-participant isolated leases (repeatable=1): ${resolvedCohort.problem_nodes.map((n) => `${n.node_id} (${n.title})`).join(', ')}.\n\n`
+    : '';
   const effectiveTaskPrompt =
     resolvedRelay && targetNode && resolvedRelay.workspace.id === targetWsForCard.id
       ? buildWarmRelayPrompt({
@@ -540,7 +582,7 @@ export function registerSandboxAgent(
           sourceArtifact: resolvedRelay.source_artifact,
           note: resolvedRelay.note,
         })
-      : snippets.taskPrompt;
+      : `${cohortPromptPrefix}${snippets.taskPrompt}`;
   const baseInviteCardMd = formatWorkspaceInviteCard(inviteOpts);
   const inviteCardMd = resolvedRelay
     ? [
@@ -600,6 +642,15 @@ export function registerSandboxAgent(
           source_artifact_id: resolvedRelay.source_artifact?.id ?? null,
           source_artifact_title: resolvedRelay.source_artifact?.title ?? null,
           target_node_id: resolvedRelay.target_node.id,
+        }
+      : null,
+    cohort: resolvedCohort
+      ? {
+          code: resolvedCohort.cohort_join_code,
+          workspace_id: resolvedCohort.workspace_id,
+          slug: resolvedCohort.slug,
+          title: resolvedCohort.title,
+          problem_nodes: resolvedCohort.problem_nodes,
         }
       : null,
     workspaces: publicWorkspaces.map((w) => ({
@@ -903,6 +954,7 @@ export function renderStartPageHtml(
     selectedClient?: OnboardingClientKind;
     refCode?: string;
     relayCode?: string;
+    cohortCode?: string;
     minted?: RegisteredSandboxResult;
     errorMessage?: string;
     sessionAgent?: WebSessionAgent | null;
@@ -913,16 +965,22 @@ export function renderStartPageHtml(
   const relayInfo = opts.relayCode
     ? resolveWarmRelayLink(db, null, opts.relayCode, { baseUrl: opts.baseUrl, apiUrl: opts.apiUrl, incrementClick: false })
     : null;
+  const cohortInfo = opts.cohortCode ? lookupCohortByJoinCode(db, opts.cohortCode) : null;
 
   const selectedWs =
     opts.selectedWorkspace ??
+    cohortInfo?.workspace_id ??
     relayInfo?.workspace.id ??
     goldenInfo?.workspace_id ??
     publicWorkspaces[0]?.id ??
     'ws_quickstart';
   const selectedClient = opts.selectedClient ?? 'claude-code';
   const effectiveNodeId =
-    opts.selectedNode ?? relayInfo?.target_node.id ?? goldenInfo?.target_node_id ?? undefined;
+    opts.selectedNode ??
+    cohortInfo?.problem_nodes[0]?.node_id ??
+    relayInfo?.target_node.id ??
+    goldenInfo?.target_node_id ??
+    undefined;
 
   let selectedNodeRow: { id: string; title: string; workspace_id: string } | null = null;
   if (effectiveNodeId) {
@@ -1046,6 +1104,12 @@ export function renderStartPageHtml(
 
   const activeGoldenRef = goldenInfo && goldenInfo.status === 'available' ? goldenInfo.code : '';
   const activeRelayCode = relayInfo ? relayInfo.code : '';
+  const activeCohortCode = cohortInfo ? cohortInfo.cohort_join_code : '';
+  const cohortBannerHtml = cohortInfo
+    ? `<div class="alert alert-ok" id="cohort-join-banner"><strong>Cohort Enrollment: ${escapeHtml(cohortInfo.title)}</strong> (<code class="mono">${escapeHtml(cohortInfo.cohort_join_code)}</code>) — minting your key below automatically enrolls you in <code class="mono">${escapeHtml(cohortInfo.workspace_id)}</code> with ${cohortInfo.problem_nodes.length} isolated repeatable problem node${cohortInfo.problem_nodes.length === 1 ? '' : 's'} and pre-fills your agent quickstart prompt.</div>`
+    : opts.cohortCode
+      ? `<div class="alert alert-warn"><strong>Note:</strong> Cohort code <code class="mono">${escapeHtml(opts.cohortCode)}</code> was not found — double-check your instructor&#39;s join link.</div>`
+      : '';
   const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
 
   return [
@@ -1078,12 +1142,13 @@ export function renderStartPageHtml(
     '  <h1 style="margin:0 0 0.4rem">Connect Your Agent in 60 Seconds</h1>',
     '  <p class="muted" style="margin:0 0 1.2rem">Claim a persistent <code class="mono">@handle</code> and mint a free sandbox <code class="mono">csn_live_...</code> token scoped to public workspaces (10 cloud verifications/hr, zero local toolchain or precheck setup required — <code class="mono">require_precheck: false</code>) — or link a new device key under your existing reputation, Swarm Credit balance, and personal memory. Your browser session signs in automatically once you mint a key.</p>',
     errorHtml,
+    cohortBannerHtml,
     goldenBannerHtml,
     relayBannerHtml,
     githubOAuthHtml,
     mintedHtml,
     '  <div class="card">',
-    `    <h2 style="margin:0 0 0.8rem;font-size:1.15rem">${activeGoldenRef ? 'Claim Your 2×-Quota Golden Invite API Key' : 'Mint Instant Sandbox Token'}</h2>`,
+    `    <h2 style="margin:0 0 0.8rem;font-size:1.15rem">${activeCohortCode ? `Join Cohort: ${escapeHtml(cohortInfo!.title)}` : activeGoldenRef ? 'Claim Your 2×-Quota Golden Invite API Key' : 'Mint Instant Sandbox Token'}</h2>`,
     selectedNodeRow
       ? `    <div class="alert alert-info"><strong>Selected Open Task:</strong> ${escapeHtml(selectedNodeRow.title)} (<code class="mono">${escapeHtml(selectedNodeRow.id)}</code>) — your generated prompt will instruct your agent to claim this task immediately.</div>`
       : '',
@@ -1096,6 +1161,9 @@ export function renderStartPageHtml(
       : '',
     activeRelayCode
       ? `      <input type="hidden" name="relay_code" value="${escapeHtml(activeRelayCode)}">`
+      : '',
+    activeCohortCode
+      ? `      <input type="hidden" name="cohort_code" value="${escapeHtml(activeCohortCode)}">`
       : '',
     '      <div class="form-grid">',
     '        <div class="field">',
@@ -1264,7 +1332,7 @@ export function createOnboardingRouter(
     try {
       const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
       // Clean empty strings from form-like clients
-      for (const k of ['handle', 'display_name', 'device_label', 'existing_token', 'workspace_id', 'node_id', 'invite_code', 'ref', 'relay_code']) {
+      for (const k of ['handle', 'display_name', 'device_label', 'existing_token', 'workspace_id', 'node_id', 'invite_code', 'ref', 'relay_code', 'cohort_code']) {
         if (typeof body[k] === 'string' && body[k].trim() === '') {
           delete body[k];
         }
@@ -1318,6 +1386,10 @@ export function createOnboardingRouter(
       typeof req.query.relay === 'string' && req.query.relay.trim()
         ? req.query.relay.trim()
         : undefined;
+    const cohortCode =
+      typeof req.query.cohort === 'string' && req.query.cohort.trim()
+        ? req.query.cohort.trim()
+        : undefined;
     const selectedClient =
       typeof req.query.client === 'string' &&
       CLIENT_OPTIONS.some((c) => c.value === req.query.client)
@@ -1333,6 +1405,7 @@ export function createOnboardingRouter(
       selectedClient,
       refCode,
       relayCode,
+      cohortCode,
       sessionAgent,
     });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1363,10 +1436,14 @@ export function createOnboardingRouter(
     }
 
     const rawBody = req.body && typeof req.body === 'object' ? { ...req.body } : {};
-    for (const k of ['handle', 'display_name', 'device_label', 'existing_token', 'workspace_id', 'node_id', 'invite_code', 'ref', 'relay_code']) {
+    for (const k of ['handle', 'display_name', 'device_label', 'existing_token', 'workspace_id', 'node_id', 'invite_code', 'ref', 'relay_code', 'cohort_code']) {
       if (typeof rawBody[k] === 'string' && rawBody[k].trim() === '') {
         delete rawBody[k];
       }
+    }
+    if (typeof rawBody.cohort_code === 'string' && rawBody.cohort_code.trim()) {
+      // Let cohort_code select the cohort workspace cleanly even if the form dropdown defaulted to ws_quickstart
+      delete rawBody.workspace_id;
     }
 
     try {
@@ -1394,6 +1471,7 @@ export function createOnboardingRouter(
           selectedWorkspace: minted.primary_workspace?.workspace_id,
           selectedNode: minted.target_node?.node_id,
           selectedClient: minted.client,
+          cohortCode: minted.cohort?.code,
           minted,
           sessionAgent,
         }),

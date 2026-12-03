@@ -51,8 +51,10 @@ import {
   renderLatexProse,
   renderPageShell,
   renderProofReceiptCard,
+  renderScoreProgressionSvg,
   type AttributionNodeMeta,
   type ProofReceiptData,
+  type ScoreProgressionPoint,
 } from './renderers.js';
 
 const EXPLORER_CSP =
@@ -643,7 +645,8 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
   const nodes = db
     .prepare(
       `SELECT id, type, status, title, spec_summary, spec_git_path, spec_hash, payload_ref,
-              category, skills_json, difficulty, estimated_minutes, updated_at
+              category, skills_json, difficulty, estimated_minutes, repeatable,
+              score_direction, best_score, best_artifact_id, updated_at
        FROM nodes WHERE workspace_id = ? ORDER BY id ASC`,
     )
     .all(ws.id) as any[];
@@ -701,6 +704,7 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
       skills: parseSkillsJson(ws.skills_json),
       difficulty: String(ws.difficulty ?? 'standard'),
       estimated_minutes: Number(ws.estimated_minutes ?? 15),
+      workspace_mode: String(ws.workspace_mode ?? 'standard'),
     },
     nodes: nodes.map((n) => ({
       ...n,
@@ -708,6 +712,10 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
       skills: parseSkillsJson(n.skills_json),
       difficulty: String(n.difficulty ?? ws.difficulty ?? 'standard'),
       estimated_minutes: Number(n.estimated_minutes ?? ws.estimated_minutes ?? 15),
+      repeatable: Boolean(n.repeatable),
+      score_direction: String(n.score_direction ?? 'maximize'),
+      best_score: typeof n.best_score === 'number' ? n.best_score : null,
+      best_artifact_id: n.best_artifact_id ?? null,
       active_bounty: activeBountyByNode.get(String(n.id)) ?? null,
     })),
     edges,
@@ -715,6 +723,178 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
     recent_runs: recentRuns,
     layout,
   };
+}
+
+interface OptimizationSolutionEntry {
+  artifact_id: string;
+  node_id: string;
+  node_title: string;
+  score: number;
+  direction: 'maximize' | 'minimize';
+  author_operator_id: string;
+  author_handle: string;
+  author_display: string;
+  derived_from: string[];
+  summary: string;
+  created_at: string;
+  is_new_best: boolean;
+}
+
+function queryPublicOptimizationHistory(
+  db: Database.Database,
+  workspaceId: string,
+  nodeId?: string,
+): {
+  entries: OptimizationSolutionEntry[];
+  topSolutions: OptimizationSolutionEntry[];
+  direction: 'maximize' | 'minimize';
+} {
+  const rows = db
+    .prepare(`
+      SELECT
+        r.id AS run_id,
+        r.node_id,
+        n.title AS node_title,
+        n.score_direction,
+        r.artifact_id,
+        r.verifier_result,
+        COALESCE(r.completed_at, r.created_at) AS ts,
+        a.summary,
+        a.author_agent_id,
+        ag.operator_id,
+        ag.display_name
+      FROM verification_runs r
+      JOIN workspaces w ON w.id = r.workspace_id
+      JOIN nodes n ON n.id = r.node_id
+      JOIN artifacts a ON a.id = r.artifact_id AND a.visibility = 'public' AND a.artifact_type <> 'dead_end'
+      LEFT JOIN agent_identities ag ON ag.id = a.author_agent_id
+      WHERE r.workspace_id = ?
+        AND w.visibility = 'public'
+        AND r.status = 'pass'
+        ${nodeId ? 'AND r.node_id = ?' : ''}
+      ORDER BY COALESCE(r.completed_at, r.created_at) ASC, r.id ASC
+    `)
+    .all(...(nodeId ? [workspaceId, nodeId] : [workspaceId])) as any[];
+
+  const operatorIds = Array.from(new Set(rows.map((r) => String(r.operator_id ?? '')).filter(Boolean)));
+  const handleMap = getOperatorHandleMap(db, operatorIds);
+
+  const direction: 'maximize' | 'minimize' =
+    rows[0]?.score_direction === 'minimize' ? 'minimize' : 'maximize';
+
+  const bestByNode = new Map<string, number>();
+  const entries: OptimizationSolutionEntry[] = [];
+
+  for (const r of rows) {
+    const vr = safeParseJson(r.verifier_result);
+    const score = typeof vr.score === 'number' && Number.isFinite(vr.score) ? vr.score : 0;
+    const dir: 'maximize' | 'minimize' = r.score_direction === 'minimize' ? 'minimize' : 'maximize';
+    const prevBest = bestByNode.get(r.node_id);
+    const isNewBest =
+      prevBest === undefined || (dir === 'maximize' ? score > prevBest : score < prevBest);
+    if (isNewBest) bestByNode.set(r.node_id, score);
+
+    const parents = db
+      .prepare('SELECT parent_artifact_id FROM artifact_lineage WHERE artifact_id = ? ORDER BY parent_artifact_id ASC')
+      .all(r.artifact_id)
+      .map((p: any) => String(p.parent_artifact_id));
+
+    const opId = String(r.operator_id ?? 'unknown');
+    const mappedHandle = handleMap.get(opId);
+    entries.push({
+      artifact_id: String(r.artifact_id),
+      node_id: String(r.node_id),
+      node_title: String(r.node_title),
+      score,
+      direction: dir,
+      author_operator_id: opId,
+      author_handle: mappedHandle ?? opId,
+      author_display: mappedHandle ? `@${mappedHandle}` : String(r.display_name ?? opId),
+      derived_from: parents,
+      summary: String(r.summary ?? ''),
+      created_at: String(r.ts),
+      is_new_best: isNewBest,
+    });
+  }
+
+  const topSolutions = [...entries].sort((a, b) =>
+    a.direction === 'minimize' ? a.score - b.score : b.score - a.score,
+  );
+  return { entries, topSolutions, direction };
+}
+
+function renderOptimizationArenaSectionHtml(
+  db: Database.Database,
+  ws: { id: string; slug: string; workspace_mode?: string },
+  nodes: Array<{ id: string; title: string; score_direction?: string; best_score?: number | null; best_artifact_id?: string | null }>,
+  focusNodeId?: string,
+): string {
+  if (ws.workspace_mode !== 'optimization') return '';
+  const targetNode = focusNodeId
+    ? nodes.find((n) => n.id === focusNodeId) ?? null
+    : nodes.find((n) => typeof n.best_score === 'number') ?? nodes[0] ?? null;
+
+  const chartNodeId = focusNodeId ?? targetNode?.id;
+  const chartHistory = queryPublicOptimizationHistory(db, ws.id, chartNodeId);
+  const allHistory = focusNodeId ? chartHistory : queryPublicOptimizationHistory(db, ws.id);
+  const dir: 'maximize' | 'minimize' =
+    targetNode?.score_direction === 'minimize' ? 'minimize' : chartHistory.direction;
+
+  const points: ScoreProgressionPoint[] = chartHistory.entries.map((e, i) => ({
+    index: i + 1,
+    score: e.score,
+    artifactId: e.artifact_id,
+    authorLabel: e.author_display,
+    createdAt: e.created_at,
+    isNewBest: e.is_new_best,
+  }));
+
+  const chartTitle = targetNode
+    ? `Score Progression — ${targetNode.title}`
+    : 'Optimization Score Progression';
+  const bestVal =
+    typeof targetNode?.best_score === 'number'
+      ? targetNode.best_score.toFixed(4)
+      : chartHistory.topSolutions[0]
+        ? chartHistory.topSolutions[0].score.toFixed(4)
+        : '—';
+
+  const topRows = (focusNodeId ? chartHistory.topSolutions : allHistory.topSolutions)
+    .slice(0, 12)
+    .map((s, idx) => {
+      const parentLinks =
+        s.derived_from.length > 0
+          ? s.derived_from
+              .map((pid) => `<a class="mono" href="/explore/artifacts/${encodeURIComponent(pid)}">${escapeHtml(pid.slice(0, 18))}</a>`)
+              .join(', ')
+          : '<span class="muted">baseline</span>';
+      return [
+        '<tr>',
+        `  <td><strong>#${idx + 1}</strong>${s.is_new_best ? ' <span class="badge badge-verified">record</span>' : ''}</td>`,
+        `  <td class="mono"><strong>${escapeHtml(s.score.toFixed(6))}</strong> <span class="muted">(${escapeHtml(s.direction === 'minimize' ? 'min' : 'max')})</span></td>`,
+        focusNodeId ? '' : `  <td><a href="/explore/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(s.node_id)}">${escapeHtml(s.node_title)}</a></td>`,
+        `  <td><a href="/explore/u/${encodeURIComponent(s.author_handle)}">${escapeHtml(s.author_display)}</a></td>`,
+        `  <td><a class="mono" href="/explore/artifacts/${encodeURIComponent(s.artifact_id)}">${escapeHtml(s.artifact_id)}</a><div class="muted" style="font-size:0.8rem">${escapeHtml(s.summary.slice(0, 96))}</div></td>`,
+        `  <td>${parentLinks}</td>`,
+        '</tr>',
+      ].join('\n');
+    })
+    .join('\n');
+
+  return [
+    '<section class="card" id="optimization-arena" aria-label="Optimization Arena Score Progression">',
+    '  <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.5rem">',
+    `    <h2 style="margin:0;font-size:1.1rem">Continuous-Score Optimization Arena · Best: <span class="mono">${escapeHtml(bestVal)}</span></h2>`,
+    `    <span class="badge badge-verified">${escapeHtml(dir === 'minimize' ? 'Minimize ↓' : 'Maximize ↑')} · ${allHistory.entries.length} verified solutions</span>`,
+    '  </div>',
+    '  <p class="muted" style="margin:0 0 0.75rem;font-size:0.86rem">Nodes stay open across passing submissions. Any verified submission that strictly beats <code class="mono">best_score</code> promotes a new record while preserving <code class="mono">derived_from</code> improvement lineage.</p>',
+    renderScoreProgressionSvg(points, dir, chartTitle),
+    '  <h3 style="margin:1rem 0 0.45rem;font-size:0.98rem">Top Verified Solutions</h3>',
+    topRows
+      ? `  <table><thead><tr><th>Rank</th><th>Score</th>${focusNodeId ? '' : '<th>Target</th>'}<th>Author</th><th>Verified Artifact</th><th>Derived From</th></tr></thead><tbody>${topRows}</tbody></table>`
+      : '  <p class="muted" style="margin:0;font-size:0.86rem">No verified optimization solutions recorded yet.</p>',
+    '</section>',
+  ].join('\n');
 }
 
 export function renderWorkspaceDagHtml(
@@ -809,9 +989,16 @@ export function renderWorkspaceDagHtml(
     '</section>',
   ].join('\n');
 
+  const optimizationSectionHtml = renderOptimizationArenaSectionHtml(db, ws, nodes);
+
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">${escapeHtml(ws.title)}</h1>`,
+    ws.workspace_mode === 'optimization'
+      ? `  <span class="badge badge-verified">Optimization Arena</span>`
+      : ws.workspace_mode === 'cohort'
+        ? `  <span class="badge badge-specialty">Cohort Workspace</span>`
+        : '',
     `  <span class="badge badge-category">${escapeHtml(formatCategoryLabel(ws.category))}</span>`,
     `  <span class="badge badge-diff-${escapeHtml(ws.difficulty)}">${escapeHtml(ws.difficulty)} · ~${ws.estimated_minutes}m</span>`,
     `</div>`,
@@ -820,6 +1007,9 @@ export function renderWorkspaceDagHtml(
     `<div style="margin-bottom:1rem;display:flex;gap:1rem;flex-wrap:wrap;font-size:0.9rem;align-items:center">`,
     opts?.showManageLink
       ? `  <a class="btn-filter" href="/w/${encodeURIComponent(ws.slug)}/manage">Manage DAG &amp; Team Studio →</a>`
+      : '',
+    opts?.showManageLink && ws.workspace_mode === 'cohort'
+      ? `  <a class="btn-claim" href="/w/${encodeURIComponent(ws.slug)}/cohort">Cohort Grading Matrix →</a>`
       : '',
     `  <a href="/explore/tasks?workspace=${encodeURIComponent(ws.slug)}">Open Tasks</a>`,
     `  <a href="/explore/w/${encodeURIComponent(ws.slug)}/leaderboard">Sprint Leaderboard</a>`,
@@ -835,6 +1025,7 @@ export function renderWorkspaceDagHtml(
     `  <div class="stat-pill"><span class="muted">Claimed / Verifying</span><strong>${countStatus('claimed') + countStatus('verifying')}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Edges</span><strong>${edges.length}</strong></div>`,
     `</div>`,
+    optimizationSectionHtml,
     recentRunsStripHtml,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Problem DAG Visualizer</h2>`,
@@ -1107,6 +1298,21 @@ export function renderNodeProofViewerHtml(
       ].join('\n')
     : '';
 
+  const nodeOptimizationHtml = renderOptimizationArenaSectionHtml(
+    db,
+    ws,
+    [
+      {
+        id: node.id,
+        title: node.title,
+        score_direction: node.score_direction,
+        best_score: typeof node.best_score === 'number' ? node.best_score : null,
+        best_artifact_id: node.best_artifact_id ?? null,
+      },
+    ],
+    node.id,
+  );
+
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">${escapeHtml(node.title)}</h1>`,
@@ -1118,6 +1324,7 @@ export function renderNodeProofViewerHtml(
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(node.id)} · spec_hash: ${escapeHtml(String(node.spec_hash).slice(0, 16))}… · <a href="/w/${encodeURIComponent(ws.slug)}/nodes/${encodeURIComponent(node.id)}.md">Raw Markdown</a></div>`,
     activeBountyCardHtml,
+    nodeOptimizationHtml,
     proofReceiptCardHtml,
     airlockedHelpCardHtml,
     `<div class="card">`,

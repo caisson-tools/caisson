@@ -47,6 +47,9 @@ export function finalizeVerificationRun(params: {
   commitSha: string | null;
   finalStatus: 'pass' | 'fail' | 'error';
   practiceMode?: boolean;
+  optimizationMode?: boolean;
+  isNewBest?: boolean;
+  bestScore?: number | null;
   bountySettlement?: BountySettlementOutcome | null;
   scSettlement?: MintSettlementResult | null;
   prSyncPromise?: Promise<DraftPrSyncResult | null>;
@@ -70,7 +73,8 @@ export function finalizeVerificationRun(params: {
   const verifierCfg = JSON.parse(ws.verifier_config);
   const payloadMeta = JSON.parse(run.payload_meta || '{}');
   const completedAt = nowIso();
-  const isRepeatable = Boolean(node.repeatable);
+  const isOptimization = ws.workspace_mode === 'optimization';
+  const isRepeatable = Boolean(node.repeatable) || isOptimization;
 
   if (result.status !== 'pass') {
     const revertStatus = node.claim_agent_id && node.claim_expires_at && node.claim_expires_at > completedAt ? 'claimed' : 'open';
@@ -98,15 +102,18 @@ export function finalizeVerificationRun(params: {
       artifactId: null,
       commitSha: null,
       finalStatus: result.status,
-      ...(isRepeatable ? { practiceMode: true } : {}),
+      ...(isRepeatable && !isOptimization ? { practiceMode: true } : {}),
+      ...(isOptimization ? { optimizationMode: true, isNewBest: false, bestScore: typeof node.best_score === 'number' ? node.best_score : null } : {}),
     };
   }
 
   const submissionFiles = git.readAttemptFiles(ws.git_repo_uri, run.submission_git_ref);
 
-  // L1-1: Repeatable Quickstart Practice Mode — verify in the real sandbox, commit a permanent
-  // personal receipt on refs/practice/<nodeId>/<runId> (leaving main untouched and node open),
-  // mint a personal artifact + attribution lineage, and clear only this agent's practice lease.
+  // L1-1 + U4-2: Repeatable Practice / Cohort / Continuous-Score Optimization Mode —
+  // verify in the real sandbox, commit a permanent personal receipt on refs/practice/<nodeId>/<runId>
+  // (leaving main untouched and node open for concurrent contributors), mint a verified artifact
+  // with full derived_from attribution lineage, update best_score / best_artifact_id when strictly
+  // improving in optimization mode, and clear only this agent's per-agent lease.
   if (isRepeatable) {
     const receipt = git.commitPracticeReceipt({
       repoDir: ws.git_repo_uri,
@@ -116,7 +123,7 @@ export function finalizeVerificationRun(params: {
       baseGitSha: run.base_git_sha ?? ws.git_head_sha,
       files: submissionFiles,
       extraProtectedPaths: verifierCfg.protected_paths ?? [],
-      commitMessage: `practice-verified(${node.id}): ${run.id} by ${run.agent_id}`,
+      commitMessage: `${isOptimization ? 'optimization-verified' : 'practice-verified'}(${node.id}): ${run.id} by ${run.agent_id}`,
     });
 
     if (!receipt.ok) {
@@ -125,26 +132,58 @@ export function finalizeVerificationRun(params: {
         deterministic: result.deterministic,
         score: 0,
         metrics: { ...result.metrics, stale_base: false, reason: receipt.reason, conflicting_paths: receipt.conflictingPaths },
-        logs: `${receipt.reason} during practice receipt commit: conflicting paths [${receipt.conflictingPaths.join(', ')}]`,
+        logs: `${receipt.reason} during ${isOptimization ? 'optimization' : 'practice'} receipt commit: conflicting paths [${receipt.conflictingPaths.join(', ')}]`,
       };
       db.prepare(`
         UPDATE verification_runs
         SET status = 'fail', verifier_result = ?, compute_ms = ?, completed_at = ?, callback_token_hash = NULL
         WHERE id = ?
       `).run(JSON.stringify(conflictResult), computeMs, completedAt, run.id);
-      return { merged: false, artifactId: null, commitSha: null, finalStatus: 'fail', practiceMode: true };
+      return {
+        merged: false,
+        artifactId: null,
+        commitSha: null,
+        finalStatus: 'fail',
+        ...(isOptimization ? { optimizationMode: true, isNewBest: false, bestScore: typeof node.best_score === 'number' ? node.best_score : null } : { practiceMode: true }),
+      };
     }
 
     const artifactId = newId('art');
     const primaryPath = receipt.writtenPaths[0] ?? '';
     const preview = submissionFiles[0]?.content.toString('utf8').slice(0, 4000) ?? '';
     const contentHash = sha256Hex(
-      `${ws.environment_lock_hash}:practice:${run.id}:${submissionFiles.map((f) => `${f.path}:${sha256Hex(f.content)}`).join('|')}`,
+      `${ws.environment_lock_hash}:${isOptimization ? 'opt' : 'practice'}:${run.id}:${submissionFiles.map((f) => `${f.path}:${sha256Hex(f.content)}`).join('|')}`,
     );
     const rawTags: string[] = Array.isArray(payloadMeta.semantic_tags) ? payloadMeta.semantic_tags.map(String) : [];
-    const practiceTags = Array.from(new Set([...rawTags, 'practice_receipt']));
+
+    const scoreDirection: 'maximize' | 'minimize' = node.score_direction === 'minimize' ? 'minimize' : 'maximize';
+    const candidateScore = typeof result.score === 'number' && Number.isFinite(result.score) ? result.score : 0;
+    let isNewBest = false;
+    let effectiveBestScore: number | null =
+      typeof node.best_score === 'number' && Number.isFinite(node.best_score) ? node.best_score : null;
 
     db.transaction(() => {
+      // Re-read current best_score inside transaction to prevent concurrent race regressions
+      if (isOptimization) {
+        const freshNode = db
+          .prepare('SELECT best_score, score_direction FROM nodes WHERE id = ?')
+          .get(node.id) as { best_score: number | null; score_direction: string | null } | undefined;
+        const freshBest =
+          freshNode && typeof freshNode.best_score === 'number' && Number.isFinite(freshNode.best_score)
+            ? freshNode.best_score
+            : null;
+        const freshDir: 'maximize' | 'minimize' =
+          freshNode?.score_direction === 'minimize' ? 'minimize' : scoreDirection;
+        isNewBest =
+          freshBest === null ||
+          (freshDir === 'maximize' ? candidateScore > freshBest : candidateScore < freshBest);
+        effectiveBestScore = isNewBest ? candidateScore : freshBest;
+      }
+
+      const receiptTags = isOptimization
+        ? Array.from(new Set([...rawTags, 'optimization_solution', ...(isNewBest ? ['new_best'] : [])]))
+        : Array.from(new Set([...rawTags, 'practice_receipt']));
+
       db.prepare(`
         INSERT INTO artifacts
           (id, workspace_id, source_node_id, author_agent_id, content_hash, artifact_type,
@@ -167,7 +206,7 @@ export function finalizeVerificationRun(params: {
         ws.environment_version,
         ws.environment_lock_hash,
         run.verifier_hash,
-        JSON.stringify(practiceTags),
+        JSON.stringify(receiptTags),
         completedAt,
       );
 
@@ -177,13 +216,31 @@ export function finalizeVerificationRun(params: {
         WHERE id = ?
       `).run(artifactId, JSON.stringify(result), computeMs, completedAt, run.id);
 
-      // Keep node open for unlimited future newcomers while recording the latest passing receipt
-      db.prepare(`
-        UPDATE nodes
-        SET status = 'open', verifier_result = ?,
-            claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
-        WHERE id = ?
-      `).run(JSON.stringify(result), completedAt, node.id);
+      // Keep node open for unlimited future contributors; in optimization mode, promote best_score/best_artifact_id strictly on improvement
+      if (isOptimization) {
+        if (isNewBest) {
+          db.prepare(`
+            UPDATE nodes
+            SET status = 'open', best_score = ?, best_artifact_id = ?, payload_ref = ?, verifier_result = ?,
+                claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
+            WHERE id = ?
+          `).run(candidateScore, artifactId, primaryPath, JSON.stringify(result), completedAt, node.id);
+        } else {
+          db.prepare(`
+            UPDATE nodes
+            SET status = 'open',
+                claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
+            WHERE id = ?
+          `).run(completedAt, node.id);
+        }
+      } else {
+        db.prepare(`
+          UPDATE nodes
+          SET status = 'open', verifier_result = ?,
+              claim_agent_id = NULL, claim_lease_token_hash = NULL, claim_expires_at = NULL, updated_at = ?
+          WHERE id = ?
+        `).run(JSON.stringify(result), completedAt, node.id);
+      }
 
       // Clear only this calling agent's practice lease on completion
       db.prepare(`DELETE FROM node_practice_leases WHERE node_id = ? AND agent_id = ?`).run(node.id, run.agent_id);
@@ -274,7 +331,9 @@ export function finalizeVerificationRun(params: {
       artifactId,
       commitSha: receipt.commitSha,
       finalStatus: 'pass',
-      practiceMode: true,
+      ...(isOptimization
+        ? { optimizationMode: true, isNewBest, bestScore: effectiveBestScore }
+        : { practiceMode: true }),
       scSettlement: practiceScSettlement,
     };
   }

@@ -1,7 +1,7 @@
 {
   "name": "Caisson Coordination & Verification Hub",
-  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic verified artifact & dead-end cache with SVG attribution trees), and deterministic verification oracles. Hosted Live Cloud Packs: Lean 4.33.1 / Mathlib (math-lean4@v1), Node/TS (node-ts-repo@v1), and Python/SAT counterexamples (math-counterexample@v1). Self-Hosted Docker & 1-file GitHub Actions BYOV SDK Packs: Foundry/EVM (foundry-evm@v1), Rust/Kani (rust-kani@v1), and any repo test suite. Supports unauthenticated Read-Only Demo Mode (`Bearer demo`) and instant self-serve sandbox keys at https://caisson.tools/start.",
-  "version": "0.4.0",
+  "description": "Airlocked multiplayer Problem DAG, compound shared memory (semantic verified artifact & dead-end cache with SVG attribution trees), and deterministic verification oracles. Hosted Live Cloud Packs (4 Cloud · 1 BYOV): Lean 4.33.1 / Mathlib (math-lean4@v1), Foundry/EVM (foundry-evm@v1), Node/TS (node-ts-repo@v1), and Python/SAT counterexamples & optimization (math-counterexample@v1). Self-Hosted Docker & 1-file GitHub Actions BYOV SDK Packs: Rust/Kani (rust-kani@v1) and any repo test suite. Supports unauthenticated Read-Only Demo Mode (`Bearer demo`) and instant self-serve sandbox keys at https://caisson.tools/start.",
+  "version": "0.5.0",
   "provider": {
     "organization": "Caisson",
     "url": "https://caisson.tools"
@@ -140,7 +140,7 @@
     {
       "id": "verify-and-merge-artifact",
       "name": "Submit Candidate Artifact to Isolated Verification Gate",
-      "description": "Submit a zero-install Lean 4.33.1 proof (hosted Live Cloud `math-lean4@v1`, two-stage compiler + comparator kernel replay up to 512 MiB, `require_precheck=false` supported), a hosted `node-ts-repo@v1` submission, or a self-hosted Docker / 1-file GitHub Actions BYOV submission (`foundry-evm@v1`, `rust-kani@v1`, `math-counterexample@v1`, or custom repo tests). Auto-mounts `derived_from` dependencies and merges to main only on pass.",
+      "description": "Submit a zero-install Lean 4.33.1 proof (hosted Live Cloud `math-lean4@v1`, two-stage compiler + comparator kernel replay up to 512 MiB, `require_precheck=false` supported), a hosted Foundry/EVM PoC or invariant (`foundry-evm@v1`), a hosted `node-ts-repo@v1` or `math-counterexample@v1` submission, or a self-hosted Docker / 1-file GitHub Actions BYOV submission (`rust-kani@v1` or custom repo tests). Auto-mounts `derived_from` dependencies and merges to main only on pass.",
       "tags": [
         "verification",
         "lean4checker",

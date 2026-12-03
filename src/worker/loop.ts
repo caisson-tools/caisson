@@ -164,6 +164,12 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
       }
 
       const envCacheDir = path.join(cfg.envCacheRoot, ws.environment_lock_hash);
+      const inferredVerifierKind =
+        typeof verifierCfg.verifier_kind === 'string' && verifierCfg.verifier_kind.trim()
+          ? verifierCfg.verifier_kind.trim()
+          : ws.domain_pack_ref === 'foundry-evm@v1'
+            ? 'foundry-evm'
+            : undefined;
       const result = execVerifier({
         imageRef: verifierCfg.image,
         inputDir,
@@ -172,7 +178,7 @@ export async function processNextRun(deps: ProcessNextRunDeps): Promise<boolean>
         timeoutSec: verifierCfg.timeout_seconds ?? 120,
         ociRuntime: cfg.ociRuntime,
         allowTmpExec: verifierCfg.allow_tmp_exec,
-        verifierKind: typeof verifierCfg.verifier_kind === 'string' ? verifierCfg.verifier_kind : undefined,
+        verifierKind: inferredVerifierKind,
       });
 
       // Retry transient non-deterministic errors with exponential backoff when queue retries are enabled

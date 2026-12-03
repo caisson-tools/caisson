@@ -12,7 +12,7 @@ import { runFirecrackerVerifier } from './firecrackerAdapter.js';
 
 export type { VerifierResult } from '../types/schemas.js';
 
-export const SUPPORTED_MODAL_VERIFIER_KINDS = ['math-lean4', 'node-ts-repo', 'counterexample-py'] as const;
+export const SUPPORTED_MODAL_VERIFIER_KINDS = ['math-lean4', 'node-ts-repo', 'counterexample-py', 'foundry-evm'] as const;
 export type ModalVerifierKind = (typeof SUPPORTED_MODAL_VERIFIER_KINDS)[number];
 
 export interface VerifierExecParams {
@@ -27,10 +27,11 @@ export interface VerifierExecParams {
 }
 
 /**
- * Explicitly resolves which hosted Modal verifier image/kind should run (L1-3 + G2-1).
- * Supports `math-lean4`, `node-ts-repo`, and `counterexample-py` (aliases: `math-counterexample`).
+ * Explicitly resolves which hosted Modal verifier image/kind should run (L1-3 + G2-1 + U4-1).
+ * Supports `math-lean4`, `node-ts-repo`, `counterexample-py` (aliases: `math-counterexample`),
+ * and `foundry-evm` (aliases: `foundry-evm@v1`, `foundry`).
  * Never silently falls back to `math-lean4` for unsupported self-hosted Docker / BYOV SDK packs
- * (e.g., `foundry-evm`, `rust-kani`, or arbitrary custom images).
+ * (e.g., `rust-kani`, or arbitrary custom images).
  */
 export function resolveModalVerifierKind(
   imageRef: string,
@@ -38,11 +39,19 @@ export function resolveModalVerifierKind(
 ): { ok: true; kind: ModalVerifierKind } | { ok: false; requested: string; reason: string } {
   if (explicitKind !== undefined && explicitKind.trim() !== '') {
     const normalized = explicitKind.trim().toLowerCase();
-    if (normalized === 'math-lean4' || normalized === 'node-ts-repo' || normalized === 'counterexample-py') {
+    if (
+      normalized === 'math-lean4' ||
+      normalized === 'node-ts-repo' ||
+      normalized === 'counterexample-py' ||
+      normalized === 'foundry-evm'
+    ) {
       return { ok: true, kind: normalized };
     }
     if (normalized === 'math-counterexample' || normalized === 'math-counterexample@v1') {
       return { ok: true, kind: 'counterexample-py' };
+    }
+    if (normalized === 'foundry-evm@v1' || normalized === 'foundry') {
+      return { ok: true, kind: 'foundry-evm' };
     }
     return {
       ok: false,
@@ -52,6 +61,9 @@ export function resolveModalVerifierKind(
   }
 
   const lower = (imageRef ?? '').trim().toLowerCase();
+  if (lower.includes('foundry-evm') || lower.includes('verifier-foundry')) {
+    return { ok: true, kind: 'foundry-evm' };
+  }
   if (lower.includes('counterexample-py') || lower.includes('math-counterexample')) {
     return { ok: true, kind: 'counterexample-py' };
   }

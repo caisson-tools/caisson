@@ -103,13 +103,13 @@ function createLocalCounterexampleRunner() {
 
 describe('Epic 9 Group 2 — Counterexample Modal Verifier, OSS Swarms & Skill Discovery (G2-1..G2-3)', () => {
   it('G2-1: wires counterexample-py Modal routing, aligns Track 3 frontier board (require_precheck=false), verifies live SAT & Python counterexamples, and updates pack labeling', async () => {
-    // 1. Safe Modal routing includes counterexample-py and still rejects unsupported packs
-    expect(SUPPORTED_MODAL_VERIFIER_KINDS).toEqual(['math-lean4', 'node-ts-repo', 'counterexample-py']);
+    // 1. Safe Modal routing includes counterexample-py & foundry-evm and still rejects unsupported packs (rust-kani)
+    expect(SUPPORTED_MODAL_VERIFIER_KINDS).toEqual(['math-lean4', 'node-ts-repo', 'counterexample-py', 'foundry-evm']);
     expect(resolveModalVerifierKind('modal:counterexample-py/v1')).toEqual({ ok: true, kind: 'counterexample-py' });
     expect(resolveModalVerifierKind('caisson/math-counterexample:v1')).toEqual({ ok: true, kind: 'counterexample-py' });
     expect(resolveModalVerifierKind('custom/image', 'counterexample-py')).toEqual({ ok: true, kind: 'counterexample-py' });
     expect(resolveModalVerifierKind('custom/image', 'math-counterexample@v1')).toEqual({ ok: true, kind: 'counterexample-py' });
-    expect(resolveModalVerifierKind('caisson/foundry-evm:v1').ok).toBe(false);
+    expect(resolveModalVerifierKind('caisson/foundry-evm:v1')).toEqual({ ok: true, kind: 'foundry-evm' });
     expect(resolveModalVerifierKind('caisson/rust-kani:v1').ok).toBe(false);
 
     // 2. Verify deploy/modal_worker.py enforces isolation & routes counterexample-py
@@ -222,7 +222,7 @@ describe('Epic 9 Group 2 — Counterexample Modal Verifier, OSS Swarms & Skill D
         const { port } = server.address() as AddressInfo;
         const base = `http://127.0.0.1:${port}`;
         const homeHtml = await (await fetch(`${base}/`)).text();
-        expect(homeHtml).toContain('3 Cloud · 2 BYOV');
+        expect(homeHtml).toContain('4 Cloud · 1 BYOV');
         expect(homeHtml).toContain('pack-chip-cloud" href="/explore/w/frontier-erdos-open"><span class="badge badge-cloud">Live Cloud</span> <strong class="mono">math-counterexample@v1</strong>');
 
         const byovDoc = await (await fetch(`${base}/docs/byov-contract.md`)).text();
@@ -236,12 +236,12 @@ describe('Epic 9 Group 2 — Counterexample Modal Verifier, OSS Swarms & Skill D
         await new Promise<void>((r) => server.close(() => r()));
       }
 
-      // Confirm Modal adapter still blocks foundry-evm deterministically
+      // Confirm Modal adapter still blocks rust-kani deterministically
       const prevBackend = process.env.CAISSON_SANDBOX_BACKEND;
       process.env.CAISSON_SANDBOX_BACKEND = 'modal';
       try {
         const blocked = executeVerifierContainer({
-          imageRef: 'caisson/foundry-evm:v1',
+          imageRef: 'caisson/rust-kani:v1',
           inputDir: tmp,
           outputDir: tmp,
           timeoutSec: 30,

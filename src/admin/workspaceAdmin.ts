@@ -29,6 +29,12 @@ const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 export const DifficultyTierSchema = z.enum(['warmup', 'standard', 'hard', 'frontier']);
 export type DifficultyTier = z.infer<typeof DifficultyTierSchema>;
 
+export const WorkspaceModeSchema = z.enum(['standard', 'cohort', 'optimization']);
+export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
+
+export const ScoreDirectionSchema = z.enum(['maximize', 'minimize']);
+export type ScoreDirection = z.infer<typeof ScoreDirectionSchema>;
+
 export const CategorySlugSchema = z
   .string()
   .trim()
@@ -99,6 +105,15 @@ export const CreateWorkspaceInputSchema = z.object({
   skills: z.array(z.string().trim().min(1).max(48)).max(20).default([]),
   difficulty: DifficultyTierSchema.default('standard'),
   estimated_minutes: z.number().int().min(1).max(10080).default(15),
+  workspace_mode: WorkspaceModeSchema.default('standard'),
+  cohort_join_code: z
+    .string()
+    .trim()
+    .min(4)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]+$/, 'cohort_join_code must be alphanumeric with hyphens or underscores')
+    .nullable()
+    .optional(),
   initial_files: z
     .array(
       z.object({
@@ -143,6 +158,8 @@ export const AddNodeInputSchema = z.object({
   skills: z.array(z.string().trim().min(1).max(48)).max(20).optional(),
   difficulty: DifficultyTierSchema.optional(),
   estimated_minutes: z.number().int().min(1).max(10080).optional(),
+  repeatable: z.boolean().optional(),
+  score_direction: ScoreDirectionSchema.default('maximize'),
 });
 
 export type AddNodeInput = z.input<typeof AddNodeInputSchema>;
@@ -330,8 +347,9 @@ export function createWorkspace(
         domain_pack_ref, merge_target, verifier_config, environment_version,
         environment_lock_hash, git_repo_uri, git_head_sha, data_licensing_opt_in,
         category, skills_json, difficulty, estimated_minutes,
+        workspace_mode, cohort_join_code,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       workspaceId,
       input.slug,
@@ -352,6 +370,8 @@ export function createWorkspace(
       skillsJson,
       input.difficulty,
       input.estimated_minutes,
+      input.workspace_mode,
+      input.cohort_join_code ?? null,
       ts,
       ts,
     );
@@ -392,6 +412,8 @@ export function createWorkspace(
       skills: normalizedSkills,
       difficulty: input.difficulty,
       estimated_minutes: input.estimated_minutes,
+      workspace_mode: input.workspace_mode,
+      cohort_join_code: input.cohort_join_code ?? null,
       created_at: ts,
     },
     owner_agent: provisionedOwner,
@@ -420,6 +442,7 @@ export function listWorkspaces(
         w.id, w.slug, w.owner_operator_id, w.title, w.visibility,
         w.domain_pack_ref, w.merge_target, w.environment_version, w.git_head_sha,
         w.category, w.skills_json, w.difficulty, w.estimated_minutes,
+        w.workspace_mode, w.cohort_join_code,
         w.created_at, w.updated_at,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id) AS total_nodes,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
@@ -445,6 +468,8 @@ export function listWorkspaces(
     skills: parseSkillsJson(r.skills_json),
     difficulty: (r.difficulty ?? 'standard') as DifficultyTier,
     estimated_minutes: Number(r.estimated_minutes ?? 15),
+    workspace_mode: (r.workspace_mode ?? 'standard') as WorkspaceMode,
+    cohort_join_code: r.cohort_join_code ?? null,
     counts: {
       total_nodes: Number(r.total_nodes),
       open_nodes: Number(r.open_nodes),
@@ -543,6 +568,15 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
     (Number.isFinite(Number(ws.estimated_minutes)) && Number(ws.estimated_minutes) >= 1
       ? Number(ws.estimated_minutes)
       : 15);
+  const isGateNodeType =
+    input.type === 'FormalizationAudit' ||
+    input.type === 'SpecAndTests' ||
+    input.type === 'AuditSpec' ||
+    input.type === 'SafetySpec';
+  const nodeRepeatable =
+    input.repeatable !== undefined
+      ? input.repeatable
+      : !isGateNodeType && (ws.workspace_mode === 'cohort' || ws.workspace_mode === 'optimization');
 
   db.transaction(() => {
     if (nextHeadSha !== ws.git_head_sha) {
@@ -556,8 +590,9 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
     db.prepare(`
       INSERT INTO nodes (
         id, workspace_id, type, status, title, spec_summary, spec_git_path, spec_hash,
-        bounty_config, category, skills_json, difficulty, estimated_minutes, created_at, updated_at
-      ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        bounty_config, category, skills_json, difficulty, estimated_minutes,
+        repeatable, score_direction, created_at, updated_at
+      ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       nodeId,
       ws.id,
@@ -571,6 +606,8 @@ export function addNode(db: Database.Database, git: BareGitStore, rawInput: AddN
       nodeSkillsJson,
       nodeDifficulty,
       nodeEstimatedMinutes,
+      nodeRepeatable ? 1 : 0,
+      input.score_direction,
       ts,
       ts,
     );

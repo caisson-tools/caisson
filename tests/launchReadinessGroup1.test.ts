@@ -462,7 +462,6 @@ describe('Epic 8 Group 1 — Launch Blockers & Cost Safety (L1-1 through L1-4)',
     expect(resolveModalVerifierKind('custom/any', 'counterexample-py')).toEqual({ ok: true, kind: 'counterexample-py' });
 
     for (const unsupportedImg of [
-      'caisson/foundry-evm:v1',
       'caisson/rust-kani:v1',
       'ghcr.io/custom/python-verifier:latest',
       '',
@@ -471,14 +470,14 @@ describe('Epic 8 Group 1 — Launch Blockers & Cost Safety (L1-1 through L1-4)',
       expect(resolved.ok, `Expected Modal guard to reject '${unsupportedImg}'`).toBe(false);
     }
 
-    expect(resolveModalVerifierKind('modal:math-lean4/v1', 'foundry-evm').ok).toBe(false);
+    expect(resolveModalVerifierKind('modal:math-lean4/v1', 'rust-kani').ok).toBe(false);
 
     // Execute through executeVerifierContainer with CAISSON_SANDBOX_BACKEND=modal
     const prevBackend = process.env.CAISSON_SANDBOX_BACKEND;
     process.env.CAISSON_SANDBOX_BACKEND = 'modal';
     try {
       const guardRes = executeVerifierContainer({
-        imageRef: 'caisson/foundry-evm:v1',
+        imageRef: 'caisson/rust-kani:v1',
         inputDir: tmp,
         outputDir: tmp,
         timeoutSec: 30,
@@ -486,8 +485,8 @@ describe('Epic 8 Group 1 — Launch Blockers & Cost Safety (L1-1 through L1-4)',
       expect(guardRes.status).toBe('error');
       expect(guardRes.deterministic).toBe(true);
       expect(guardRes.metrics.error_code).toBe('UNSUPPORTED_MODAL_VERIFIER');
-      expect(guardRes.metrics.requested_verifier).toBe('caisson/foundry-evm:v1');
-      expect(guardRes.metrics.supported_modal_verifiers).toEqual(['math-lean4', 'node-ts-repo', 'counterexample-py']);
+      expect(guardRes.metrics.requested_verifier).toBe('caisson/rust-kani:v1');
+      expect(guardRes.metrics.supported_modal_verifiers).toEqual(['math-lean4', 'node-ts-repo', 'counterexample-py', 'foundry-evm']);
       expect(guardRes.logs).toContain('UNSUPPORTED_MODAL_VERIFIER');
       expect(guardRes.logs).toContain('CAISSON_SANDBOX_BACKEND=docker');
     } finally {

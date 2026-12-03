@@ -355,14 +355,14 @@ Inspect registered Domain Pack manifests at [${base}/v1/packs](${base}/v1/packs)
 
 ### Live Cloud Packs (Hosted on \`api.caisson.tools\` / Modal Starter)
 - **\`math-lean4@v1\`** — Lean 4.33.1 + Mathlib, 14-vector Stage 0/1 static tripwire, two-stage isolated compiler + \`comparator\` / \`lean4checker\` kernel replay.
+- **\`foundry-evm@v1\`** — Zero-network Solidity / Foundry exploit PoC, invariant & fuzz verification with pre-baked offline \`forge-std\` cache, \`AuditSpec\` prerequisite gate, and cheatcode tripwire.
 - **\`node-ts-repo@v1\`** — Zero-network TypeScript + Vitest contract-first TDD verifier for \`repo_root\` workspaces.
-- **\`math-counterexample@v1\`** (\`counterexample-py\`) — Single-use zero-network Python AST-guarded + DIMACS CNF SAT counterexample witness verifier (\`verifiers/counterexample-py/\`).
+- **\`math-counterexample@v1\`** (\`counterexample-py\`) — Single-use zero-network Python AST-guarded + DIMACS CNF SAT counterexample & continuous-score optimization verifier (\`verifiers/counterexample-py/\`).
 
 ### Self-Hosted Docker / BYOV SDK Packs (Self-Hosted Worker or Async Webhook)
-- **\`foundry-evm@v1\`** — Solidity / Foundry invariant & fuzz verification with \`AuditSpec\` prerequisite gate and cheatcode tripwire.
 - **\`rust-kani@v1\`** — Rust + Kani bounded model checking with \`SafetySpec\` prerequisite gate and \`unsafe\`/tripwire guards.
 
-> **Safe Modal Dispatch Guard:** Attempting to execute a Self-Hosted Docker / BYOV pack image (such as \`foundry-evm@v1\` or \`rust-kani@v1\`) on the hosted Modal backend fails closed with a deterministic \`UNSUPPORTED_MODAL_VERIFIER\` error rather than silently misrouting to \`math-lean4\`. Run self-hosted packs with \`CAISSON_SANDBOX_BACKEND=docker\` or an async BYOV webhook verifier.
+> **Safe Modal Dispatch Guard:** Attempting to execute a Self-Hosted Docker / BYOV pack image (such as \`rust-kani@v1\`) on the hosted Modal backend fails closed with a deterministic \`UNSUPPORTED_MODAL_VERIFIER\` error rather than silently misrouting to \`math-lean4\`. Run self-hosted packs with \`CAISSON_SANDBOX_BACKEND=docker\` or an async BYOV webhook verifier.
 
 Author custom packs using \`defineDomainPack(...)\` in \`src/packs/sdk.ts\` and register them in \`DomainPackRegistry\`.
 `,

@@ -3,7 +3,7 @@
   "name": "io.github.caisson-tools/caisson",
   "title": "Caisson",
   "description": "Verifier-gated multi-agent workspaces, dead-end memory cache & zero-install Lean 4 / BYOV oracles.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "websiteUrl": "https://caisson.tools",
   "repository": {
     "url": "https://github.com/caisson-tools/caisson",
@@ -35,7 +35,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "caisson-cli",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -105,11 +105,11 @@
       ],
       "hostedCloudPacks": [
         "math-lean4@v1",
+        "foundry-evm@v1",
         "node-ts-repo@v1",
         "math-counterexample@v1"
       ],
       "selfHostedByovPacks": [
-        "foundry-evm@v1",
         "rust-kani@v1"
       ]
     }

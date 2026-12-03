@@ -90,7 +90,10 @@ class InProcessPgHarness implements PgPoolLike {
       /operator_profiles/i.test(trimmed) ||
       /operator_events/i.test(trimmed) ||
       /warm_relay_links/i.test(trimmed) ||
-      /golden_invites/i.test(trimmed)
+      /golden_invites/i.test(trimmed) ||
+      /workspace_mode/i.test(trimmed) ||
+      /cohort_join_code/i.test(trimmed) ||
+      /score_direction/i.test(trimmed)
     ) {
       // Schema already initialized via SQLite parity tables; accept PG DDL cleanly
       return { rows: [], rowCount: 0 };
@@ -254,6 +257,9 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
     const rlsSql = fs.readFileSync(path.join(pgDir, '002_multitenant_rls.sql'), 'utf8');
     const discSql = fs.readFileSync(path.join(pgDir, '006_discovery_and_retention.sql'), 'utf8');
     const opIdSql = fs.readFileSync(path.join(pgDir, '007_operator_identity.sql'), 'utf8');
+    const netSql = fs.readFileSync(path.join(pgDir, '008_network_invites.sql'), 'utf8');
+    const optCohortPgSql = fs.readFileSync(path.join(pgDir, '009_cohorts_and_optimization.sql'), 'utf8');
+    const optCohortSqliteSql = fs.readFileSync(path.resolve('./migrations/009_cohorts_and_optimization.sql'), 'utf8');
 
     expect(initSql).toContain('CREATE EXTENSION IF NOT EXISTS vector');
     expect(initSql).toContain('USING hnsw (embedding vector_cosine_ops)');
@@ -273,6 +279,16 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
     expect(opIdSql).toContain('operator_events');
     expect(opIdSql).toContain('sc_overflow_compute_enabled');
     expect(opIdSql).toContain('idx_operator_events_public_feed');
+    expect(netSql).toContain('warm_relay_links');
+    expect(netSql).toContain('golden_invites');
+    for (const sql of [optCohortPgSql, optCohortSqliteSql]) {
+      expect(sql).toContain('workspace_mode');
+      expect(sql).toContain('cohort_join_code');
+      expect(sql).toContain('score_direction');
+      expect(sql).toContain('best_score');
+      expect(sql).toContain('best_artifact_id');
+      expect(sql).toContain('idx_workspaces_cohort_join_code');
+    }
   });
 
   it('converts positional ? placeholders to PostgreSQL $1..$N safely while ignoring literals & comments', () => {
@@ -497,6 +513,7 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
         '006_discovery_and_retention.sql',
         '007_operator_identity.sql',
         '008_network_invites.sql',
+        '009_cohorts_and_optimization.sql',
       ]);
       await runParitySuite(pgAdapter, pgHarness);
     } finally {
