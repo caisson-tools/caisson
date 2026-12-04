@@ -166,12 +166,12 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
     push({ loc: `${base}/docs/${encodeURIComponent(slug)}.md`, changefreq: 'weekly', priority: '0.7' });
   }
 
-  // 3. Public workspaces only (strict privacy airlock)
+  // 3. Public non-archived workspaces only (strict privacy airlock)
   const publicWorkspaces = db
     .prepare(`
       SELECT id, slug, updated_at
       FROM workspaces
-      WHERE visibility = 'public'
+      WHERE visibility = 'public' AND archived_at IS NULL
       ORDER BY updated_at DESC, id ASC
     `)
     .all() as Array<{ id: string; slug: string; updated_at: string | null }>;
@@ -185,13 +185,13 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
     push({ loc: `${base}/explore/w/${encSlug}/leaderboard`, lastmod, changefreq: 'daily', priority: '0.6' });
   }
 
-  // 4. Open & verified nodes inside public workspaces only
+  // 4. Open & verified nodes inside public non-archived workspaces only
   const publicNodes = db
     .prepare(`
       SELECT n.id, n.status, n.updated_at, w.slug AS workspace_slug
       FROM nodes n
       JOIN workspaces w ON w.id = n.workspace_id
-      WHERE w.visibility = 'public'
+      WHERE w.visibility = 'public' AND w.archived_at IS NULL
       ORDER BY CASE WHEN n.status = 'open' THEN 0 WHEN n.status = 'verified' THEN 1 ELSE 2 END,
                n.updated_at DESC, n.id ASC
       LIMIT 10000
@@ -268,14 +268,14 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
     });
   }
 
-  // 7. Public funded & settled USD bounties (strict privacy airlock: public workspaces only)
+  // 7. Public funded & settled USD bounties (strict privacy airlock: public non-archived workspaces only)
   try {
     const publicBounties = db
       .prepare(`
         SELECT b.id, b.updated_at, b.status
         FROM usd_bounties b
         JOIN workspaces w ON w.id = b.workspace_id
-        WHERE w.visibility = 'public' AND b.status IN ('funded', 'settled')
+        WHERE w.visibility = 'public' AND w.archived_at IS NULL AND b.status IN ('funded', 'settled')
         ORDER BY b.updated_at DESC, b.id ASC
         LIMIT 2000
       `)
@@ -328,7 +328,7 @@ export function renderLlmsFullTxt(
       SELECT id, slug, title, problem_statement_md, domain_pack_ref, merge_target,
              environment_version, environment_lock_hash, git_head_sha, verifier_config, updated_at
       FROM workspaces
-      WHERE visibility = 'public'
+      WHERE visibility = 'public' AND archived_at IS NULL
       ORDER BY CASE WHEN id = 'ws_quickstart' THEN 0 ELSE 1 END, updated_at DESC, id ASC
     `)
     .all() as any[];

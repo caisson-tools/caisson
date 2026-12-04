@@ -274,7 +274,7 @@ export function queryPublicDiscovery(
         (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = w.id AND a.visibility = 'public' AND a.artifact_type <> 'dead_end' AND ${PUBLIC_COHORT_ISOLATION_SQL}) AS artifact_cnt,
         (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = w.id AND a.visibility = 'public' AND a.artifact_type = 'dead_end' AND ${PUBLIC_COHORT_ISOLATION_SQL}) AS dead_end_cnt
       FROM workspaces w
-      WHERE w.visibility = 'public'
+      WHERE w.visibility = 'public' AND w.archived_at IS NULL
       ORDER BY CASE WHEN w.id = 'ws_quickstart' THEN 0 WHEN w.id = 'ws_quickstart_lean' THEN 1 ELSE 2 END,
                w.updated_at DESC, w.id ASC
     `)
@@ -290,7 +290,7 @@ export function queryPublicDiscovery(
                b.anti_slop_stake_cents, b.royalty_pool_bps
         FROM usd_bounties b
         JOIN workspaces w ON w.id = b.workspace_id
-        WHERE w.visibility = 'public' AND b.status = 'funded'
+        WHERE w.visibility = 'public' AND w.archived_at IS NULL AND b.status = 'funded'
         ORDER BY b.reward_cents DESC, b.created_at DESC
       `)
       .all() as Array<{
@@ -336,7 +336,7 @@ export function queryPublicDiscovery(
         w.difficulty AS ws_difficulty, w.estimated_minutes AS ws_estimated_minutes
       FROM nodes n
       JOIN workspaces w ON w.id = n.workspace_id
-      WHERE w.visibility = 'public'
+      WHERE w.visibility = 'public' AND w.archived_at IS NULL
         AND n.status = 'open'
         AND NOT EXISTS (
           SELECT 1

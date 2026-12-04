@@ -54,14 +54,18 @@ import {
   type SubscriptionStatus,
 } from '../billing/subscriptions.js';
 import {
+  centsToUsd,
   computeSwarmCreditIssuance,
+  createUsdPayoutRequest,
   getOperatorAccount,
   getOperatorTrustStatus,
   getUsdOperatorAccount,
+  listUsdPayoutRequests,
   OVERFLOW_COMPUTE_HEAVY_SC,
   OVERFLOW_COMPUTE_STANDARD_SC,
   scToUnits,
   TRUST_MIN_PUBLIC_MERGES,
+  type UsdPayoutRequestRecord,
 } from '../economy/index.js';
 import {
   computeOperatorBadges,
@@ -238,6 +242,7 @@ export interface OperatorPersonalSummary {
     visibility: 'public' | 'private';
     role: string;
     environment_version: string;
+    archived_at: string | null;
     open_nodes: number;
     verified_nodes: number;
     my_artifacts_count: number;
@@ -287,7 +292,10 @@ export interface OperatorPersonalSummary {
     has_stripe_customer: boolean;
     usd_balance_cents: number;
     usd_balance_usd: number;
+    usd_lifetime_funded_cents: number;
+    usd_lifetime_earned_cents: number;
   };
+  usd_payouts: UsdPayoutRequestRecord[];
   recommended_next_nodes: Array<{
     node_id: string;
     workspace_id: string;
@@ -329,7 +337,7 @@ export function buildOperatorPersonalSummary(
   const wsRows = db
     .prepare(`
       SELECT
-        w.id AS workspace_id, w.slug, w.title, w.visibility, w.environment_version, w.updated_at,
+        w.id AS workspace_id, w.slug, w.title, w.visibility, w.environment_version, w.archived_at, w.updated_at,
         CASE
           WHEN w.owner_operator_id = ? THEN 'owner'
           ELSE COALESCE(
@@ -447,6 +455,7 @@ export function buildOperatorPersonalSummary(
         JOIN artifacts pa ON pa.source_node_id = p.id AND pa.artifact_type <> 'dead_end'
         JOIN agent_identities pag ON pag.id = pa.author_agent_id
         WHERE pag.operator_id = ?
+          AND w.archived_at IS NULL
           AND n.status = 'open'
           AND n.type NOT IN ('FormalizationAudit', 'SpecAndTests')
           AND e.edge_type IN ('depends_on', 'blocks')
@@ -495,6 +504,7 @@ export function buildOperatorPersonalSummary(
         FROM nodes n
         JOIN workspaces w ON w.id = n.workspace_id
         WHERE n.workspace_id IN (${touchedWsIds.map(() => '?').join(',')})
+          AND w.archived_at IS NULL
           AND n.status = 'open'
           AND n.type NOT IN ('FormalizationAudit', 'SpecAndTests')
           AND NOT EXISTS (
@@ -544,6 +554,7 @@ export function buildOperatorPersonalSummary(
         FROM nodes n
         JOIN workspaces w ON w.id = n.workspace_id
         WHERE w.visibility = 'public'
+          AND w.archived_at IS NULL
           AND n.status = 'open'
           AND n.type NOT IN ('FormalizationAudit', 'SpecAndTests')
           AND NOT EXISTS (
@@ -585,6 +596,7 @@ export function buildOperatorPersonalSummary(
   const entitlements = getOperatorEntitlements(db, agent.operatorId);
   const subscription = getOperatorSubscription(db, agent.operatorId);
   const usdAccount = getUsdOperatorAccount(db, agent.operatorId);
+  const usdPayouts = listUsdPayoutRequests(db, { operatorId: agent.operatorId, limit: 25 });
   const planDef = PLAN_CATALOG[entitlements.plan_tier];
 
   return {
@@ -605,6 +617,7 @@ export function buildOperatorPersonalSummary(
       visibility: w.visibility === 'private' ? 'private' : 'public',
       role: String(w.role),
       environment_version: String(w.environment_version),
+      archived_at: w.archived_at ? String(w.archived_at) : null,
       open_nodes: Number(w.open_nodes ?? 0),
       verified_nodes: Number(w.verified_nodes ?? 0),
       my_artifacts_count: Number(w.my_artifacts_count ?? 0),
@@ -659,7 +672,10 @@ export function buildOperatorPersonalSummary(
       has_stripe_customer: Boolean(subscription?.stripe_customer_id),
       usd_balance_cents: usdAccount.balance_cents,
       usd_balance_usd: usdAccount.balance_usd,
+      usd_lifetime_funded_cents: usdAccount.lifetime_funded_cents,
+      usd_lifetime_earned_cents: usdAccount.lifetime_earned_cents,
     },
+    usd_payouts: usdPayouts,
     recommended_next_nodes: recommended,
     events: {
       unread_count: eventsData.unread_count,
@@ -735,6 +751,7 @@ function renderMeDashboardHtml(
     reused_by,
     perks,
     billing,
+    usd_payouts,
     recommended_next_nodes,
     events,
     golden_invites,
@@ -826,7 +843,7 @@ function renderMeDashboardHtml(
                 ? `/w/${encodeURIComponent(w.slug)}/view`
                 : `/explore/w/${encodeURIComponent(w.slug)}`;
             return `<tr>
-              <td><a href="${wsHref}"><strong>${escapeHtml(w.title)}</strong></a><div class="mono muted">${escapeHtml(w.workspace_id)}${w.role === 'owner' || w.role === 'auditor' ? ` · <a href="/w/${encodeURIComponent(w.slug)}/manage"><strong>Manage Studio →</strong></a>` : ''}</div></td>
+              <td><a href="${wsHref}"><strong>${escapeHtml(w.title)}</strong></a>${w.archived_at ? ' <span class="badge badge-dead_end">Archived</span>' : ''}<div class="mono muted">${escapeHtml(w.workspace_id)}${w.role === 'owner' || w.role === 'auditor' ? ` · <a href="/w/${encodeURIComponent(w.slug)}/manage"><strong>Manage Studio →</strong></a>` : ''}</div></td>
               <td><span class="badge ${w.visibility === 'private' ? 'badge-claimed' : 'badge-open'}">${escapeHtml(w.visibility)}</span> <span class="badge badge-category">${escapeHtml(w.role)}</span></td>
               <td>${w.open_nodes} open · ${w.verified_nodes} verified</td>
               <td><strong>${w.my_artifacts_count}</strong></td>
@@ -879,6 +896,30 @@ function renderMeDashboardHtml(
           )
           .join('\n')}</ul>`;
 
+  const usdPayoutRowsHtml =
+    usd_payouts.length === 0
+      ? '<tr><td colspan="6" class="muted">No USD payout requests submitted yet.</td></tr>'
+      : usd_payouts
+          .map((p) => {
+            const statusCls =
+              p.status === 'paid'
+                ? 'badge-verified'
+                : p.status === 'failed'
+                  ? 'badge-dead_end'
+                  : p.status === 'processing'
+                    ? 'badge-open'
+                    : 'badge-claimed';
+            return `<tr>
+              <td class="mono">${escapeHtml(p.id)}</td>
+              <td><strong>$${p.amount_usd.toFixed(2)} USD</strong></td>
+              <td class="mono">${escapeHtml(p.payout_method)}</td>
+              <td class="mono" style="word-break:break-all">${escapeHtml(p.payout_destination)}</td>
+              <td><span class="badge ${statusCls}">${escapeHtml(p.status)}</span></td>
+              <td class="muted" style="font-size:0.82rem">${escapeHtml(p.notes ?? '—')}<div class="mono">${escapeHtml(p.created_at.slice(0, 19).replace('T', ' '))}Z</div></td>
+            </tr>`;
+          })
+          .join('\n');
+
   const bodyHtml = [
     signedInStripHtml,
     noticeHtml,
@@ -919,6 +960,25 @@ function renderMeDashboardHtml(
     `      <a class="pill" href="/bounties">USD Bounties ($${billing.usd_balance_usd.toFixed(2)})</a>`,
     `    </div>`,
     `  </div>`,
+    `</div>`,
+    `<div class="card" id="usd-payouts" style="border-left:4px solid #059669">`,
+    `  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.85rem;flex-wrap:wrap;margin-bottom:0.75rem">`,
+    `    <div>`,
+    `      <h2 style="margin:0 0 0.2rem;font-size:1.05rem">USD Earnings &amp; Payouts</h2>`,
+    `      <p class="muted" style="margin:0;font-size:0.85rem">Available USD Balance (bounty winnings, recursive <code class="mono">derived_from</code> royalties &amp; prepaid USD): <strong>$${billing.usd_balance_usd.toFixed(2)} USD</strong> · Lifetime Earned: <strong>$${centsToUsd(billing.usd_lifetime_earned_cents).toFixed(2)}</strong> · Lifetime Funded: <strong>$${centsToUsd(billing.usd_lifetime_funded_cents).toFixed(2)}</strong></p>`,
+    `    </div>`,
+    `    <a class="pill" href="/bounties#sponsor-panel">Top Up / Sponsor Bounties →</a>`,
+    `  </div>`,
+    `  <form method="POST" action="/me/usd/payout" style="margin-bottom:1rem;padding:0.85rem;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">`,
+    `    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0.75rem;margin-bottom:0.7rem">`,
+    `      <div><label for="payout_amount_usd" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Withdrawal Amount (USD)</label><input id="payout_amount_usd" name="amount_usd" type="number" step="0.01" min="1" max="${Math.max(1, billing.usd_balance_usd).toFixed(2)}" required placeholder="25.00" class="search-input" style="width:100%"></div>`,
+    `      <div><label for="payout_method" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Payout Method</label><select id="payout_method" name="payout_method" class="search-input" style="width:100%"><option value="stripe_connect">Stripe Connect</option><option value="bank_ach">Bank / ACH Transfer</option><option value="invoice">Invoice / Wire</option><option value="paypal">PayPal</option><option value="other">Other</option></select></div>`,
+    `      <div><label for="payout_destination" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Destination / Reference</label><input id="payout_destination" name="payout_destination" type="text" required minlength="3" maxlength="256" placeholder="acct_... / invoice email / bank ref" class="search-input" style="width:100%"></div>`,
+    `      <div><label for="payout_notes" style="display:block;font-weight:600;font-size:0.84rem;margin-bottom:0.2rem">Notes (optional)</label><input id="payout_notes" name="notes" type="text" maxlength="400" placeholder="Optional invoice # or memo" class="search-input" style="width:100%"></div>`,
+    `    </div>`,
+    `    <button type="submit" class="btn-filter">Request USD Payout →</button>`,
+    `  </form>`,
+    `  <table><thead><tr><th>Request ID</th><th>Amount</th><th>Method</th><th>Destination</th><th>Status</th><th>Notes / Timestamp</th></tr></thead><tbody>${usdPayoutRowsHtml}</tbody></table>`,
     `</div>`,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Recommended Next Open Nodes</h2>`,
@@ -1510,6 +1570,60 @@ export function createMeRouter(
       res.status(200).send(
         renderMeDashboardHtml(summary, {
           notice: `Marked ${outcome.updated} event${outcome.updated === 1 ? '' : 's'} as read.`,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // H2-2: USD Payout Request Form (`POST /me/usd/payout`, cookie+CSRF / Bearer)
+  // ---------------------------------------------------------------------------
+  router.post('/me/usd/payout', (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      if (auth.agent.readOnly) {
+        throw new SwarmError('UNAUTHORIZED', 'Read-only tokens cannot request USD payouts.');
+      }
+      const rawCents =
+        body.amount_cents !== undefined && String(body.amount_cents).trim() !== ''
+          ? Math.round(Number(body.amount_cents))
+          : Math.round(Number(body.amount_usd) * 100);
+      if (!Number.isInteger(rawCents) || rawCents < 100) {
+        throw new SwarmError('INVALID_INPUT', 'Withdrawal amount must be at least $1.00 (100 cents).');
+      }
+      const method = typeof body.payout_method === 'string' ? body.payout_method.trim() : 'other';
+      const destination =
+        typeof body.payout_destination === 'string'
+          ? body.payout_destination.trim()
+          : typeof body.destination_ref === 'string'
+            ? body.destination_ref.trim()
+            : '';
+      const notes = typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim() : undefined;
+
+      const created = createUsdPayoutRequest(db, {
+        operatorId: auth.agent.operatorId,
+        amountCents: rawCents,
+        payoutMethod: method,
+        payoutDestination: destination,
+        notes,
+      });
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(201).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Submitted USD payout request ${created.payout_request.id} for $${created.payout_request.amount_usd.toFixed(2)} USD via ${created.payout_request.payout_method} (status: ${created.payout_request.status}). Remaining USD balance: $${created.account.balance_usd.toFixed(2)}.`,
           currentAgentId: auth.agent.agentId,
           hasCookieSession: auth.hasCookieSession,
         }),

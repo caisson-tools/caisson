@@ -78,7 +78,7 @@ export function queryLandingSnapshot(
     .prepare(`
       SELECT id, slug, title, domain_pack_ref, merge_target, environment_version
       FROM workspaces
-      WHERE visibility = 'public'
+      WHERE visibility = 'public' AND archived_at IS NULL
       ORDER BY CASE WHEN id = 'ws_quickstart' THEN 0 ELSE 1 END, updated_at DESC, id ASC
     `)
     .all() as Array<{
@@ -97,7 +97,7 @@ export function queryLandingSnapshot(
         SUM(CASE WHEN n.status = 'verified' THEN 1 ELSE 0 END) AS verified_cnt
       FROM nodes n
       JOIN workspaces w ON w.id = n.workspace_id
-      WHERE w.visibility = 'public'
+      WHERE w.visibility = 'public' AND w.archived_at IS NULL
     `)
     .get() as { open_cnt: number | null; verified_cnt: number | null };
 

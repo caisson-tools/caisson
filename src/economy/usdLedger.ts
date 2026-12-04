@@ -53,6 +53,23 @@ export type UsdEntryType =
 
 export type UsdFundingSource = 'stripe_checkout' | 'sponsor_grant' | 'wire_transfer';
 
+export type UsdPayoutStatus = 'pending' | 'processing' | 'paid' | 'failed';
+
+export interface UsdPayoutRequestRecord {
+  id: string;
+  operator_id: string;
+  amount_cents: number;
+  amount_usd: number;
+  payout_method: string;
+  payout_destination: string;
+  status: UsdPayoutStatus;
+  ledger_tx_id: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+  processed_at: string | null;
+}
+
 export interface UsdAccountRecord {
   account_id: string;
   account_type: UsdAccountType;
@@ -598,14 +615,41 @@ export function depositUsdCredits(
   });
 }
 
+function hasUsdPayoutRequestsTable(db: Database.Database): boolean {
+  const row = db
+    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'usd_payout_requests'")
+    .get() as { ok: number } | undefined;
+  return Boolean(row?.ok);
+}
+
+function hydrateUsdPayoutRequest(row: any): UsdPayoutRequestRecord {
+  const amountCents = Number(row.amount_cents);
+  return {
+    id: String(row.id),
+    operator_id: String(row.operator_id),
+    amount_cents: amountCents,
+    amount_usd: centsToUsd(amountCents),
+    payout_method: String(row.payout_method),
+    payout_destination: String(row.payout_destination),
+    status: row.status as UsdPayoutStatus,
+    ledger_tx_id: row.ledger_tx_id ? String(row.ledger_tx_id) : null,
+    notes: row.notes ? String(row.notes) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    processed_at: row.processed_at ? String(row.processed_at) : null,
+  };
+}
+
 /**
- * Initiates a USD payout/withdrawal from an operator's earned/prepaid USD balance to payout clearing.
+ * Initiates a USD payout/withdrawal from an operator's earned/prepaid USD balance to payout clearing
+ * and persists a matching `usd_payout_requests` record linked via `ledger_tx_id`.
  */
 export function requestUsdPayout(
   db: Database.Database,
   params: {
     operatorId: string;
     amountCents: number;
+    payoutMethod?: string;
     destinationRef?: string;
     memo?: string;
     idempotencyKey?: string;
@@ -615,20 +659,239 @@ export function requestUsdPayout(
   if (!Number.isInteger(params.amountCents) || params.amountCents <= 0) {
     throw new SwarmError('INVALID_INPUT', 'Withdrawal amountCents must be a positive integer');
   }
-  return postUsdJournalEntry(db, {
-    entryType: 'payout_withdrawal',
-    currency: 'USD',
-    referenceType: 'payout_request',
-    referenceId: params.destinationRef ?? null,
-    memo: params.memo ?? `USD payout request ($${centsToUsd(params.amountCents).toFixed(2)})`,
-    metadata: { destination_ref: params.destinationRef ?? null },
-    idempotencyKey: params.idempotencyKey ?? null,
-    now: params.now,
-    legs: [
-      { accountId: usdOperatorAccountId(params.operatorId), deltaCents: -params.amountCents },
-      { accountId: USD_SYSTEM_PAYOUT_ACCOUNT, deltaCents: params.amountCents },
-    ],
+  const cleanMethod = (params.payoutMethod?.trim() || 'other').slice(0, 64);
+  const cleanDest = (params.destinationRef?.trim() || 'unspecified').slice(0, 256);
+  const ts = params.now ?? nowIso();
+
+  const tx = db.transaction((): UsdJournalEntryRecord => {
+    const entry = postUsdJournalEntry(db, {
+      entryType: 'payout_withdrawal',
+      currency: 'USD',
+      referenceType: 'payout_request',
+      referenceId: cleanDest,
+      memo: params.memo ?? `USD payout request ($${centsToUsd(params.amountCents).toFixed(2)})`,
+      metadata: {
+        payout_method: cleanMethod,
+        destination_ref: params.destinationRef ?? null,
+      },
+      idempotencyKey: params.idempotencyKey ?? null,
+      now: ts,
+      legs: [
+        { accountId: usdOperatorAccountId(params.operatorId), deltaCents: -params.amountCents },
+        { accountId: USD_SYSTEM_PAYOUT_ACCOUNT, deltaCents: params.amountCents },
+      ],
+    });
+
+    if (hasUsdPayoutRequestsTable(db)) {
+      const existing = db
+        .prepare('SELECT id FROM usd_payout_requests WHERE ledger_tx_id = ? LIMIT 1')
+        .get(entry.id) as { id: string } | undefined;
+      if (!existing) {
+        db.prepare(`
+          INSERT INTO usd_payout_requests (
+            id, operator_id, amount_cents, payout_method, payout_destination,
+            status, ledger_tx_id, notes, created_at, updated_at, processed_at
+          ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, NULL)
+        `).run(
+          newId('pay'),
+          params.operatorId.trim(),
+          params.amountCents,
+          cleanMethod,
+          cleanDest,
+          entry.id,
+          params.memo?.trim() || null,
+          ts,
+          ts,
+        );
+      }
+    }
+
+    return entry;
   });
+
+  return tx.immediate();
+}
+
+/**
+ * High-level USD payout request helper returning the persisted `usd_payout_requests` row,
+ * double-entry ledger transaction, and updated operator USD account.
+ */
+export function createUsdPayoutRequest(
+  db: Database.Database,
+  params: {
+    operatorId: string;
+    amountCents: number;
+    payoutMethod: string;
+    payoutDestination: string;
+    notes?: string;
+    idempotencyKey?: string;
+    now?: string;
+  },
+): {
+  payout_request: UsdPayoutRequestRecord;
+  entry: UsdJournalEntryRecord;
+  account: UsdAccountRecord;
+} {
+  const method = params.payoutMethod.trim();
+  const destination = params.payoutDestination.trim();
+  if (!method || method.length > 64) {
+    throw new SwarmError('INVALID_INPUT', 'payout_method is required (1–64 chars)');
+  }
+  if (!destination || destination.length < 3 || destination.length > 256) {
+    throw new SwarmError('INVALID_INPUT', 'payout_destination is required (3–256 chars)');
+  }
+
+  const entry = requestUsdPayout(db, {
+    operatorId: params.operatorId,
+    amountCents: params.amountCents,
+    payoutMethod: method,
+    destinationRef: destination,
+    memo: params.notes?.trim() || `USD payout via ${method} -> ${destination}`,
+    idempotencyKey: params.idempotencyKey,
+    now: params.now,
+  });
+
+  const row = db
+    .prepare('SELECT * FROM usd_payout_requests WHERE ledger_tx_id = ? LIMIT 1')
+    .get(entry.id);
+  if (!row) {
+    throw new SwarmError('INVALID_INPUT', 'Failed to persist usd_payout_requests record');
+  }
+
+  return {
+    payout_request: hydrateUsdPayoutRequest(row),
+    entry,
+    account: getUsdOperatorAccount(db, params.operatorId),
+  };
+}
+
+/** Retrieves a persisted USD payout request by ID. */
+export function getUsdPayoutRequestById(
+  db: Database.Database,
+  payoutId: string,
+): UsdPayoutRequestRecord | null {
+  if (!hasUsdPayoutRequestsTable(db)) return null;
+  const row = db.prepare('SELECT * FROM usd_payout_requests WHERE id = ?').get(payoutId);
+  return row ? hydrateUsdPayoutRequest(row) : null;
+}
+
+/** Lists persisted USD payout requests (optionally scoped by operator and/or status, newest first). */
+export function listUsdPayoutRequests(
+  db: Database.Database,
+  opts: { operatorId?: string; status?: UsdPayoutStatus; limit?: number } = {},
+): UsdPayoutRequestRecord[] {
+  if (!hasUsdPayoutRequestsTable(db)) return [];
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.operatorId) {
+    where.push('operator_id = ?');
+    params.push(opts.operatorId);
+  }
+  if (opts.status) {
+    where.push('status = ?');
+    params.push(opts.status);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
+  const rows = db
+    .prepare(`SELECT * FROM usd_payout_requests ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ?`)
+    .all(...params, limit) as any[];
+  return rows.map(hydrateUsdPayoutRequest);
+}
+
+/**
+ * Transitions a persisted `usd_payout_requests` row (`pending | processing | paid | failed`).
+ * If transitioning to `failed`, automatically posts an idempotent double-entry reversal
+ * (`usd_sys:payout_clearing` -> `usd_op:<operator>`) so operator funds are returned cleanly.
+ */
+export function updateUsdPayoutRequestStatus(
+  db: Database.Database,
+  params: {
+    payoutId: string;
+    status: UsdPayoutStatus;
+    notes?: string | null;
+    now?: string;
+  },
+): {
+  payout_request: UsdPayoutRequestRecord;
+  account: UsdAccountRecord;
+  refund_entry: UsdJournalEntryRecord | null;
+} {
+  const ts = params.now ?? nowIso();
+
+  const tx = db.transaction(() => {
+    const existing = getUsdPayoutRequestById(db, params.payoutId);
+    if (!existing) {
+      throw new SwarmError('NOT_FOUND', `USD payout request '${params.payoutId}' not found`);
+    }
+
+    if (existing.status === params.status) {
+      if (params.notes !== undefined && params.notes !== existing.notes) {
+        db.prepare('UPDATE usd_payout_requests SET notes = ?, updated_at = ? WHERE id = ?').run(
+          params.notes?.trim() || null,
+          ts,
+          existing.id,
+        );
+      }
+      return {
+        payout_request: getUsdPayoutRequestById(db, existing.id)!,
+        account: getUsdOperatorAccount(db, existing.operator_id),
+        refund_entry: null,
+      };
+    }
+
+    if (existing.status === 'paid' || existing.status === 'failed') {
+      throw new SwarmError(
+        'INVALID_INPUT',
+        `Cannot transition USD payout '${existing.id}' from terminal status '${existing.status}' to '${params.status}'.`,
+      );
+    }
+
+    let refundEntry: UsdJournalEntryRecord | null = null;
+    if (params.status === 'failed') {
+      refundEntry = postUsdJournalEntry(db, {
+        entryType: 'payout_withdrawal',
+        currency: 'USD',
+        referenceType: 'payout_failed_refund',
+        referenceId: existing.id,
+        memo: `Refund failed USD payout ${existing.id} ($${existing.amount_usd.toFixed(2)}) to ${existing.operator_id}`,
+        metadata: {
+          payout_request_id: existing.id,
+          original_ledger_tx_id: existing.ledger_tx_id,
+          failure_notes: params.notes ?? null,
+        },
+        idempotencyKey: `payout_refund:${existing.id}`,
+        now: ts,
+        legs: [
+          { accountId: USD_SYSTEM_PAYOUT_ACCOUNT, deltaCents: -existing.amount_cents },
+          { accountId: usdOperatorAccountId(existing.operator_id), deltaCents: existing.amount_cents },
+        ],
+      });
+    }
+
+    const processedAt =
+      params.status === 'paid' || params.status === 'failed'
+        ? ts
+        : existing.processed_at;
+    const nextNotes = params.notes !== undefined ? (params.notes?.trim() || null) : existing.notes;
+
+    db.prepare(`
+      UPDATE usd_payout_requests
+      SET status = ?,
+          notes = ?,
+          updated_at = ?,
+          processed_at = ?
+      WHERE id = ?
+    `).run(params.status, nextNotes, ts, processedAt, existing.id);
+
+    return {
+      payout_request: getUsdPayoutRequestById(db, existing.id)!,
+      account: getUsdOperatorAccount(db, existing.operator_id),
+      refund_entry: refundEntry,
+    };
+  });
+
+  return tx.immediate();
 }
 
 /** Sets a scoped agent's `per_task_spend_cap` (in integer USD cents). */

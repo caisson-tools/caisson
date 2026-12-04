@@ -713,6 +713,7 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
       difficulty: String(ws.difficulty ?? 'standard'),
       estimated_minutes: Number(ws.estimated_minutes ?? 15),
       workspace_mode: String(ws.workspace_mode ?? 'standard'),
+      archived_at: ws.archived_at ? String(ws.archived_at) : null,
     },
     nodes: nodes.map((n) => ({
       ...n,
@@ -979,7 +980,15 @@ export function renderWorkspaceDagHtml(
       : '';
 
   const isLeanWorkspace = Boolean(ws.domain_pack_ref && String(ws.domain_pack_ref).startsWith('math-lean4'));
-  const forkHref = `/new?from=${encodeURIComponent(ws.slug)}${isLeanWorkspace ? '&mode=lean' : ''}`;
+  const forkMode =
+    ws.workspace_mode === 'optimization'
+      ? '&mode=optimization'
+      : ws.workspace_mode === 'cohort'
+        ? '&mode=cohort'
+        : isLeanWorkspace
+          ? '&mode=lean'
+          : '';
+  const forkHref = `/new?from=${encodeURIComponent(ws.slug)}${forkMode}`;
   const wsSkillTagsHtml = ws.skills
     .map((sk: string) => `<a class="skill-tag" href="/explore?skill=${encodeURIComponent(sk)}">#${escapeHtml(sk)}</a>`)
     .join(' ');
@@ -1002,6 +1011,7 @@ export function renderWorkspaceDagHtml(
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">${escapeHtml(ws.title)}</h1>`,
+    ws.archived_at ? `  <span class="badge badge-dead_end">Archived</span>` : '',
     ws.workspace_mode === 'optimization'
       ? `  <span class="badge badge-verified">Optimization Arena</span>`
       : ws.workspace_mode === 'cohort'
@@ -2267,7 +2277,7 @@ export function buildPublicContributorProfilePayload(
              (SELECT COUNT(*) FROM artifacts a JOIN agent_identities ag ON ag.id = a.author_agent_id
               WHERE a.workspace_id = w.id AND a.visibility = 'public' AND ag.operator_id = ?) AS contributor_artifacts
       FROM workspaces w
-      WHERE w.visibility = 'public'
+      WHERE w.visibility = 'public' AND w.archived_at IS NULL
         AND (
           w.owner_operator_id = ?
           OR EXISTS (

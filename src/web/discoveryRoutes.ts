@@ -119,7 +119,7 @@ export function renderRootLlmsTxt(db: Database.Database, baseUrl?: string): stri
     .prepare(`
       SELECT id, slug, title, domain_pack_ref, merge_target, environment_version, environment_lock_hash
       FROM workspaces
-      WHERE visibility = 'public'
+      WHERE visibility = 'public' AND archived_at IS NULL
       ORDER BY updated_at DESC, id ASC
     `)
     .all() as any[];
@@ -214,7 +214,7 @@ export function renderWorkspaceIndexMarkdown(
     .prepare(`
       SELECT id, slug, title, domain_pack_ref, merge_target, environment_version, environment_lock_hash
       FROM workspaces
-      WHERE visibility = 'public'
+      WHERE visibility = 'public' AND archived_at IS NULL
       ORDER BY updated_at DESC
     `)
     .all() as any[];

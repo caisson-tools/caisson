@@ -10,6 +10,7 @@ import { sha256Hex } from '../db/sqlite.js';
 import {
   cancelBounty,
   createAndFundBounty,
+  createUsdPayoutRequest,
   depositUsdCredits,
   getAgentSpendCapStatus,
   getBountyById,
@@ -18,11 +19,14 @@ import {
   listBountyPayouts,
   listBountyStakes,
   listOperatorUsdLedgerEntries,
+  listUsdPayoutRequests,
   rejectScToUsdConversion,
   requestUsdPayout,
   setAgentSpendCap,
+  updateUsdPayoutRequestStatus,
   verifyUsdLedgerIntegrity,
   type BountyStatus,
+  type UsdPayoutStatus,
 } from '../economy/index.js';
 import { SwarmError } from '../types/errors.js';
 import {
@@ -120,9 +124,17 @@ const SpendCapSchema = z.object({
 
 const PayoutRequestSchema = z.object({
   amount_cents: z.number().int().positive(),
-  destination_ref: z.string().max(200).optional(),
+  payout_method: z.string().trim().min(1).max(64).optional(),
+  payout_destination: z.string().trim().min(3).max(256).optional(),
+  destination_ref: z.string().max(256).optional(),
   memo: z.string().max(500).optional(),
+  notes: z.string().max(500).optional(),
   idempotency_key: z.string().max(128).optional(),
+});
+
+const PayoutStatusUpdateSchema = z.object({
+  status: z.enum(['pending', 'processing', 'paid', 'failed']),
+  notes: z.string().max(500).nullable().optional(),
 });
 
 const CreateBountySchema = z.object({
@@ -224,6 +236,29 @@ export function createBountyAndUsdRouter(opts: BountyAndUsdRouterOptions): expre
     }
   });
 
+  router.get('/v1/usd/payouts', (req, res) => {
+    try {
+      const actor = authenticate(db, req.headers.authorization, adminToken);
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      const status: UsdPayoutStatus | undefined =
+        rawStatus === 'pending' || rawStatus === 'processing' || rawStatus === 'paid' || rawStatus === 'failed'
+          ? rawStatus
+          : undefined;
+      const limitRaw = Number(req.query.limit ?? 50);
+      const limit = Number.isFinite(limitRaw) ? limitRaw : 50;
+      const operatorId =
+        actor.kind === 'agent'
+          ? actor.agent.operatorId
+          : typeof req.query.operator_id === 'string' && req.query.operator_id.trim()
+            ? req.query.operator_id.trim()
+            : undefined;
+      const payouts = listUsdPayoutRequests(db, { operatorId, status, limit });
+      res.status(200).json({ currency: 'USD', count: payouts.length, payouts });
+    } catch (err) {
+      sendErr(res, err);
+    }
+  });
+
   router.post('/v1/usd/payouts', (req, res) => {
     try {
       const actor = authenticate(db, req.headers.authorization, adminToken);
@@ -231,17 +266,51 @@ export function createBountyAndUsdRouter(opts: BountyAndUsdRouterOptions): expre
         throw new SwarmError('INVALID_INPUT', 'USD payout request requires an operator agent bearer token');
       }
       const input = PayoutRequestSchema.parse(req.body ?? {});
+      const destination = input.payout_destination ?? input.destination_ref;
+      if (input.payout_method || input.payout_destination) {
+        const created = createUsdPayoutRequest(db, {
+          operatorId: actor.agent.operatorId,
+          amountCents: input.amount_cents,
+          payoutMethod: input.payout_method ?? 'other',
+          payoutDestination: destination ?? 'unspecified',
+          notes: input.notes ?? input.memo,
+          idempotencyKey: input.idempotency_key,
+        });
+        res.status(201).json(created);
+        return;
+      }
       const entry = requestUsdPayout(db, {
         operatorId: actor.agent.operatorId,
         amountCents: input.amount_cents,
-        destinationRef: input.destination_ref,
-        memo: input.memo,
+        destinationRef: destination,
+        memo: input.memo ?? input.notes,
         idempotencyKey: input.idempotency_key,
       });
+      const payouts = listUsdPayoutRequests(db, { operatorId: actor.agent.operatorId, limit: 5 });
+      const matched = payouts.find((p) => p.ledger_tx_id === entry.id) ?? null;
       res.status(201).json({
+        ...(matched ? { payout_request: matched } : {}),
         entry,
         account: getUsdOperatorAccount(db, actor.agent.operatorId),
       });
+    } catch (err) {
+      sendErr(res, err);
+    }
+  });
+
+  router.post('/v1/usd/payouts/:id/status', (req, res) => {
+    try {
+      const actor = authenticate(db, req.headers.authorization, adminToken);
+      if (actor.kind !== 'super_admin') {
+        throw new SwarmError('UNAUTHORIZED', 'Updating USD payout request status requires platform admin token');
+      }
+      const input = PayoutStatusUpdateSchema.parse(req.body ?? {});
+      const updated = updateUsdPayoutRequestStatus(db, {
+        payoutId: req.params.id,
+        status: input.status,
+        notes: input.notes,
+      });
+      res.status(200).json(updated);
     } catch (err) {
       sendErr(res, err);
     }

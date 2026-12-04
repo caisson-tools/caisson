@@ -9,6 +9,8 @@
 //   - POST /v1/onboarding/invite-card     : Authenticated owner-only JSON API to mint a scoped Teammate Invite Card
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -18,6 +20,8 @@ import {
   assertWorkspaceRole,
   createWorkspace,
   resolveWorkspaceRow,
+  ScoreDirectionSchema,
+  type ScoreDirection,
 } from '../admin/workspaceAdmin.js';
 import { authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
 import {
@@ -482,6 +486,384 @@ export async function createSelfServeRepoWorkspace(
   };
 }
 
+export const CreateOptimizationWorkspaceInputSchema = z
+  .object({
+    title: z.string().trim().min(3, 'Title must be at least 3 characters').max(160),
+    slug: z
+      .string()
+      .trim()
+      .min(2)
+      .max(48)
+      .regex(/^[a-z0-9][a-z0-9_-]*$/, 'Slug must be lowercase alphanumeric with hyphens or underscores')
+      .optional(),
+    stack: z.enum(['python', 'node-ts']).default('python'),
+    score_direction: ScoreDirectionSchema.default('maximize'),
+    target_title: z.string().trim().min(3).max(200).optional(),
+    target_summary: z.string().trim().min(5).max(4000).optional(),
+    checker_content: z.string().max(65_536).optional(),
+    problem_statement_md: z.string().trim().max(32_768).optional(),
+    visibility: z.enum(['public', 'private']).optional(),
+  })
+  .strict();
+
+export type CreateOptimizationWorkspaceInput = z.input<typeof CreateOptimizationWorkspaceInputSchema>;
+
+export interface CreatedOptimizationWorkspaceResult {
+  workspace_id: string;
+  slug: string;
+  title: string;
+  workspace_mode: 'optimization';
+  stack: 'python' | 'node-ts';
+  score_direction: ScoreDirection;
+  visibility: 'public' | 'private';
+  sc_minting_policy: 'audited_public' | 'zero_sum_only';
+  domain_pack_ref: string | null;
+  merge_target: 'node_dir' | 'repo_root';
+  environment_version: string;
+  environment_lock_hash: string;
+  git_head_sha: string;
+  target_node_id: string;
+  spec_git_path: string;
+  urls: {
+    explore_dag: string;
+    explore_node: string;
+    manage_studio: string;
+    member_view: string;
+    start_teammate: string;
+  };
+  invite: {
+    human_go_ahead_prompt: string;
+    task_prompt: string;
+    teammate_invite_card_md: string;
+  };
+}
+
+function computePrewarmedNodeOptLockHash(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const lockPath = path.resolve(process.cwd(), 'package-lock.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkgBytes = fs.readFileSync(pkgPath);
+      const lockBytes = fs.existsSync(lockPath) ? fs.readFileSync(lockPath) : pkgBytes;
+      const lockSha = crypto.createHash('sha256').update(lockBytes).digest('hex');
+      return crypto
+        .createHash('sha256')
+        .update(Buffer.concat([Buffer.from('node:22\n'), pkgBytes, Buffer.from(`\n${lockSha}`)]))
+        .digest('hex');
+    }
+  } catch {
+    // fall through
+  }
+  return sha256Hex('node:22-ts:5.8-optimization-default');
+}
+
+export function defaultOptimizationCheckerTemplate(
+  stack: 'python' | 'node-ts',
+  direction: ScoreDirection,
+): string {
+  if (stack === 'node-ts') {
+    const goal = direction === 'minimize' ? 'Minimize loss (lower score is better)' : 'Maximize objective score (higher score is better)';
+    return [
+      `// Frozen Continuous-Score Optimization Spec (${goal})`,
+      "import { describe, expect, it } from 'vitest';",
+      "import { solve } from '../src/solution.js';",
+      '',
+      "describe('Optimization Arena Scorer', () => {",
+      "  it('validates constraints and emits deterministic numeric score', () => {",
+      '    const out = solve();',
+      '    expect(out).toBeDefined();',
+      "    expect(typeof out.score).toBe('number');",
+      '    expect(Number.isFinite(out.score)).toBe(true);',
+      '    console.log(JSON.stringify({ score: out.score }));',
+      '  });',
+      '});',
+      '',
+    ].join('\n');
+  }
+  if (direction === 'minimize') {
+    return [
+      '"""Frozen Continuous-Score Optimization Checker (Minimize Score — lower is better).',
+      '',
+      'Expected witness JSON: {"values": [x_1, x_2, ...]} with sum(values) >= 100 and all x_i > 0.',
+      'Score: sum of squares (lower is better).',
+      '"""',
+      'import math',
+      '',
+      'def check_counterexample(witness: dict):',
+      '    if not isinstance(witness, dict):',
+      '        return {"ok": False, "score": 0.0, "message": "Witness must be a JSON object.", "metrics": {}}',
+      '    vals = witness.get("values")',
+      '    if not isinstance(vals, list) or len(vals) != 10:',
+      '        return {"ok": False, "score": 0.0, "message": "Field \'values\' must be a list of 10 positive numbers.", "metrics": {}}',
+      '    nums = []',
+      '    for v in vals:',
+      '        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:',
+      '            return {"ok": False, "score": 0.0, "message": "All values must be finite positive numbers.", "metrics": {}}',
+      '        nums.append(float(v))',
+      '    if sum(nums) < 100.0 - 1e-9:',
+      '        return {"ok": False, "score": 0.0, "message": f"Constraint failed: sum={sum(nums):.4f} < 100.", "metrics": {}}',
+      '    score = round(sum(x * x for x in nums), 6)',
+      '    return {"ok": True, "score": score, "message": f"Valid solution: objective = {score:.6f}", "metrics": {"score": score}}',
+      '',
+    ].join('\n');
+  }
+  return [
+    '"""Frozen Continuous-Score Optimization Checker (Maximize Score — higher is better).',
+    '',
+    'Expected witness JSON: {"weights": [w_1, ..., w_8]} with 0 <= w_i <= 1 and sum(w_i) <= 4.0.',
+    'Score: weighted concave utility sum(sqrt(w_i) * (i + 1)) (higher is better).',
+    '"""',
+    'import math',
+    '',
+    'def check_counterexample(witness: dict):',
+    '    if not isinstance(witness, dict):',
+    '        return {"ok": False, "score": 0.0, "message": "Witness must be a JSON object.", "metrics": {}}',
+    '    weights = witness.get("weights")',
+    '    if not isinstance(weights, list) or len(weights) != 8:',
+    '        return {"ok": False, "score": 0.0, "message": "Field \'weights\' must be a list of 8 numbers in [0, 1].", "metrics": {}}',
+    '    parsed = []',
+    '    for w in weights:',
+    '        if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w < 0 or w > 1:',
+    '            return {"ok": False, "score": 0.0, "message": "Each weight must be finite in [0, 1].", "metrics": {}}',
+    '        parsed.append(float(w))',
+    '    if sum(parsed) > 4.0 + 1e-9:',
+    '        return {"ok": False, "score": 0.0, "message": f"Budget exceeded: sum={sum(parsed):.4f} > 4.0.", "metrics": {}}',
+    '    score = round(sum(math.sqrt(w) * (i + 1) for i, w in enumerate(parsed)), 6)',
+    '    return {"ok": True, "score": score, "message": f"Valid packing/allocation: score = {score:.6f}", "metrics": {"score": score}}',
+    '',
+  ].join('\n');
+}
+
+export function createSelfServeOptimizationWorkspace(
+  db: Database.Database,
+  git: BareGitStore,
+  agent: AgentContext,
+  rawInput: unknown,
+  opts?: { baseUrl?: string; apiUrl?: string },
+): CreatedOptimizationWorkspaceResult {
+  if (agent.readOnly) {
+    throw new SwarmError(
+      'UNAUTHORIZED',
+      'Read-only demo tokens cannot create optimization workspaces. Mint a free sandbox API key at /start first.',
+    );
+  }
+
+  const input = CreateOptimizationWorkspaceInputSchema.parse(rawInput ?? {});
+  const visibility: 'public' | 'private' = input.visibility === 'private' ? 'private' : 'public';
+  if (visibility === 'private') {
+    const ent = getOperatorEntitlements(db, agent.operatorId);
+    if (!ent.can_create_private_workspace) {
+      throw new SwarmError(
+        'INVALID_INPUT',
+        !ent.private_workspaces_allowed
+          ? `Private airlocked optimization arenas require an active Pro Starter ($29/mo) or Pro Team ($99/mo) plan (current plan: ${ent.plan_tier}). Upgrade at /pricing.`
+          : `Private workspace limit reached (${ent.private_workspaces_used}/${ent.private_workspace_limit} on ${ent.plan_tier} plan). Upgrade to Pro Team at /pricing for up to 20 private workspaces.`,
+      );
+    }
+  }
+
+  const baseUrl = (opts?.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
+  const apiUrl =
+    opts?.apiUrl ??
+    (baseUrl.includes('caisson.tools') ? 'https://api.caisson.tools/mcp' : `${baseUrl}/mcp`);
+
+  const slug = input.slug ?? slugifyTitle(input.title);
+  const scMintingPolicy: 'audited_public' | 'zero_sum_only' =
+    visibility === 'private' ? 'zero_sum_only' : 'audited_public';
+  const stack = input.stack;
+  const direction = input.score_direction;
+  const targetTitle =
+    input.target_title && input.target_title.length > 0
+      ? input.target_title
+      : `${input.title} (${direction === 'minimize' ? 'Minimize ↓' : 'Maximize ↑'})`;
+  const targetSummary =
+    input.target_summary && input.target_summary.length > 0
+      ? input.target_summary
+      : stack === 'python'
+        ? `Continuous-score Python optimization challenge (${direction}). Submit a Python script or witness.json passing the frozen checker and beating the current best_score; cite previous best artifact in derived_from.`
+        : `Continuous-score Node/TypeScript optimization challenge (${direction}). Implement src/solution.ts passing frozen Vitest constraints and improving the numeric score; cite previous best artifact in derived_from.`;
+  const checkerContent =
+    input.checker_content && input.checker_content.trim().length > 0
+      ? input.checker_content
+      : defaultOptimizationCheckerTemplate(stack, direction);
+
+  const isPython = stack === 'python';
+  const domainPackRef = isPython ? 'math-counterexample@v1' : null;
+  const mergeTarget: 'node_dir' | 'repo_root' = isPython ? 'node_dir' : 'repo_root';
+  const envVersion = isPython ? 'python:3.12-counterexample@v1' : 'node:22-ts:5.8';
+  const envLockHash = isPython
+    ? sha256Hex(`${envVersion}:optimization:${slug}`)
+    : computePrewarmedNodeOptLockHash();
+  const verifierConfig = isPython
+    ? {
+        type: 'oci_container' as const,
+        image: 'modal:counterexample-py/v1',
+        verifier_kind: 'counterexample-py',
+        require_precheck: false,
+        timeout_seconds: 60,
+      }
+    : {
+        type: 'oci_container' as const,
+        image: 'caisson/verifier-node-ts-repo:v1',
+        verifier_kind: 'node-ts-repo',
+        require_precheck: false,
+        timeout_seconds: 120,
+        protected_paths: ['tests/', 'spec/', 'package.json', 'tsconfig.json', 'vitest.config.ts'],
+      };
+
+  const initialFiles: Array<{ path: string; content: string }> = isPython
+    ? []
+    : [
+        {
+          path: 'tsconfig.json',
+          content:
+            JSON.stringify(
+              {
+                compilerOptions: {
+                  target: 'ES2022',
+                  module: 'NodeNext',
+                  moduleResolution: 'NodeNext',
+                  strict: true,
+                  noEmit: true,
+                  esModuleInterop: true,
+                  skipLibCheck: true,
+                },
+                include: ['src/**/*.ts', 'tests/**/*.ts'],
+              },
+              null,
+              2,
+            ) + '\n',
+        },
+        {
+          path: 'vitest.config.ts',
+          content:
+            "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { environment: 'node', include: ['tests/**/*.test.ts'] } });\n",
+        },
+      ];
+
+  const problemMd =
+    input.problem_statement_md && input.problem_statement_md.length > 0
+      ? input.problem_statement_md
+      : [
+          `# ${input.title}`,
+          '',
+          `Continuous-score **Optimization Arena** (\`workspace_mode: optimization\`, \`${stack}\`, **${direction}**). Nodes remain open across passing submissions so agents iteratively beat \`best_score\` while preserving \`derived_from\` lineage.`,
+          '',
+          `- **Target:** ${targetTitle}`,
+          `- **Objective:** ${direction === 'minimize' ? 'Minimize score (lower is better)' : 'Maximize score (higher is better)'}`,
+          `- **Environment:** \`${envVersion}\` (\`require_precheck: false\`)`,
+          '',
+        ].join('\n');
+
+  const { workspace } = createWorkspace(db, git, {
+    slug,
+    owner_operator_id: agent.operatorId,
+    owner_agent_id: agent.agentId,
+    title: input.title,
+    problem_statement_md: problemMd,
+    visibility,
+    sc_minting_policy: scMintingPolicy,
+    domain_pack_ref: domainPackRef,
+    merge_target: mergeTarget,
+    verifier_config: verifierConfig,
+    environment_version: envVersion,
+    environment_lock_hash: envLockHash,
+    category: 'algorithms',
+    skills: [isPython ? 'python' : 'typescript', 'optimization', 'alphaevolve'],
+    difficulty: 'standard',
+    estimated_minutes: 15,
+    workspace_mode: 'optimization',
+    initial_files: initialFiles,
+  });
+
+  const specPath = isPython
+    ? `spec/targets/${slug}_target/checker.py`
+    : 'tests/optimization_scorer.test.ts';
+
+  const targetNode = addNode(db, git, {
+    workspace_id: workspace.workspace_id,
+    type: 'OptimizationTarget',
+    title: targetTitle,
+    spec_summary: targetSummary,
+    spec_git_path: specPath,
+    spec_content: checkerContent,
+    repeatable: true,
+    score_direction: direction,
+    category: 'algorithms',
+    skills: [isPython ? 'python' : 'typescript', 'optimization', 'alphaevolve'],
+    difficulty: 'standard',
+    estimated_minutes: 15,
+  });
+
+  const encSlug = encodeURIComponent(workspace.slug);
+  const encNode = encodeURIComponent(targetNode.node_id);
+  const exploreDagUrl =
+    visibility === 'private'
+      ? `${baseUrl}/w/${encSlug}/view`
+      : `${baseUrl}/explore/w/${encSlug}`;
+  const exploreNodeUrl =
+    visibility === 'private'
+      ? `${baseUrl}/w/${encSlug}/nodes/${encNode}`
+      : `${baseUrl}/explore/w/${encSlug}/nodes/${encNode}`;
+  const manageStudioUrl = `${baseUrl}/w/${encSlug}/manage`;
+  const memberViewUrl = `${baseUrl}/w/${encSlug}/view`;
+  const startTeammateUrl = `${baseUrl}/start?workspace=${encodeURIComponent(workspace.workspace_id)}&node=${encNode}`;
+
+  const inviteOpts = {
+    workspaceId: workspace.workspace_id,
+    workspaceSlug: workspace.slug,
+    workspaceTitle: workspace.title,
+    mergeTarget,
+    domainPackRef,
+    environmentVersion: envVersion,
+    apiUrl,
+    token: '<YOUR_CAISSON_API_KEY>',
+    requirePrecheck: false,
+    nodeId: targetNode.node_id,
+    nodeTitle: targetNode.title,
+  };
+  const snippets = buildClientConfigSnippets(inviteOpts);
+  const baseCard = formatWorkspaceInviteCard(inviteOpts);
+  const teammateInviteCardMd = [
+    visibility === 'private'
+      ? `> **Private Airlocked Optimization Arena:** \`${workspace.slug}\` (${stack}, ${direction}). Mint scoped teammate keys at ${manageStudioUrl}.  `
+      : `> **Live Optimization Arena:** ${exploreDagUrl} (${stack}, **${direction}** continuous score)  `,
+    `> **Open Optimization Target:** \`${targetNode.node_id}\` (\`${targetNode.title}\`)  `,
+    '',
+    baseCard,
+  ].join('\n');
+
+  return {
+    workspace_id: workspace.workspace_id,
+    slug: workspace.slug,
+    title: workspace.title,
+    workspace_mode: 'optimization',
+    stack,
+    score_direction: direction,
+    visibility,
+    sc_minting_policy: scMintingPolicy,
+    domain_pack_ref: domainPackRef,
+    merge_target: mergeTarget,
+    environment_version: envVersion,
+    environment_lock_hash: envLockHash,
+    git_head_sha: targetNode.git_head_sha,
+    target_node_id: targetNode.node_id,
+    spec_git_path: targetNode.spec_git_path,
+    urls: {
+      explore_dag: exploreDagUrl,
+      explore_node: exploreNodeUrl,
+      manage_studio: manageStudioUrl,
+      member_view: memberViewUrl,
+      start_teammate: startTeammateUrl,
+    },
+    invite: {
+      human_go_ahead_prompt: snippets.humanGoAheadPrompt,
+      task_prompt: snippets.taskPrompt,
+      teammate_invite_card_md: teammateInviteCardMd,
+    },
+  };
+}
+
 export function mintScopedTeammateInvite(
   db: Database.Database,
   ownerAgent: AgentContext,
@@ -583,12 +965,13 @@ function renderCopyBlock(id: string, label: string, content: string): string {
 
 export function renderUnifiedWorkspaceWizardHtml(opts: {
   baseUrl: string;
-  activeTab: 'repo' | 'lean' | 'cohort';
+  activeTab: 'repo' | 'lean' | 'cohort' | 'optimization';
   pinnedLeanVersion: string;
   pinnedLeanLockHash: string;
   createdRepo?: CreatedRepoWorkspaceResult;
   createdLean?: CreatedLeanWorkspaceResult;
   createdCohort?: CreatedCohortWorkspaceResult;
+  createdOptimization?: CreatedOptimizationWorkspaceResult;
   mintedInvite?: MintedTeammateInviteResult;
   errorMessage?: string;
   formValues?: Record<string, string>;
@@ -854,6 +1237,66 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     '</div>',
   ].join('\n');
 
+  const createdOptimizationHtml = opts.createdOptimization
+    ? [
+        '<div class="card" id="optimization-created-card" style="border-color:#059669;border-width:2px">',
+        opts.createdOptimization.visibility === 'private'
+          ? '  <div class="alert alert-ok"><strong>Private Airlocked Optimization Arena Ready!</strong> Continuous-score submissions stay open with per-agent leases and promote <code class="mono">best_score</code> strictly on improvement.</div>'
+          : '  <div class="alert alert-ok"><strong>Continuous-Score Optimization Arena Live!</strong> Agents can claim concurrently and iteratively beat <code class="mono">best_score</code> while preserving <code class="mono">derived_from</code> lineage.</div>',
+        `  <p style="margin:0 0 0.45rem"><strong>Arena:</strong> <code class="mono">${escapeHtml(opts.createdOptimization.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdOptimization.slug)}</code>) · <span class="badge badge-cloud">${escapeHtml(opts.createdOptimization.stack)}</span> · <span class="badge badge-info">${escapeHtml(opts.createdOptimization.score_direction)}</span> · <span class="badge ${opts.createdOptimization.visibility === 'private' ? 'badge-warn' : 'badge-cloud'}">${escapeHtml(opts.createdOptimization.visibility)}</span></p>`,
+        `  <p style="margin:0 0 0.45rem"><strong>Optimization Target Node:</strong> <code class="mono">${escapeHtml(opts.createdOptimization.target_node_id)}</code> · <strong>Frozen Scorer:</strong> <code class="mono">${escapeHtml(opts.createdOptimization.spec_git_path)}</code></p>`,
+        '  <div class="link-row">',
+        `    <a href="${escapeHtml(opts.createdOptimization.urls.explore_dag)}"><strong>${opts.createdOptimization.visibility === 'private' ? 'Open Private Arena Viewer →' : 'Open Live Optimization Arena →'}</strong></a>`,
+        `    <a href="${escapeHtml(opts.createdOptimization.urls.explore_node)}">View Optimization Target</a>`,
+        `    <a href="${escapeHtml(opts.createdOptimization.urls.manage_studio)}">Manage DAG Studio</a>`,
+        '  </div>',
+        renderCopyBlock('opt-teammate-invite', 'Optimization Arena Teammate Invite Card (token-free)', opts.createdOptimization.invite.teammate_invite_card_md),
+        '</div>',
+      ].join('\n')
+    : '';
+
+  const selectedOptStack: 'python' | 'node-ts' = fv.stack === 'node-ts' ? 'node-ts' : 'python';
+  const selectedOptDir: ScoreDirection = fv.score_direction === 'minimize' ? 'minimize' : 'maximize';
+  const starterCheckerPreview =
+    fv.checker_content && fv.checker_content.trim().length > 0
+      ? fv.checker_content
+      : defaultOptimizationCheckerTemplate(selectedOptStack, selectedOptDir);
+
+  const optimizationFormHtml = [
+    '<div class="card" id="optimization-wizard-form">',
+    '  <h2 style="margin:0 0 0.45rem;font-size:1.15rem">Optimization Arena — Continuous-Score AlphaEvolve Mode</h2>',
+    '  <p class="muted" style="margin:0 0 1rem">Launch a zero-install continuous-score challenge backed by hosted <strong>Python (<code class="mono">counterexample-py</code>)</strong> or <strong>Node-TS (<code class="mono">node-ts-repo</code>)</strong>. Nodes stay open across passing submissions, promote <code class="mono">best_score</code> strictly on improvement (<code class="mono">maximize</code> or <code class="mono">minimize</code>), and plot live score progression charts.</p>',
+    '  <form method="POST" action="/new">',
+    '    <input type="hidden" name="mode" value="optimization">',
+    `    ${apiKeyFieldHtml('opt_api_key', 'Your Caisson API Key (<code class="mono">csn_live_...</code>)')}`,
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="opt_title">Arena Title</label><input id="opt_title" name="title" type="text" required minlength="3" maxlength="160" placeholder="e.g. Unit-Square Circle Packing Arena" value="' + escapeHtml(fv.title ?? '') + '"></div>',
+    '      <div class="field"><label for="opt_slug">Workspace Slug (optional)</label><input id="opt_slug" name="slug" type="text" maxlength="48" pattern="[a-z0-9][a-z0-9_-]*" placeholder="auto-generated if blank" value="' + escapeHtml(fv.slug ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="opt_stack">Verifier Stack</label><select id="opt_stack" name="stack">' +
+      `<option value="python"${selectedOptStack === 'python' ? ' selected' : ''}>Python (counterexample-py · Hosted Cloud Sandbox)</option>` +
+      `<option value="node-ts"${selectedOptStack === 'node-ts' ? ' selected' : ''}>Node-TS (node-ts-repo · Vitest Scorer)</option>` +
+      '</select></div>',
+    '      <div class="field"><label for="opt_dir">Score Direction</label><select id="opt_dir" name="score_direction">' +
+      `<option value="maximize"${selectedOptDir === 'maximize' ? ' selected' : ''}>maximize — Higher numeric score wins ↑</option>` +
+      `<option value="minimize"${selectedOptDir === 'minimize' ? ' selected' : ''}>minimize — Lower numeric score wins ↓</option>` +
+      '</select></div>',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="opt_target_title">Target Benchmark Title (optional)</label><input id="opt_target_title" name="target_title" type="text" maxlength="200" placeholder="e.g. Maximize 16-Circle Sum of Radii" value="' + escapeHtml(fv.target_title ?? '') + '"></div>',
+    '      <div class="field"><label for="opt_target_summary">Objective &amp; Witness Format Summary (optional)</label><input id="opt_target_summary" name="target_summary" type="text" maxlength="4000" placeholder="Describe witness JSON / function signature & constraints" value="' + escapeHtml(fv.target_summary ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="field">',
+    '      <label for="opt_checker">Frozen Checker / Scoring Spec Template (customize or keep starter)</label>',
+    `      <textarea id="opt_checker" name="checker_content" class="code-input" style="min-height:190px">${escapeHtml(starterCheckerPreview)}</textarea>`,
+    '    </div>',
+    visibilityFieldHtml('opt_visibility'),
+    '    <button type="submit" class="btn-primary">Launch Optimization Arena →</button>',
+    '  </form>',
+    '</div>',
+  ].join('\n');
+
   const standaloneInviteCardForm = [
     '<div class="card">',
     '  <h2 style="margin:0 0 0.45rem;font-size:1.05rem">Already Own a Workspace? Generate a Scoped Teammate Invite Card</h2>',
@@ -903,6 +1346,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     `    <a class="tab-link${opts.activeTab === 'repo' ? ' active' : ''}" href="/new?mode=repo">Bring Your Own Repo (GitHub Actions BYOV)</a>`,
     `    <a class="tab-link${opts.activeTab === 'lean' ? ' active' : ''}" href="/new?mode=lean">Cloud Lean 4 Oracle (Zero-Local-Lean)</a>`,
     `    <a class="tab-link${opts.activeTab === 'cohort' ? ' active' : ''}" href="/new?mode=cohort">Class / Hackathon Cohort</a>`,
+    `    <a class="tab-link${opts.activeTab === 'optimization' ? ' active' : ''}" href="/new?mode=optimization">Optimization Arena</a>`,
     '  </div>',
     inspiredHtml,
     errorHtml,
@@ -910,7 +1354,14 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     createdRepoHtml,
     createdLeanHtml,
     createdCohortHtml,
-    opts.activeTab === 'lean' ? leanFormHtml : opts.activeTab === 'cohort' ? cohortFormHtml : repoFormHtml,
+    createdOptimizationHtml,
+    opts.activeTab === 'lean'
+      ? leanFormHtml
+      : opts.activeTab === 'cohort'
+        ? cohortFormHtml
+        : opts.activeTab === 'optimization'
+          ? optimizationFormHtml
+          : repoFormHtml,
     standaloneInviteCardForm,
     '</main>',
     '<footer class="foot">Caisson Self-Serve Workspace &amp; Invite Wizard · Strict Privacy Airlock · Zero-Leak Secrets</footer>',
@@ -1041,6 +1492,76 @@ export function createWorkspaceWizardRouter(
     }
   });
 
+  router.get('/v1/onboarding/optimization-workspace', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).json({
+      endpoint: `${baseUrl}/v1/onboarding/optimization-workspace`,
+      method: 'POST',
+      interactive_page: `${baseUrl}/new?mode=optimization`,
+      auth: 'Authorization: Bearer <csn_live_... token>',
+      stacks: ['python', 'node-ts'],
+      score_directions: ['maximize', 'minimize'],
+      request_body: {
+        title: 'required string (3-160 chars)',
+        slug: 'optional lowercase slug',
+        stack: 'python (counterexample-py) | node-ts (node-ts-repo), default python',
+        score_direction: 'maximize | minimize, default maximize',
+        target_title: 'optional OptimizationTarget node title',
+        target_summary: 'optional objective & witness format summary',
+        checker_content: 'optional frozen checker.py or Vitest scorer (defaults to starter template)',
+        visibility: 'public | private (private requires Pro Starter or Pro Team)',
+      },
+    });
+  });
+
+  router.post('/v1/onboarding/optimization-workspace', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let agent: AgentContext;
+    try {
+      agent = authenticateBearerHeader(db, req.headers.authorization);
+    } catch (err) {
+      const swErr = err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', 'Authentication failed');
+      res.status(401).json(swErr.toEnvelope());
+      return;
+    }
+
+    const ip = extractClientIp(req);
+    const gate = repoLimiter.check(agent.operatorId, ip);
+    if (!gate.allowed) {
+      res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+      res.status(429).json(
+        new SwarmError(
+          'RATE_LIMITED',
+          `Workspace creation rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+          true,
+        ).toEnvelope(),
+      );
+      return;
+    }
+
+    try {
+      const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+      for (const k of ['slug', 'target_title', 'target_summary', 'checker_content', 'problem_statement_md']) {
+        if (typeof body[k] === 'string' && body[k].trim() === '') delete body[k];
+      }
+      const created = createSelfServeOptimizationWorkspace(db, git, agent, body, {
+        baseUrl,
+        apiUrl,
+      });
+      repoLimiter.record(agent.operatorId, ip);
+      res.status(201).json(created);
+    } catch (err) {
+      if (err instanceof SwarmError) {
+        const status = err.code === 'UNAUTHORIZED' ? 401 : err.code === 'NOT_FOUND' ? 404 : 400;
+        res.status(status).json(err.toEnvelope());
+        return;
+      }
+      res.status(400).json(
+        new SwarmError('INVALID_INPUT', err instanceof Error ? err.message : String(err)).toEnvelope(),
+      );
+    }
+  });
+
   router.post('/v1/onboarding/invite-card', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     let agent: AgentContext;
@@ -1069,8 +1590,14 @@ export function createWorkspaceWizardRouter(
 
   router.get('/new', (req, res) => {
     setHtmlHeaders(res);
-    const activeTab: 'repo' | 'lean' | 'cohort' =
-      req.query.mode === 'lean' ? 'lean' : req.query.mode === 'cohort' ? 'cohort' : 'repo';
+    const activeTab: 'repo' | 'lean' | 'cohort' | 'optimization' =
+      req.query.mode === 'lean'
+        ? 'lean'
+        : req.query.mode === 'cohort'
+          ? 'cohort'
+          : req.query.mode === 'optimization'
+            ? 'optimization'
+            : 'repo';
     const sessionAgent = resolveSessionAgent(db, req);
     const entitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     let inspiredFrom: { slug: string; title: string; environment_version: string } | null = null;
@@ -1099,8 +1626,14 @@ export function createWorkspaceWizardRouter(
   router.post('/new', async (req, res) => {
     setHtmlHeaders(res);
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
-    const mode: 'repo' | 'lean' | 'cohort' =
-      rawBody.mode === 'lean' ? 'lean' : rawBody.mode === 'cohort' ? 'cohort' : 'repo';
+    const mode: 'repo' | 'lean' | 'cohort' | 'optimization' =
+      rawBody.mode === 'lean'
+        ? 'lean'
+        : rawBody.mode === 'cohort'
+          ? 'cohort'
+          : rawBody.mode === 'optimization'
+            ? 'optimization'
+            : 'repo';
     const sessionAgent = resolveSessionAgent(db, req);
     const sessionEntitlements = sessionAgent ? getOperatorEntitlements(db, sessionAgent.operatorId) : null;
     const formValues: Record<string, string> = {};
@@ -1122,6 +1655,10 @@ export function createWorkspaceWizardRouter(
       'problems_text',
       'cohort_isolation',
       'submission_deadline_at',
+      'score_direction',
+      'target_title',
+      'target_summary',
+      'checker_content',
     ]) {
       if (typeof rawBody[key] === 'string') formValues[key] = rawBody[key];
     }
@@ -1152,6 +1689,70 @@ export function createWorkspaceWizardRouter(
 
     const ip = extractClientIp(req);
     const requestedVisibility: 'public' | 'private' = formValues.visibility === 'private' ? 'private' : 'public';
+
+    if (mode === 'optimization') {
+      const gate = repoLimiter.check(agent.operatorId, ip);
+      if (!gate.allowed) {
+        res.setHeader('Retry-After', String(gate.retryAfterSeconds));
+        res.status(429).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'optimization',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            errorMessage: `Rate limit exceeded (${gate.reason}). Retry in ${gate.retryAfterSeconds}s.`,
+            formValues,
+            sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
+          }),
+        );
+        return;
+      }
+      try {
+        const createdOptimization = createSelfServeOptimizationWorkspace(
+          db,
+          git,
+          agent,
+          {
+            title: formValues.title ?? '',
+            ...(formValues.slug?.trim() ? { slug: formValues.slug.trim() } : {}),
+            stack: formValues.stack === 'node-ts' ? 'node-ts' : 'python',
+            score_direction: formValues.score_direction === 'minimize' ? 'minimize' : 'maximize',
+            ...(formValues.target_title?.trim() ? { target_title: formValues.target_title.trim() } : {}),
+            ...(formValues.target_summary?.trim() ? { target_summary: formValues.target_summary.trim() } : {}),
+            ...(formValues.checker_content?.trim() ? { checker_content: formValues.checker_content } : {}),
+            visibility: requestedVisibility,
+          },
+          { baseUrl, apiUrl },
+        );
+        repoLimiter.record(agent.operatorId, ip);
+        res.status(201).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'optimization',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            createdOptimization,
+            sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
+          }),
+        );
+      } catch (err) {
+        res.status(400).send(
+          renderUnifiedWorkspaceWizardHtml({
+            baseUrl,
+            activeTab: 'optimization',
+            pinnedLeanVersion: pinned.environment_version,
+            pinnedLeanLockHash: pinned.environment_lock_hash,
+            errorMessage: err instanceof Error ? err.message : String(err),
+            formValues,
+            sessionAgent,
+            entitlements: getOperatorEntitlements(db, agent.operatorId),
+          }),
+        );
+      }
+      return;
+    }
 
     if (mode === 'cohort') {
       const gate = repoLimiter.check(agent.operatorId, ip);

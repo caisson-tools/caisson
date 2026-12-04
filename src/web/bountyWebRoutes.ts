@@ -21,6 +21,7 @@ import {
   type StripeBillingClient,
 } from '../billing/subscriptions.js';
 import {
+  cancelBounty,
   centsToUsd,
   createAndFundBounty,
   getBountyById,
@@ -455,6 +456,11 @@ export function renderPublicBountyDetailHtml(
   db: Database.Database,
   bountyId: string,
   baseUrl = 'https://caisson.tools',
+  opts?: {
+    sessionAgent?: WebSessionAgent | null;
+    actorOperatorId?: string | null;
+    notice?: { kind: 'ok' | 'info' | 'warn' | 'err'; title: string; body: string } | null;
+  },
 ): string | null {
   const bounty = getBountyById(db, bountyId);
   if (!bounty) return null;
@@ -509,6 +515,50 @@ export function renderPublicBountyDetailHtml(
   const feePct = (bounty.platform_fee_bps / 100).toFixed(0);
   const isOpen = bounty.status === 'funded';
   const claimHref = `/start?workspace=${encodeURIComponent(ws.id)}&node=${encodeURIComponent(node.id)}`;
+  const viewerOperatorId = opts?.actorOperatorId ?? opts?.sessionAgent?.operatorId ?? null;
+  const isSponsor = Boolean(viewerOperatorId && viewerOperatorId === bounty.sponsor_operator_id);
+  const signedInStripHtml = opts?.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
+
+  const noticeColors: Record<'ok' | 'info' | 'warn' | 'err', string> = {
+    ok: 'border-color:#10b981;background:#ecfdf5;color:#065f46',
+    info: 'border-color:#93c5fd;background:#eff6ff;color:#1e3a8a',
+    warn: 'border-color:#f59e0b;background:#fffbeb;color:#92400e',
+    err: 'border-color:#fca5a5;background:#fef2f2;color:#991b1b',
+  };
+  const noticeHtml = opts?.notice
+    ? `<div class="card" style="${noticeColors[opts.notice.kind]}"><strong>${escapeHtml(opts.notice.title)}</strong><div style="margin-top:0.25rem;font-size:0.9rem">${opts.notice.body}</div></div>`
+    : '';
+
+  let stakePreflightHtml = '';
+  if (isOpen && bounty.anti_slop_stake_cents > 0) {
+    if (viewerOperatorId) {
+      const solverUsd = getUsdOperatorAccount(db, viewerOperatorId);
+      const hasEnough = solverUsd.balance_cents >= bounty.anti_slop_stake_cents;
+      const shortfallUsd = centsToUsd(Math.max(0, bounty.anti_slop_stake_cents - solverUsd.balance_cents));
+      stakePreflightHtml = hasEnough
+        ? `<div class="card" id="anti-slop-stake-preflight" data-stake-status="ready" style="border-left:4px solid #10b981;background:#ecfdf5;color:#065f46"><strong>Anti-Slop Stake Preflight Ready:</strong> Submitting requires a refundable <strong>${escapeHtml(formatUsdExact(bounty.anti_slop_stake_usd))} USD</strong> anti-slop stake (100% refunded on pass / STALE_BASE / transient error; slashed on deterministic failure). Your current Prepaid USD balance is <strong>${escapeHtml(formatUsdExact(solverUsd.balance_usd))} USD</strong> (sufficient). <a href="/bounties#sponsor-panel" style="font-weight:700">Top up Prepaid USD →</a></div>`
+        : `<div class="card" id="anti-slop-stake-preflight" data-stake-status="insufficient" style="border-left:4px solid #f59e0b;background:#fffbeb;color:#92400e"><strong>Anti-Slop Stake Preflight Warning — Insufficient Prepaid USD Balance:</strong> Submitting a solution to this bounty requires locking a <strong>${escapeHtml(formatUsdExact(bounty.anti_slop_stake_usd))} USD</strong> anti-slop stake, but your current Prepaid USD balance is <strong>${escapeHtml(formatUsdExact(solverUsd.balance_usd))} USD</strong> (shortfall: <strong>${escapeHtml(formatUsdExact(shortfallUsd))} USD</strong>). <a href="/bounties#sponsor-panel" style="font-weight:700">1-Click Top Up Prepaid USD Credits →</a></div>`;
+    } else {
+      stakePreflightHtml = `<div class="card" id="anti-slop-stake-preflight" data-stake-status="unauthenticated" style="border-left:4px solid #f59e0b;background:#fffbeb;color:#92400e"><strong>Anti-Slop Stake Preflight Required:</strong> Submitting to this bounty locks a refundable <strong>${escapeHtml(formatUsdExact(bounty.anti_slop_stake_usd))} USD</strong> anti-slop stake from your Prepaid USD balance (100% refunded on pass / STALE_BASE / transient error). <a href="/me" style="font-weight:700">Sign in to check your balance</a> or <a href="/bounties#sponsor-panel" style="font-weight:700">Top Up Prepaid USD Credits →</a></div>`;
+    }
+  }
+
+  const sponsorCancelCardHtml =
+    isOpen && isSponsor
+      ? [
+          '<div class="card" id="sponsor-cancel-panel" style="border-left:4px solid #dc2626;background:#fef2f2">',
+          '  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.85rem;flex-wrap:wrap">',
+          '    <div>',
+          '      <strong style="color:#991b1b">Sponsor Controls — Cancel Bounty &amp; Reclaim Escrow</strong>',
+          `      <div class="muted" style="font-size:0.85rem;margin-top:0.2rem">As the sponsor (@${escapeHtml(sponsorHandle)}), you may cancel this funded bounty (when no submission is actively verifying) and immediately reclaim <strong>${escapeHtml(formatUsdExact(bounty.reward_usd))} USD</strong> back to your Prepaid USD balance.</div>`,
+          '    </div>',
+          `    <form method="POST" action="/bounties/${encodeURIComponent(bounty.id)}/cancel" style="margin:0">`,
+          '      <button type="submit" style="background:#dc2626;color:#fff;border:none;border-radius:8px;padding:0.55rem 1rem;font-size:0.88rem;font-weight:700;cursor:pointer">Cancel Bounty &amp; Reclaim Escrow</button>',
+          '    </form>',
+          '  </div>',
+          '</div>',
+        ].join('\n')
+      : '';
 
   const payoutsHtml =
     payouts.length === 0
@@ -548,6 +598,8 @@ export function renderPublicBountyDetailHtml(
           .join('\n')}</tbody></table>`;
 
   const bodyHtml = [
+    signedInStripHtml,
+    noticeHtml,
     '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.85rem;flex-wrap:wrap;margin-bottom:0.85rem">',
     '  <div>',
     '    <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;margin-bottom:0.35rem">',
@@ -572,8 +624,10 @@ export function renderPublicBountyDetailHtml(
     `  <div class="stat-pill"><span class="muted">Escrowed Reward</span><strong>${escapeHtml(formatUsdExact(bounty.reward_usd))} USD</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Anti-Slop Stake</span><strong>${escapeHtml(formatUsdExact(bounty.anti_slop_stake_usd))}</strong><span class="muted" style="font-size:0.76rem">100% refunded on pass / STALE_BASE / error</span></div>`,
     `  <div class="stat-pill"><span class="muted">Recursive Royalty Pool</span><strong>${escapeHtml(royaltyPct)}%</strong><span class="muted" style="font-size:0.76rem">${escapeHtml(decayPct)}% upstream hop decay</span></div>`,
-    `  <div class="stat-pill"><span class="muted">Platform Fee</span><strong>${escapeHtml(feePct)}%</strong><span class="muted" style="font-size:0.76rem">Sponsor: @${escapeHtml(sponsorHandle)}</span></div>`,
+    '  <div class="stat-pill"><span class="muted">Platform Fee</span><strong>' + escapeHtml(feePct) + '%</strong><span class="muted" style="font-size:0.76rem">Sponsor: @' + escapeHtml(sponsorHandle) + '</span></div>',
     '</div>',
+    stakePreflightHtml,
+    sponsorCancelCardHtml,
     '<div class="card">',
     '  <h2 style="margin-top:0;font-size:1.05rem">Target Specification Summary</h2>',
     `  <p style="margin:0 0 0.65rem">${escapeHtml(node.spec_summary)}</p>`,
@@ -949,14 +1003,144 @@ export function createBountyWebRouter(
   });
 
   router.get('/bounties/:bountyId', (req, res) => {
-    const html = renderPublicBountyDetailHtml(db, req.params.bountyId, baseUrl);
+    const sessionAgent = resolveSessionAgent(db, req);
+    const html = renderPublicBountyDetailHtml(db, req.params.bountyId, baseUrl, { sessionAgent });
     if (html === null) {
       res.setHeader('Cache-Control', 'no-store');
       res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
       return;
     }
-    setHtmlHeaders(res, false);
+    setHtmlHeaders(res, Boolean(sessionAgent));
     res.status(200).send(html);
+  });
+
+  router.post('/bounties/:bountyId/cancel', (req, res) => {
+    const wantsJson = (req.headers.accept ?? '').includes('application/json');
+    const rawBody = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const sessionAgent = resolveSessionAgent(db, req);
+
+    const existing = getBountyById(db, req.params.bountyId);
+    if (!existing) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (wantsJson) {
+        res.status(404).json(new SwarmError('NOT_FOUND', `Bounty '${req.params.bountyId}' not found`).toEnvelope());
+      } else {
+        res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+      }
+      return;
+    }
+
+    const ws = db.prepare('SELECT id, visibility FROM workspaces WHERE id = ?').get(existing.workspace_id) as
+      | { id: string; visibility: string }
+      | undefined;
+
+    let actorOperatorId: string;
+    try {
+      const auth = authenticateWebRequest(db, req, {
+        bodyToken: typeof rawBody.api_key === 'string' ? rawBody.api_key : undefined,
+        baseUrl,
+        missingAuthMessage: 'Sign in as the bounty sponsor at /me (or pass a Bearer token) to cancel a bounty.',
+      });
+      if (auth.agent.readOnly) {
+        throw new SwarmError('UNAUTHORIZED', 'Read-only demo tokens cannot cancel bounties.');
+      }
+      actorOperatorId = auth.agent.operatorId;
+    } catch (err) {
+      if (ws?.visibility !== 'public' && !isCsrfError(err)) {
+        res.setHeader('Cache-Control', 'no-store');
+        if (wantsJson) {
+          res.status(404).json(new SwarmError('NOT_FOUND', `Bounty '${req.params.bountyId}' not found`).toEnvelope());
+        } else {
+          res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+        }
+        return;
+      }
+      const status = isCsrfError(err) ? 403 : 401;
+      const msg = err instanceof Error ? err.message : 'Authentication failed';
+      if (wantsJson) {
+        res.status(status).json(
+          (err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', msg)).toEnvelope(),
+        );
+        return;
+      }
+      const html = renderPublicBountyDetailHtml(db, existing.id, baseUrl, {
+        sessionAgent,
+        notice: { kind: 'err', title: status === 403 ? 'Cross-site request blocked' : 'Sign in required', body: escapeHtml(msg) },
+      });
+      if (!html) {
+        res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+        return;
+      }
+      setHtmlHeaders(res, true);
+      res.status(status).send(html);
+      return;
+    }
+
+    if (ws?.visibility !== 'public' && existing.sponsor_operator_id !== actorOperatorId) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (wantsJson) {
+        res.status(404).json(new SwarmError('NOT_FOUND', `Bounty '${req.params.bountyId}' not found`).toEnvelope());
+      } else {
+        res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+      }
+      return;
+    }
+
+    try {
+      const canceled = cancelBounty(db, {
+        bountyId: existing.id,
+        actorOperatorId,
+      });
+      const updatedAcct = getUsdOperatorAccount(db, actorOperatorId);
+      if (wantsJson) {
+        res.status(200).json({ ...canceled, account: updatedAcct });
+        return;
+      }
+      const html = renderPublicBountyDetailHtml(db, existing.id, baseUrl, {
+        sessionAgent,
+        actorOperatorId,
+        notice: {
+          kind: 'ok',
+          title: `Bounty ${canceled.bounty.id} Canceled & Escrow Reclaimed`,
+          body: `Refunded <strong>${escapeHtml(formatUsdExact(canceled.bounty.reward_usd))} USD</strong> from escrow back to your Prepaid USD balance (new balance: <strong>${escapeHtml(formatUsdExact(updatedAcct.balance_usd))} USD</strong>).`,
+        },
+      });
+      if (!html) {
+        res.status(200).json({ ...canceled, account: updatedAcct });
+        return;
+      }
+      setHtmlHeaders(res, true);
+      res.status(200).send(html);
+    } catch (err) {
+      const status =
+        err instanceof SwarmError
+          ? err.code === 'UNAUTHORIZED'
+            ? 403
+            : err.code === 'NOT_FOUND'
+              ? 404
+              : err.code === 'LEASE_CONFLICT'
+                ? 409
+                : 400
+          : 400;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (wantsJson) {
+        res.status(status).json(
+          (err instanceof SwarmError ? err : new SwarmError('INVALID_INPUT', msg)).toEnvelope(),
+        );
+        return;
+      }
+      const html = renderPublicBountyDetailHtml(db, existing.id, baseUrl, {
+        sessionAgent,
+        actorOperatorId,
+        notice: { kind: 'err', title: 'Could not cancel bounty', body: escapeHtml(msg) },
+      });
+      if (!html) {
+        res.status(404).type('text/plain; charset=utf-8').send('Not found\n');
+        return;
+      }
+      setHtmlHeaders(res, true);
+      res.status(status).send(html);
+    }
   });
 
   return router;

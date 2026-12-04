@@ -4,6 +4,7 @@
 // provision members, and approve/freeze FormalizationAudit gates cleanly.
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -905,4 +906,494 @@ export function approveAudit(
     requireOleanHash: input.require_olean_hash,
     allowCustomDefinitions: input.allow_custom_definitions,
   });
+}
+
+// -----------------------------------------------------------------------------
+// Epic 11 Group 2 (H2-1): Week-2 Workspace Maintenance Primitives
+// -----------------------------------------------------------------------------
+
+export const UpdateNodeInputSchema = z.object({
+  workspace_id: z.string().min(1),
+  node_id: NdIdSchema,
+  title: z.string().trim().min(2).max(240).optional(),
+  spec_summary: z.string().trim().min(1).max(4000).optional(),
+  spec_content: z.string().max(262_144).optional(),
+  difficulty: DifficultyTierSchema.optional(),
+  estimated_minutes: z.number().int().min(1).max(10080).optional(),
+});
+
+export type UpdateNodeInput = z.input<typeof UpdateNodeInputSchema>;
+
+/**
+ * Updates metadata and/or specification content of an unverified node.
+ * Strictly blocks destructive edits on `verified` (frozen) or `verifying` nodes with clear guidance.
+ */
+export function updateNode(db: Database.Database, git: BareGitStore, rawInput: UpdateNodeInput) {
+  const input = UpdateNodeInputSchema.parse(rawInput);
+  const ws = resolveWorkspaceRow(db, input.workspace_id);
+  const node = db
+    .prepare('SELECT * FROM nodes WHERE id = ? AND workspace_id = ?')
+    .get(input.node_id, ws.id) as any;
+  if (!node) {
+    throw new SwarmError('NOT_FOUND', `Node '${input.node_id}' not found in workspace '${ws.id}'`);
+  }
+  if (node.status === 'verified' || node.status === 'verifying') {
+    throw new SwarmError(
+      'INVALID_INPUT',
+      `Cannot edit node '${node.id}' because its status is '${node.status}' (frozen/immutable). Create a new successor node or explicitly Deprecate this node instead.`,
+    );
+  }
+
+  const nextTitle = input.title !== undefined ? input.title : String(node.title);
+  const nextSummary = input.spec_summary !== undefined ? input.spec_summary : String(node.spec_summary);
+  const nextDifficulty: DifficultyTier =
+    input.difficulty ?? (DifficultyTierSchema.safeParse(node.difficulty).success ? node.difficulty : 'standard');
+  const nextEstimatedMinutes =
+    input.estimated_minutes !== undefined
+      ? input.estimated_minutes
+      : Number.isFinite(Number(node.estimated_minutes)) && Number(node.estimated_minutes) >= 1
+        ? Number(node.estimated_minutes)
+        : 15;
+
+  let nextSpecHash = String(node.spec_hash);
+  let nextHeadSha = String(ws.git_head_sha);
+
+  if (input.spec_content !== undefined) {
+    const specGitPath = assertSafeRelPath(String(node.spec_git_path));
+    nextSpecHash = sha256Hex(input.spec_content);
+    if (fs.existsSync(ws.git_repo_uri)) {
+      nextHeadSha = git.commitAdminFiles(
+        ws.git_repo_uri,
+        [{ path: specGitPath, content: Buffer.from(input.spec_content, 'utf8') }],
+        `node(${node.id}): update spec at ${specGitPath}`,
+      );
+    }
+  }
+
+  const ts = nowIso();
+  db.transaction(() => {
+    if (nextHeadSha !== ws.git_head_sha) {
+      db.prepare('UPDATE workspaces SET git_head_sha = ?, updated_at = ? WHERE id = ?').run(
+        nextHeadSha,
+        ts,
+        ws.id,
+      );
+    }
+    db.prepare(`
+      UPDATE nodes
+      SET title = ?,
+          spec_summary = ?,
+          spec_hash = ?,
+          difficulty = ?,
+          estimated_minutes = ?,
+          version = version + 1,
+          updated_at = ?
+      WHERE id = ? AND workspace_id = ?
+    `).run(nextTitle, nextSummary, nextSpecHash, nextDifficulty, nextEstimatedMinutes, ts, node.id, ws.id);
+  })();
+
+  return {
+    workspace_id: ws.id as string,
+    node_id: node.id as string,
+    status: String(node.status),
+    title: nextTitle,
+    spec_summary: nextSummary,
+    spec_hash: nextSpecHash,
+    difficulty: nextDifficulty,
+    estimated_minutes: nextEstimatedMinutes,
+    git_head_sha: nextHeadSha,
+    updated_at: ts,
+  };
+}
+
+/**
+ * Explicitly deprecates a node (allowed on open, claimed, or verified nodes; blocked only while `verifying`).
+ * Transitions status to `dead_end`, records deprecation metadata in `verifier_result`, and releases any leases
+ * while preserving immutable artifacts and lineage.
+ */
+export function deprecateNode(
+  db: Database.Database,
+  params: {
+    workspace_id: string;
+    node_id: string;
+    reason?: string;
+    actor_operator_id?: string;
+  },
+) {
+  const ws = resolveWorkspaceRow(db, params.workspace_id);
+  const node = db
+    .prepare('SELECT * FROM nodes WHERE id = ? AND workspace_id = ?')
+    .get(params.node_id, ws.id) as any;
+  if (!node) {
+    throw new SwarmError('NOT_FOUND', `Node '${params.node_id}' not found in workspace '${ws.id}'`);
+  }
+  if (node.status === 'verifying') {
+    throw new SwarmError(
+      'LEASE_CONFLICT',
+      `Cannot deprecate node '${node.id}' while a verification run is actively executing.`,
+    );
+  }
+
+  const ts = nowIso();
+  let existingVr: Record<string, unknown> = {};
+  if (typeof node.verifier_result === 'string' && node.verifier_result.trim()) {
+    try {
+      const parsed = JSON.parse(node.verifier_result);
+      if (parsed && typeof parsed === 'object') existingVr = parsed as Record<string, unknown>;
+    } catch {
+      existingVr = {};
+    }
+  }
+  const cleanReason = typeof params.reason === 'string' ? params.reason.trim().slice(0, 500) : '';
+  const updatedVr = {
+    ...existingVr,
+    deprecated: true,
+    deprecated_at: ts,
+    deprecated_from_status: String(node.status),
+    ...(params.actor_operator_id ? { deprecated_by: params.actor_operator_id } : {}),
+    ...(cleanReason ? { deprecated_reason: cleanReason } : {}),
+  };
+
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE nodes
+      SET status = 'dead_end',
+          claim_agent_id = NULL,
+          claim_lease_token_hash = NULL,
+          claim_intent_summary = NULL,
+          claim_expires_at = NULL,
+          verifier_result = ?,
+          version = version + 1,
+          updated_at = ?
+      WHERE id = ? AND workspace_id = ?
+    `).run(JSON.stringify(updatedVr), ts, node.id, ws.id);
+    db.prepare('DELETE FROM node_practice_leases WHERE node_id = ?').run(node.id);
+  })();
+
+  return {
+    workspace_id: ws.id as string,
+    node_id: node.id as string,
+    previous_status: String(node.status),
+    status: 'dead_end' as const,
+    deprecated: true,
+    reason: cleanReason || null,
+    updated_at: ts,
+  };
+}
+
+/**
+ * Permanently deletes an unverified typo'd node that has no recorded artifacts and no active USD bounties.
+ * Blocks deletion of `verified` / `verifying` nodes or nodes with recorded artifacts, directing owners to Deprecate.
+ */
+export function deleteNode(
+  db: Database.Database,
+  params: { workspace_id: string; node_id: string },
+) {
+  const ws = resolveWorkspaceRow(db, params.workspace_id);
+  const node = db
+    .prepare('SELECT * FROM nodes WHERE id = ? AND workspace_id = ?')
+    .get(params.node_id, ws.id) as any;
+  if (!node) {
+    throw new SwarmError('NOT_FOUND', `Node '${params.node_id}' not found in workspace '${ws.id}'`);
+  }
+  if (node.status === 'verified' || node.status === 'verifying') {
+    throw new SwarmError(
+      'INVALID_INPUT',
+      `Cannot delete node '${node.id}' because its status is '${node.status}'. Use Deprecate instead to retire frozen/verified nodes cleanly.`,
+    );
+  }
+
+  const artCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM artifacts WHERE source_node_id = ?')
+    .get(node.id) as { cnt: number };
+  if (Number(artCountRow?.cnt ?? 0) > 0) {
+    throw new SwarmError(
+      'INVALID_INPUT',
+      `Cannot delete node '${node.id}' because it has ${artCountRow.cnt} recorded artifact(s). Use Deprecate instead to preserve provenance.`,
+    );
+  }
+
+  try {
+    const bountyCountRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM usd_bounties WHERE node_id = ? AND status IN ('funded', 'disputed')")
+      .get(node.id) as { cnt: number };
+    if (Number(bountyCountRow?.cnt ?? 0) > 0) {
+      throw new SwarmError(
+        'INVALID_INPUT',
+        `Cannot delete node '${node.id}' while it has an active USD bounty. Cancel the bounty first.`,
+      );
+    }
+    const anyBountyRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM usd_bounties WHERE node_id = ?')
+      .get(node.id) as { cnt: number };
+    if (Number(anyBountyRow?.cnt ?? 0) > 0) {
+      throw new SwarmError(
+        'INVALID_INPUT',
+        `Cannot delete node '${node.id}' because historical USD bounty records reference it. Use Deprecate instead.`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof SwarmError) throw err;
+  }
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM node_practice_leases WHERE node_id = ?').run(node.id);
+    db.prepare('DELETE FROM node_edges WHERE workspace_id = ? AND (parent_node_id = ? OR child_node_id = ?)').run(
+      ws.id,
+      node.id,
+      node.id,
+    );
+    db.prepare('DELETE FROM nodes WHERE id = ? AND workspace_id = ?').run(node.id, ws.id);
+  })();
+
+  return {
+    workspace_id: ws.id as string,
+    node_id: node.id as string,
+    deleted: true,
+    title: String(node.title),
+  };
+}
+
+/** Removes an existing directed DAG edge cleanly. */
+export function removeEdge(
+  db: Database.Database,
+  params: {
+    workspace_id: string;
+    parent_node_id: string;
+    child_node_id: string;
+    edge_type?: 'depends_on' | 'blocks' | 'audits' | 'refutes';
+  },
+) {
+  const ws = resolveWorkspaceRow(db, params.workspace_id);
+  const res = params.edge_type
+    ? db
+        .prepare(
+          'DELETE FROM node_edges WHERE workspace_id = ? AND parent_node_id = ? AND child_node_id = ? AND edge_type = ?',
+        )
+        .run(ws.id, params.parent_node_id, params.child_node_id, params.edge_type)
+    : db
+        .prepare('DELETE FROM node_edges WHERE workspace_id = ? AND parent_node_id = ? AND child_node_id = ?')
+        .run(ws.id, params.parent_node_id, params.child_node_id);
+
+  if (res.changes === 0) {
+    throw new SwarmError(
+      'NOT_FOUND',
+      `Edge ${params.parent_node_id} -> ${params.child_node_id}${params.edge_type ? ` (${params.edge_type})` : ''} not found in workspace '${ws.id}'.`,
+    );
+  }
+
+  return {
+    workspace_id: ws.id as string,
+    parent_node_id: params.parent_node_id,
+    child_node_id: params.child_node_id,
+    edge_type: params.edge_type ?? null,
+    removed: res.changes,
+  };
+}
+
+export const UpdateWorkspaceSettingsInputSchema = z.object({
+  workspace_id: z.string().min(1),
+  title: z.string().trim().min(2).max(200).optional(),
+  problem_statement_md: z.string().trim().min(1).max(262_144).optional(),
+  /** Write-only GitHub PAT / webhook secret rotation — NEVER echoed back in any response or HTML. */
+  github_token: z.string().trim().min(8).max(512).optional(),
+  test_command: z.string().trim().max(500).nullable().optional(),
+  protected_paths: z.array(z.string().trim().min(1).max(160)).max(64).optional(),
+  auto_pr: z.boolean().optional(),
+  submission_deadline_at: z.string().trim().max(64).nullable().optional(),
+  cohort_isolation: CohortIsolationSchema.optional(),
+});
+
+export type UpdateWorkspaceSettingsInput = z.input<typeof UpdateWorkspaceSettingsInputSchema>;
+
+/**
+ * Updates workspace maintenance settings (title, problem statement, write-only PAT rotation,
+ * test_command, protected_paths, auto_pr, submission_deadline_at, cohort_isolation).
+ * Security invariant: `webhook_secret` / `github_token` is write-only and NEVER returned.
+ */
+export function updateWorkspaceSettings(
+  db: Database.Database,
+  git: BareGitStore,
+  rawInput: UpdateWorkspaceSettingsInput,
+) {
+  const input = UpdateWorkspaceSettingsInputSchema.parse(rawInput);
+  const ws = resolveWorkspaceRow(db, input.workspace_id);
+
+  let verifierCfg: Record<string, unknown> = {};
+  if (typeof ws.verifier_config === 'string' && ws.verifier_config.trim()) {
+    try {
+      const parsed = JSON.parse(ws.verifier_config);
+      if (parsed && typeof parsed === 'object') verifierCfg = { ...(parsed as Record<string, unknown>) };
+    } catch {
+      verifierCfg = {};
+    }
+  }
+
+  let patRotated = false;
+  if (input.github_token !== undefined && input.github_token.length > 0) {
+    verifierCfg.webhook_secret = input.github_token;
+    patRotated = true;
+  }
+
+  if (input.test_command !== undefined) {
+    if (input.test_command === null || input.test_command === '') {
+      delete verifierCfg.test_command;
+    } else {
+      verifierCfg.test_command = input.test_command;
+    }
+  }
+
+  if (input.protected_paths !== undefined) {
+    const cleanedPaths = Array.from(
+      new Set(
+        input.protected_paths
+          .map((p) => p.trim().replace(/^\/+/, ''))
+          .filter((p) => p.length > 0 && !p.includes('..') && !p.includes('\0')),
+      ),
+    );
+    verifierCfg.protected_paths = cleanedPaths;
+  }
+
+  if (input.auto_pr !== undefined) {
+    verifierCfg.auto_pr = input.auto_pr;
+  }
+
+  const nextTitle = input.title !== undefined ? input.title : String(ws.title);
+  const nextProblemMd =
+    input.problem_statement_md !== undefined ? input.problem_statement_md : String(ws.problem_statement_md);
+  const nextCohortIsolation: CohortIsolation =
+    input.cohort_isolation !== undefined
+      ? input.cohort_isolation
+      : ws.cohort_isolation === 'independent'
+        ? 'independent'
+        : 'collaborative';
+  const nextDeadline =
+    input.submission_deadline_at !== undefined
+      ? normalizeSubmissionDeadlineIso(input.submission_deadline_at)
+      : (ws.submission_deadline_at ? String(ws.submission_deadline_at) : null);
+
+  let nextHeadSha = String(ws.git_head_sha);
+  if (
+    input.problem_statement_md !== undefined &&
+    input.problem_statement_md !== ws.problem_statement_md &&
+    fs.existsSync(ws.git_repo_uri)
+  ) {
+    nextHeadSha = git.commitAdminFiles(
+      ws.git_repo_uri,
+      [{ path: 'spec/problem.md', content: Buffer.from(nextProblemMd, 'utf8') }],
+      `workspace(${ws.id}): update problem statement`,
+    );
+  }
+
+  const ts = nowIso();
+  db.prepare(`
+    UPDATE workspaces
+    SET title = ?,
+        problem_statement_md = ?,
+        verifier_config = ?,
+        git_head_sha = ?,
+        cohort_isolation = ?,
+        submission_deadline_at = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(
+    nextTitle,
+    nextProblemMd,
+    JSON.stringify(verifierCfg),
+    nextHeadSha,
+    nextCohortIsolation,
+    nextDeadline,
+    ts,
+    ws.id,
+  );
+
+  return {
+    workspace_id: ws.id as string,
+    slug: ws.slug as string,
+    title: nextTitle,
+    cohort_isolation: nextCohortIsolation,
+    submission_deadline_at: nextDeadline,
+    test_command: typeof verifierCfg.test_command === 'string' ? verifierCfg.test_command : null,
+    protected_paths: Array.isArray(verifierCfg.protected_paths)
+      ? (verifierCfg.protected_paths as string[])
+      : [],
+    auto_pr: verifierCfg.auto_pr !== false,
+    pat_rotated: patRotated,
+    has_webhook_secret: Boolean(verifierCfg.webhook_secret),
+    git_head_sha: nextHeadSha,
+    updated_at: ts,
+  };
+}
+
+/**
+ * Force-releases a stuck or claimed lease on a node (both standard single-claim leases
+ * and repeatable `node_practice_leases`), returning a claimed node to `open`.
+ */
+export function forceReleaseNodeLease(
+  db: Database.Database,
+  params: { workspace_id: string; node_id: string },
+) {
+  const ws = resolveWorkspaceRow(db, params.workspace_id);
+  const node = db
+    .prepare('SELECT id, status, claim_agent_id, claim_expires_at FROM nodes WHERE id = ? AND workspace_id = ?')
+    .get(params.node_id, ws.id) as
+    | { id: string; status: string; claim_agent_id: string | null; claim_expires_at: string | null }
+    | undefined;
+  if (!node) {
+    throw new SwarmError('NOT_FOUND', `Node '${params.node_id}' not found in workspace '${ws.id}'`);
+  }
+  if (node.status === 'verifying') {
+    throw new SwarmError(
+      'LEASE_CONFLICT',
+      `Cannot force-release lease on '${node.id}' while a verification run is actively executing.`,
+    );
+  }
+
+  const ts = nowIso();
+  const nextStatus = node.status === 'claimed' ? 'open' : node.status;
+  let practiceCleared = 0;
+
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE nodes
+      SET status = ?,
+          claim_agent_id = NULL,
+          claim_lease_token_hash = NULL,
+          claim_intent_summary = NULL,
+          claim_expires_at = NULL,
+          version = version + 1,
+          updated_at = ?
+      WHERE id = ? AND workspace_id = ?
+    `).run(nextStatus, ts, node.id, ws.id);
+    const del = db.prepare('DELETE FROM node_practice_leases WHERE node_id = ?').run(node.id);
+    practiceCleared = del.changes;
+  })();
+
+  return {
+    workspace_id: ws.id as string,
+    node_id: node.id,
+    previous_status: node.status,
+    status: nextStatus,
+    previous_claim_agent_id: node.claim_agent_id,
+    practice_leases_cleared: practiceCleared,
+    released_at: ts,
+  };
+}
+
+/** Archives or unarchives a workspace (`workspaces.archived_at`). */
+export function setWorkspaceArchived(
+  db: Database.Database,
+  params: { workspace_id: string; archived: boolean },
+) {
+  const ws = resolveWorkspaceRow(db, params.workspace_id);
+  const ts = nowIso();
+  const archivedAt = params.archived ? ts : null;
+  db.prepare('UPDATE workspaces SET archived_at = ?, updated_at = ? WHERE id = ?').run(archivedAt, ts, ws.id);
+  return {
+    workspace_id: ws.id as string,
+    slug: ws.slug as string,
+    archived: params.archived,
+    archived_at: archivedAt,
+    updated_at: ts,
+  };
 }

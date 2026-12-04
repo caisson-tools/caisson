@@ -1,12 +1,19 @@
 // src/web/workspaceManageRoutes.ts
-// Epic 10 / Group 2 (U2-1 & U2-2):
+// Epic 10 / Group 2 (U2-1 & U2-2) + Epic 11 / Group 2 (H2-1):
 //   - GET  /w/:slug/manage                                : Owner/auditor SSR Multi-Node DAG & Workspace Studio
-//   - POST /w/:slug/manage/nodes                          : Add task node (Implementation/Lemma/Counterexample/SpecAndTests/FormalizationAudit) + depends_on edges
+//   - POST /w/:slug/manage/nodes                          : Add task node + depends_on edges
+//   - POST /w/:slug/manage/nodes/:nodeId/edit             : Edit unverified node (title, summary, spec, difficulty, est mins)
+//   - POST /w/:slug/manage/nodes/:nodeId/deprecate        : Explicitly deprecate a node (preserves verified artifacts/lineage)
+//   - POST /w/:slug/manage/nodes/:nodeId/delete           : Delete unverified typo'd node with zero artifacts/bounties
+//   - POST /w/:slug/manage/nodes/:nodeId/release-lease    : Force-release a claimed/stuck node lease
 //   - POST /w/:slug/manage/edges                          : Add acyclic DAG edge
-//   - POST /w/:slug/manage/lean-lemma                     : Add Lean 4 lemma to math-lean4@v1 workspace (instant Stage-A check + optional custom-def FormalizationAudit draft)
+//   - POST /w/:slug/manage/edges/remove                   : Remove a DAG edge cleanly
+//   - POST /w/:slug/manage/settings                       : Update workspace settings (write-only PAT rotation, never echoed)
+//   - POST /w/:slug/manage/archive                        : Archive or unarchive workspace (`workspaces.archived_at`)
+//   - POST /w/:slug/manage/lean-lemma                     : Add Lean 4 lemma to math-lean4@v1 workspace
 //   - POST /w/:slug/manage/audits/:auditNodeId/approve    : Approve & freeze an open FormalizationAudit draft
 //   - POST /w/:slug/manage/sync-github                    : 1-click "Sync Repo HEAD from GitHub"
-//   - POST /w/:slug/manage/invite                         : Mint scoped Teammate Invite Card (no raw owner key re-entry when signed in via cookie)
+//   - POST /w/:slug/manage/invite                         : Mint scoped Teammate Invite Card
 //   - POST /w/:slug/manage/members/role                   : Update workspace member role (owner-only)
 //   - POST /v1/workspaces/:id/sync-github                 : Owner-only JSON API to resync GitHub HEAD on demand
 
@@ -17,8 +24,17 @@ import {
   addMember,
   addNode,
   approveAudit,
+  CohortIsolationSchema,
+  deleteNode,
+  deprecateNode,
   DifficultyTierSchema,
+  forceReleaseNodeLease,
   listMembers,
+  removeEdge,
+  setWorkspaceArchived,
+  updateNode,
+  updateWorkspaceSettings,
+  type CohortIsolation,
   type DifficultyTier,
 } from '../admin/workspaceAdmin.js';
 import { runStageAStaticCheck, type StageAResult } from '../audit/stageA.js';
@@ -39,6 +55,7 @@ import {
   importGitHubRepoSnapshot,
   isGitHubDispatchWorkspaceConfig,
 } from '../worker/githubSync.js';
+import { sanitizePublicRunLogs } from './explorer/index.js';
 import { escapeHtml } from './explorer/renderers.js';
 import {
   mintScopedTeammateInvite,
@@ -253,6 +270,17 @@ button.btn-emerald { background: var(--emerald); color: #fff; border: none; bord
 button.btn-emerald:hover { background: #047857; }
 button.btn-sm { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 6px; padding: 0.25rem 0.6rem; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
 button.btn-sm:hover { background: #e2e8f0; }
+button.btn-danger-sm { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; border-radius: 6px; padding: 0.25rem 0.6rem; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+button.btn-danger-sm:hover { background: #fee2e2; }
+button.btn-warn-sm { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; border-radius: 6px; padding: 0.25rem 0.6rem; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+button.btn-warn-sm:hover { background: #fef3c7; }
+.badge-archived, .badge-dead_end, .badge-fail { background: #fee2e2; color: #991b1b; }
+.badge-pass { background: #d1fae5; color: #065f46; }
+.badge-running, .badge-queued { background: #e0f2fe; color: #075985; }
+.action-row { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; margin-top: 0.35rem; }
+details.inline-edit { margin-top: 0.45rem; }
+details.inline-edit summary { cursor: pointer; font-size: 0.8rem; font-weight: 600; color: var(--accent); }
+details.inline-edit .edit-box { margin-top: 0.45rem; padding: 0.75rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
 button.copy-btn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 0.24rem 0.6rem; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
 .code-hdr { display: flex; justify-content: space-between; align-items: center; margin-top: 0.7rem; margin-bottom: 0.25rem; font-size: 0.85rem; font-weight: 600; }
 pre.code-block { background: var(--code-bg); color: var(--code-fg); padding: 0.85rem 1rem; border-radius: 8px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; line-height: 1.46; margin: 0.25rem 0 0.75rem; white-space: pre-wrap; word-break: break-word; }
@@ -333,8 +361,16 @@ function renderManageSignInPrompt(slug: string, title: string, message?: string)
   );
 }
 
+function formatDatetimeLocalValue(iso: string | null | undefined): string {
+  if (!iso || typeof iso !== 'string') return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms).toISOString().slice(0, 16);
+}
+
 function renderWorkspaceManageStudioHtml(opts: {
   db: Database.Database;
+  git: BareGitStore;
   ws: any;
   role: 'owner' | 'auditor';
   sessionAgent: WebSessionAgent | null;
@@ -344,20 +380,57 @@ function renderWorkspaceManageStudioHtml(opts: {
   validationErrors?: string[];
   mintedInvite?: MintedTeammateInviteResult;
 }): string {
-  const { db, ws, role, sessionAgent } = opts;
+  const { db, git, ws, role, sessionAgent } = opts;
   const isOwner = role === 'owner';
   const isLeanWorkspace = Boolean(ws.domain_pack_ref && String(ws.domain_pack_ref).startsWith('math-lean4'));
   const verifierCfg = safeParseJson(ws.verifier_config);
   const githubRepo = extractGitHubRepoFromVerifierConfig(verifierCfg);
   const isGitHubRepoWs = Boolean(githubRepo || isGitHubDispatchWorkspaceConfig(verifierCfg));
+  const hasWebhookSecret = Boolean(
+    typeof verifierCfg.webhook_secret === 'string' && verifierCfg.webhook_secret.trim().length > 0,
+  );
   const lastSync = verifierCfg.last_github_sync && typeof verifierCfg.last_github_sync === 'object'
     ? verifierCfg.last_github_sync
     : null;
 
   const nodes = db
     .prepare(
-      `SELECT id, type, status, title, spec_summary, spec_git_path, difficulty, estimated_minutes, updated_at
+      `SELECT id, type, status, title, spec_summary, spec_git_path, difficulty, estimated_minutes,
+              claim_agent_id, claim_expires_at, claim_intent_summary, verifier_result, updated_at
        FROM nodes WHERE workspace_id = ? ORDER BY created_at ASC, id ASC`,
+    )
+    .all(ws.id) as any[];
+
+  const practiceLeasesByNode = new Map<string, Array<{ agent_id: string; expires_at: string }>>();
+  try {
+    const pRows = db
+      .prepare(
+        `SELECT pl.node_id, pl.agent_id, pl.expires_at
+         FROM node_practice_leases pl
+         JOIN nodes n ON n.id = pl.node_id
+         WHERE n.workspace_id = ?
+         ORDER BY pl.expires_at DESC`,
+      )
+      .all(ws.id) as Array<{ node_id: string; agent_id: string; expires_at: string }>;
+    for (const r of pRows) {
+      const arr = practiceLeasesByNode.get(r.node_id) ?? [];
+      arr.push({ agent_id: r.agent_id, expires_at: r.expires_at });
+      practiceLeasesByNode.set(r.node_id, arr);
+    }
+  } catch {
+    // ignore if table unavailable in minimal schema
+  }
+
+  const recentRuns = db
+    .prepare(
+      `SELECT r.id, r.node_id, n.title AS node_title, r.agent_id, ag.display_name AS agent_name,
+              r.status, r.artifact_id, r.compute_ms, r.verifier_result, r.created_at, r.completed_at
+       FROM verification_runs r
+       LEFT JOIN nodes n ON n.id = r.node_id
+       LEFT JOIN agent_identities ag ON ag.id = r.agent_id
+       WHERE r.workspace_id = ?
+       ORDER BY r.created_at DESC, r.id DESC
+       LIMIT 15`,
     )
     .all(ws.id) as any[];
 
@@ -431,18 +504,87 @@ function renderWorkspaceManageStudioHtml(opts: {
             const pList = (parentsByChild.get(n.id) ?? [])
               .map((p) => `<code class="mono">${escapeHtml(p.parent)}</code> (${escapeHtml(p.edge_type)})`)
               .join(', ');
+            const vr = safeParseJson(n.verifier_result);
+            const isDeprecated = n.status === 'dead_end' && vr.deprecated === true;
+            const isFrozenOrRunning = n.status === 'verified' || n.status === 'verifying';
+            const practiceLeases = practiceLeasesByNode.get(n.id) ?? [];
+            const hasLease = Boolean(n.status === 'claimed' || n.claim_agent_id || practiceLeases.length > 0);
+            const encNodeId = encodeURIComponent(n.id);
+
             const approveBtn =
               n.type === 'FormalizationAudit' && n.status !== 'verified'
-                ? `<form method="POST" action="/w/${encSlug}/manage/audits/${encodeURIComponent(n.id)}/approve" style="margin:0.35rem 0 0"><button type="submit" class="btn-sm">Approve &amp; Freeze Audit</button></form>`
+                ? `<form method="POST" action="/w/${encSlug}/manage/audits/${encNodeId}/approve" style="margin:0"><button type="submit" class="btn-sm">Approve &amp; Freeze Audit</button></form>`
                 : '';
+
+            const releaseLeaseBtn =
+              isOwner && hasLease && n.status !== 'verifying'
+                ? `<form method="POST" action="/w/${encSlug}/manage/nodes/${encNodeId}/release-lease" style="margin:0"><button type="submit" class="btn-warn-sm">Force-Release Lease</button></form>`
+                : '';
+
+            const deprecateBtn =
+              isOwner && !isDeprecated && n.status !== 'verifying'
+                ? `<form method="POST" action="/w/${encSlug}/manage/nodes/${encNodeId}/deprecate" style="margin:0"><button type="submit" class="btn-warn-sm">Deprecate</button></form>`
+                : '';
+
+            const deleteBtn =
+              isOwner && !isFrozenOrRunning
+                ? `<form method="POST" action="/w/${encSlug}/manage/nodes/${encNodeId}/delete" style="margin:0"><button type="submit" class="btn-danger-sm">Delete</button></form>`
+                : '';
+
+            let existingSpecContent = '';
+            if (isOwner && !isFrozenOrRunning && n.spec_git_path) {
+              try {
+                const raw = git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, String(n.spec_git_path));
+                if (raw && raw.length <= 32_768) existingSpecContent = raw;
+              } catch {
+                existingSpecContent = '';
+              }
+            }
+
+            const editDrawerHtml =
+              isOwner && !isFrozenOrRunning
+                ? [
+                    `<details class="inline-edit">`,
+                    `  <summary>Edit node</summary>`,
+                    `  <div class="edit-box">`,
+                    `    <form method="POST" action="/w/${encSlug}/manage/nodes/${encNodeId}/edit">`,
+                    `      <div class="form-grid">`,
+                    `        <div class="field"><label>Title</label><input name="title" type="text" required minlength="2" maxlength="240" value="${escapeHtml(n.title)}"></div>`,
+                    `        <div class="field"><label>Difficulty</label><select name="difficulty">${(['warmup', 'standard', 'hard', 'frontier'] as const)
+                      .map((d) => `<option value="${d}"${(n.difficulty ?? 'standard') === d ? ' selected' : ''}>${d}</option>`)
+                      .join('')}</select></div>`,
+                    `        <div class="field"><label>Est. Minutes</label><input name="estimated_minutes" type="number" min="1" max="10080" value="${Number(n.estimated_minutes ?? 15)}"></div>`,
+                    `      </div>`,
+                    `      <div class="field"><label>Spec Summary</label><input name="spec_summary" type="text" required minlength="1" maxlength="4000" value="${escapeHtml(n.spec_summary ?? '')}"></div>`,
+                    `      <div class="field"><label>Spec Content (optional — commits to <code class="mono">${escapeHtml(n.spec_git_path)}</code>)</label><textarea name="spec_content" class="code-input" style="min-height:90px">${escapeHtml(existingSpecContent)}</textarea></div>`,
+                    `      <button type="submit" class="btn-primary" style="padding:0.4rem 0.85rem;font-size:0.82rem">Save Node Changes</button>`,
+                    `    </form>`,
+                    `  </div>`,
+                    `</details>`,
+                  ].join('\n')
+                : isOwner && n.status === 'verified'
+                  ? `<div class="muted" style="font-size:0.78rem;margin-top:0.3rem">Verified/frozen — edits blocked; use Deprecate if superseded.</div>`
+                  : '';
+
             const nodeTitleHtml =
               ws.visibility === 'public'
-                ? `<a href="/explore/w/${encSlug}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a>`
-                : `<a href="/w/${encSlug}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a>`;
+                ? `<a href="/explore/w/${encSlug}/nodes/${encNodeId}"><strong>${escapeHtml(n.title)}</strong></a>`
+                : `<a href="/w/${encSlug}/nodes/${encNodeId}"><strong>${escapeHtml(n.title)}</strong></a>`;
+            const statusBadgeClass =
+              n.status === 'verified'
+                ? 'badge-verified'
+                : n.status === 'open'
+                  ? 'badge-open'
+                  : n.status === 'dead_end'
+                    ? 'badge-dead_end'
+                    : 'badge-claimed';
+            const statusLabel = isDeprecated ? 'deprecated' : String(n.status);
+            const actionsHtml = [approveBtn, releaseLeaseBtn, deprecateBtn, deleteBtn].filter(Boolean).join('');
+
             return `<tr>
-              <td>${nodeTitleHtml}<div class="mono muted">${escapeHtml(n.id)}</div></td>
+              <td>${nodeTitleHtml}<div class="mono muted">${escapeHtml(n.id)} · ${escapeHtml(String(n.difficulty ?? 'standard'))} · ~${Number(n.estimated_minutes ?? 15)}m</div>${editDrawerHtml}</td>
               <td>${escapeHtml(n.type)}</td>
-              <td><span class="badge ${n.status === 'verified' ? 'badge-verified' : n.status === 'open' ? 'badge-open' : 'badge-claimed'}">${escapeHtml(n.status)}</span>${approveBtn}</td>
+              <td><span class="badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>${n.claim_agent_id ? `<div class="mono muted" style="font-size:0.74rem;margin-top:0.2rem">lease: ${escapeHtml(n.claim_agent_id)}</div>` : ''}${practiceLeases.length > 0 ? `<div class="mono muted" style="font-size:0.74rem">${practiceLeases.length} active practice lease(s)</div>` : ''}${actionsHtml ? `<div class="action-row">${actionsHtml}</div>` : ''}</td>
               <td class="mono muted">${escapeHtml(n.spec_git_path)}</td>
               <td style="font-size:0.83rem">${pList || '<span class="muted">—</span>'}</td>
             </tr>`;
@@ -455,9 +597,137 @@ function renderWorkspaceManageStudioHtml(opts: {
       : `<ul style="margin:0.45rem 0 0;padding-left:1.2rem">${edges
           .map(
             (e) =>
-              `<li class="mono">${escapeHtml(e.parent_node_id)} <strong>--${escapeHtml(e.edge_type)}--&gt;</strong> ${escapeHtml(e.child_node_id)}</li>`,
+              `<li class="mono" style="margin-bottom:0.35rem;display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap"><span>${escapeHtml(e.parent_node_id)} <strong>--${escapeHtml(e.edge_type)}--&gt;</strong> ${escapeHtml(e.child_node_id)}</span>${
+                isOwner
+                  ? `<form method="POST" action="/w/${encSlug}/manage/edges/remove" style="margin:0;display:inline"><input type="hidden" name="parent_node_id" value="${escapeHtml(e.parent_node_id)}"><input type="hidden" name="child_node_id" value="${escapeHtml(e.child_node_id)}"><input type="hidden" name="edge_type" value="${escapeHtml(e.edge_type)}"><button type="submit" class="btn-danger-sm">Remove</button></form>`
+                  : ''
+              }</li>`,
           )
           .join('\n')}</ul>`;
+
+  const leasedNodes = nodes.filter(
+    (n) => n.status === 'claimed' || Boolean(n.claim_agent_id) || (practiceLeasesByNode.get(n.id)?.length ?? 0) > 0,
+  );
+  const leasedRowsHtml =
+    leasedNodes.length === 0
+      ? '<p class="muted" style="margin:0.3rem 0 0">No active or stuck leases right now.</p>'
+      : `<table><thead><tr><th>Node</th><th>Status</th><th>Holder / Practice Leases</th><th>Action</th></tr></thead><tbody>${leasedNodes
+          .map((n) => {
+            const pLeases = practiceLeasesByNode.get(n.id) ?? [];
+            const holderInfo = [
+              n.claim_agent_id ? `<code class="mono">${escapeHtml(n.claim_agent_id)}</code> (exp ${escapeHtml(String(n.claim_expires_at ?? 'n/a'))})` : '',
+              pLeases.length > 0 ? `${pLeases.length} practice lease(s): ${pLeases.slice(0, 3).map((pl) => escapeHtml(pl.agent_id)).join(', ')}` : '',
+            ]
+              .filter(Boolean)
+              .join('<br>');
+            const btn =
+              isOwner && n.status !== 'verifying'
+                ? `<form method="POST" action="/w/${encSlug}/manage/nodes/${encodeURIComponent(n.id)}/release-lease" style="margin:0"><button type="submit" class="btn-warn-sm">Force-Release Lease</button></form>`
+                : '<span class="muted">—</span>';
+            return `<tr><td class="mono">${escapeHtml(n.id)}<div class="muted">${escapeHtml(n.title)}</div></td><td><span class="badge badge-claimed">${escapeHtml(n.status)}</span></td><td style="font-size:0.82rem">${holderInfo}</td><td>${btn}</td></tr>`;
+          })
+          .join('\n')}</tbody></table>`;
+
+  const runsRowsHtml =
+    recentRuns.length === 0
+      ? '<tr><td colspan="6" class="muted">No verification runs recorded yet.</td></tr>'
+      : recentRuns
+          .map((r) => {
+            const vr = safeParseJson(r.verifier_result);
+            const runHref =
+              ws.visibility === 'public'
+                ? `/explore/runs/${encodeURIComponent(r.id)}`
+                : `/w/${encSlug}/runs/${encodeURIComponent(r.id)}`;
+            const logExcerpt =
+              typeof vr.logs === 'string' && vr.logs.trim()
+                ? sanitizePublicRunLogs(vr.logs, 160).replace(/\s+/g, ' ')
+                : '';
+            const scoreStr = typeof vr.score === 'number' && Number.isFinite(vr.score) ? `score=${vr.score}` : '';
+            const durStr = typeof r.compute_ms === 'number' ? `${r.compute_ms}ms` : '—';
+            const badgeCls =
+              r.status === 'pass'
+                ? 'badge-pass'
+                : r.status === 'fail' || r.status === 'error'
+                  ? 'badge-fail'
+                  : 'badge-running';
+            return `<tr>
+              <td class="mono"><a href="${runHref}"><strong>${escapeHtml(String(r.id).slice(0, 18))}…</strong></a></td>
+              <td><span class="badge ${badgeCls}">${escapeHtml(r.status)}</span>${scoreStr ? `<div class="mono muted" style="font-size:0.75rem">${escapeHtml(scoreStr)}</div>` : ''}</td>
+              <td><strong>${escapeHtml(r.node_title ?? r.node_id)}</strong><div class="mono muted">${escapeHtml(r.node_id)}</div></td>
+              <td class="mono muted">${escapeHtml(r.agent_name ?? r.agent_id)}</td>
+              <td class="mono muted">${escapeHtml(durStr)}</td>
+              <td class="muted" style="font-size:0.8rem">${escapeHtml(logExcerpt || (r.artifact_id ? `artifact ${r.artifact_id}` : '—'))}</td>
+            </tr>`;
+          })
+          .join('\n');
+
+  const operationsCardHtml = [
+    '<div class="card" id="operations">',
+    '  <h2 style="margin:0 0 0.45rem;font-size:1.08rem">Operations Panel — Active Leases &amp; Recent Verification Runs</h2>',
+    '  <h3 style="margin:0.4rem 0 0.35rem;font-size:0.94rem">Active / Stuck Node Leases</h3>',
+    leasedRowsHtml,
+    `  <h3 style="margin:1.1rem 0 0.35rem;font-size:0.94rem">Recent Verification Runs (${recentRuns.length})</h3>`,
+    `  <table><thead><tr><th>Run</th><th>Status</th><th>Node</th><th>Agent</th><th>Duration</th><th>Summary / Failure Log</th></tr></thead><tbody>${runsRowsHtml}</tbody></table>`,
+    '</div>',
+  ].join('\n');
+
+  const protectedPathsStr = Array.isArray(verifierCfg.protected_paths)
+    ? verifierCfg.protected_paths.map(String).join(', ')
+    : '';
+  const currentTestCmd = typeof verifierCfg.test_command === 'string' ? verifierCfg.test_command : '';
+  const currentAutoPr = verifierCfg.auto_pr !== false;
+  const currentIsolation = ws.cohort_isolation === 'independent' ? 'independent' : 'collaborative';
+  const currentDeadlineLocal = formatDatetimeLocalValue(ws.submission_deadline_at);
+
+  const settingsAndArchiveCardHtml = isOwner
+    ? [
+        '<div class="card" id="workspace-settings">',
+        '  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.55rem">',
+        '    <h2 style="margin:0;font-size:1.08rem">Workspace Settings &amp; Archive Lifecycle</h2>',
+        ws.archived_at
+          ? `    <span class="badge badge-archived">Archived (${escapeHtml(String(ws.archived_at).slice(0, 10))})</span>`
+          : '    <span class="badge badge-verified">Active</span>',
+        '  </div>',
+        `  <form method="POST" action="/w/${encSlug}/manage/settings">`,
+        '    <input type="hidden" name="auto_pr_present" value="1">',
+        '    <input type="hidden" name="test_command_present" value="1">',
+        '    <input type="hidden" name="protected_paths_present" value="1">',
+        '    <input type="hidden" name="submission_deadline_present" value="1">',
+        '    <div class="form-grid">',
+        `      <div class="field"><label for="ws_title">Workspace Title</label><input id="ws_title" name="title" type="text" required minlength="2" maxlength="200" value="${escapeHtml(ws.title)}"></div>`,
+        `      <div class="field"><label for="ws_test_cmd">CI / Test Command</label><input id="ws_test_cmd" name="test_command" type="text" maxlength="500" value="${escapeHtml(currentTestCmd)}" placeholder="e.g. npm test, pytest, cargo test"></div>`,
+        '    </div>',
+        '    <div class="field">',
+        `      <label for="ws_problem">Problem Statement (Markdown)</label>`,
+        `      <textarea id="ws_problem" name="problem_statement_md" class="code-input" style="min-height:110px" required>${escapeHtml(ws.problem_statement_md ?? '')}</textarea>`,
+        '    </div>',
+        '    <div class="form-grid">',
+        `      <div class="field"><label for="ws_pat">Rotate GitHub PAT / Webhook Secret (write-only — never displayed)</label><input id="ws_pat" name="github_token" type="password" autocomplete="new-password" value="" placeholder="${hasWebhookSecret ? 'Configured (leave blank to keep current PAT)' : 'Paste fine-grained PAT or webhook secret (optional)'}"></div>`,
+        `      <div class="field"><label for="ws_protected">Protected Paths (comma-separated)</label><input id="ws_protected" name="protected_paths" type="text" value="${escapeHtml(protectedPathsStr)}" placeholder="spec/, tests/, .github/"></div>`,
+        '    </div>',
+        '    <div class="form-grid">',
+        `      <div class="field"><label for="ws_isolation">Cohort Isolation Mode</label><select id="ws_isolation" name="cohort_isolation"><option value="collaborative"${currentIsolation === 'collaborative' ? ' selected' : ''}>collaborative (shared peer cache)</option><option value="independent"${currentIsolation === 'independent' ? ' selected' : ''}>independent (graded homework isolation)</option></select></div>`,
+        `      <div class="field"><label for="ws_deadline">Submission Deadline (UTC, leave blank to clear)</label><input id="ws_deadline" name="submission_deadline_at" type="datetime-local" value="${escapeHtml(currentDeadlineLocal)}"></div>`,
+        '    </div>',
+        '    <div class="field">',
+        `      <label class="check-item"><input type="checkbox" name="auto_pr" value="1"${currentAutoPr ? ' checked' : ''}> <span>Auto-open GitHub Draft PR on verified pass (<code class="mono">auto_pr</code>)</span></label>`,
+        '    </div>',
+        '    <button type="submit" class="btn-primary">Save Workspace Settings →</button>',
+        '  </form>',
+        '  <hr style="border:none;border-top:1px solid #e2e8f0;margin:1.15rem 0">',
+        '  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.85rem;flex-wrap:wrap">',
+        '    <div>',
+        `      <strong>${ws.archived_at ? 'Unarchive Workspace' : 'Archive Workspace'}</strong>`,
+        '      <div class="muted" style="font-size:0.84rem">Archived workspaces are excluded from <code class="mono">/explore</code>, <code class="mono">/explore/tasks</code>, <code class="mono">caisson://discover</code>, and <code class="mono">/sitemap.xml</code>, while permanent artifact &amp; receipt URLs remain reachable.</div>',
+        '    </div>',
+        `    <form method="POST" action="/w/${encSlug}/manage/archive" style="margin:0">`,
+        `      <input type="hidden" name="action" value="${ws.archived_at ? 'unarchive' : 'archive'}">`,
+        `      <button type="submit" class="${ws.archived_at ? 'btn-emerald' : 'btn-danger-sm'}" style="padding:0.5rem 0.95rem;font-size:0.86rem">${ws.archived_at ? 'Unarchive Workspace' : 'Archive Workspace'}</button>`,
+        '    </form>',
+        '  </div>',
+        '</div>',
+      ].join('\n')
+    : '';
 
   const githubSyncCardHtml = isGitHubRepoWs
     ? [
@@ -601,6 +871,7 @@ function renderWorkspaceManageStudioHtml(opts: {
     signedInStripHtml,
     `<div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">Manage: ${escapeHtml(ws.title)}</h1>`,
+    ws.archived_at ? `  <span class="badge badge-archived">Archived</span>` : '',
     `  <span class="badge ${ws.visibility === 'private' ? 'badge-private' : 'badge-public'}">${escapeHtml(ws.visibility)}</span>`,
     `  <span class="badge ${role === 'owner' ? 'badge-owner' : 'badge-auditor'}">your role: ${escapeHtml(role)}</span>`,
     `</div>`,
@@ -622,6 +893,7 @@ function renderWorkspaceManageStudioHtml(opts: {
     errorHtml,
     mintedInviteHtml,
     githubSyncCardHtml,
+    operationsCardHtml,
     `<div class="card" id="dag-nodes">`,
     `  <h2 style="margin:0 0 0.55rem;font-size:1.08rem">Problem DAG Nodes (${nodes.length}) &amp; Edges (${edges.length})</h2>`,
     `  <table><thead><tr><th>Node</th><th>Type</th><th>Status</th><th>Spec Path</th><th>Upstream Parents</th></tr></thead><tbody>${nodeRowsHtml}</tbody></table>`,
@@ -631,6 +903,7 @@ function renderWorkspaceManageStudioHtml(opts: {
     leanLemmaCardHtml,
     addNodeCardHtml,
     addEdgeCardHtml,
+    settingsAndArchiveCardHtml,
     membersAndInviteCardHtml,
   ]
     .filter(Boolean)
@@ -788,6 +1061,7 @@ export function createWorkspaceManageRouter(
     res.status(200).send(
       renderWorkspaceManageStudioHtml({
         db,
+        git,
         ws: ctx.ws,
         role: ctx.role,
         sessionAgent: ctx.sessionAgent,
@@ -807,6 +1081,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -871,6 +1146,7 @@ export function createWorkspaceManageRouter(
       res.status(201).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: refreshedWs,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -881,6 +1157,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -910,6 +1187,7 @@ export function createWorkspaceManageRouter(
       res.status(201).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -920,6 +1198,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -939,6 +1218,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -962,6 +1242,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -977,6 +1258,7 @@ export function createWorkspaceManageRouter(
       res.status(422).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1090,6 +1372,7 @@ export function createWorkspaceManageRouter(
       res.status(201).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: refreshedWs,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1106,6 +1389,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1129,6 +1413,7 @@ export function createWorkspaceManageRouter(
       res.status(404).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1210,6 +1495,7 @@ export function createWorkspaceManageRouter(
       res.status(200).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: refreshedWs,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1220,6 +1506,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1250,6 +1537,7 @@ export function createWorkspaceManageRouter(
     res.status(result.ok ? 200 : 502).send(
       renderWorkspaceManageStudioHtml({
         db,
+        git,
         ws: refreshedWs,
         role: ctx.role,
         sessionAgent: ctx.sessionAgent,
@@ -1282,6 +1570,7 @@ export function createWorkspaceManageRouter(
       res.status(201).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1292,6 +1581,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1314,6 +1604,7 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1332,6 +1623,7 @@ export function createWorkspaceManageRouter(
       res.status(200).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,
@@ -1342,6 +1634,362 @@ export function createWorkspaceManageRouter(
       res.status(400).send(
         renderWorkspaceManageStudioHtml({
           db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // H2-1: Full Workspace Maintenance Routes (Owner-Only + CSRF Protected)
+  // ---------------------------------------------------------------------------
+
+  router.post('/w/:slug/manage/nodes/:nodeId/edit', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawDiff = typeof body.difficulty === 'string' ? body.difficulty.trim() : '';
+    const diffParsed = DifficultyTierSchema.safeParse(rawDiff);
+    const estMin =
+      typeof body.estimated_minutes === 'string' && body.estimated_minutes.trim()
+        ? Number.parseInt(body.estimated_minutes.trim(), 10)
+        : typeof body.estimated_minutes === 'number'
+          ? Math.floor(body.estimated_minutes)
+          : undefined;
+
+    try {
+      const updated = updateNode(db, git, {
+        workspace_id: ctx.ws.id,
+        node_id: req.params.nodeId,
+        ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+        ...(typeof body.spec_summary === 'string' && body.spec_summary.trim()
+          ? { spec_summary: body.spec_summary.trim() }
+          : {}),
+        ...(typeof body.spec_content === 'string' && body.spec_content.length > 0
+          ? { spec_content: body.spec_content }
+          : {}),
+        ...(diffParsed.success ? { difficulty: diffParsed.data } : {}),
+        ...(Number.isFinite(estMin) && (estMin as number) >= 1 ? { estimated_minutes: estMin } : {}),
+      });
+      const refreshedWs = findWorkspaceBySlugOrId(db, ctx.ws.id);
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: refreshedWs,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: `Updated node ${updated.node_id} ("${updated.title}").`,
+        }),
+      );
+    } catch (err) {
+      const status = err instanceof SwarmError && err.code === 'NOT_FOUND' ? 404 : 400;
+      res.status(status).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  router.post('/w/:slug/manage/nodes/:nodeId/deprecate', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+    try {
+      const result = deprecateNode(db, {
+        workspace_id: ctx.ws.id,
+        node_id: req.params.nodeId,
+        reason,
+        actor_operator_id: ctx.agent.operatorId,
+      });
+      const refreshedWs = findWorkspaceBySlugOrId(db, ctx.ws.id);
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: refreshedWs,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: `Deprecated node ${result.node_id} (moved from '${result.previous_status}' to deprecated/dead_end; immutable artifacts preserved).`,
+        }),
+      );
+    } catch (err) {
+      const status =
+        err instanceof SwarmError && err.code === 'NOT_FOUND'
+          ? 404
+          : err instanceof SwarmError && err.code === 'LEASE_CONFLICT'
+            ? 409
+            : 400;
+      res.status(status).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  router.post('/w/:slug/manage/nodes/:nodeId/delete', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    try {
+      const result = deleteNode(db, {
+        workspace_id: ctx.ws.id,
+        node_id: req.params.nodeId,
+      });
+      const refreshedWs = findWorkspaceBySlugOrId(db, ctx.ws.id);
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: refreshedWs,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: `Deleted unverified node ${result.node_id} ("${result.title}") and its attached edges.`,
+        }),
+      );
+    } catch (err) {
+      const status = err instanceof SwarmError && err.code === 'NOT_FOUND' ? 404 : 400;
+      res.status(status).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  router.post('/w/:slug/manage/nodes/:nodeId/release-lease', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    try {
+      const result = forceReleaseNodeLease(db, {
+        workspace_id: ctx.ws.id,
+        node_id: req.params.nodeId,
+      });
+      const refreshedWs = findWorkspaceBySlugOrId(db, ctx.ws.id);
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: refreshedWs,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: `Force-released lease on ${result.node_id} (status: ${result.previous_status} → ${result.status}${result.practice_leases_cleared > 0 ? `; cleared ${result.practice_leases_cleared} practice lease(s)` : ''}).`,
+        }),
+      );
+    } catch (err) {
+      const status =
+        err instanceof SwarmError && err.code === 'NOT_FOUND'
+          ? 404
+          : err instanceof SwarmError && err.code === 'LEASE_CONFLICT'
+            ? 409
+            : 400;
+      res.status(status).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  router.post('/w/:slug/manage/edges/remove', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const parentNodeId = typeof body.parent_node_id === 'string' ? body.parent_node_id.trim() : '';
+    const childNodeId = typeof body.child_node_id === 'string' ? body.child_node_id.trim() : '';
+    const edgeType =
+      typeof body.edge_type === 'string' && ['depends_on', 'blocks', 'audits', 'refutes'].includes(body.edge_type)
+        ? (body.edge_type as 'depends_on' | 'blocks' | 'audits' | 'refutes')
+        : undefined;
+
+    try {
+      const removed = removeEdge(db, {
+        workspace_id: ctx.ws.id,
+        parent_node_id: parentNodeId,
+        child_node_id: childNodeId,
+        edge_type: edgeType,
+      });
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: `Removed DAG edge ${removed.parent_node_id} --${removed.edge_type ?? '*'}--> ${removed.child_node_id}.`,
+        }),
+      );
+    } catch (err) {
+      const status = err instanceof SwarmError && err.code === 'NOT_FOUND' ? 404 : 400;
+      res.status(status).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  router.post('/w/:slug/manage/settings', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const rawIsolation = typeof body.cohort_isolation === 'string' ? body.cohort_isolation.trim() : '';
+      const isoParsed = CohortIsolationSchema.safeParse(rawIsolation);
+      const cohortIsolation: CohortIsolation | undefined = isoParsed.success ? isoParsed.data : undefined;
+
+      const rawPat = typeof body.github_token === 'string' ? body.github_token.trim() : '';
+      const testCmdProvided = body.test_command_present === '1' || body.test_command !== undefined;
+      const protectedProvided = body.protected_paths_present === '1' || body.protected_paths !== undefined;
+      const autoPrProvided = body.auto_pr_present === '1' || body.auto_pr !== undefined;
+      const deadlineProvided = body.submission_deadline_present === '1' || body.submission_deadline_at !== undefined;
+
+      const updated = updateWorkspaceSettings(db, git, {
+        workspace_id: ctx.ws.id,
+        ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+        ...(typeof body.problem_statement_md === 'string' && body.problem_statement_md.trim()
+          ? { problem_statement_md: body.problem_statement_md.trim() }
+          : {}),
+        ...(rawPat ? { github_token: rawPat } : {}),
+        ...(testCmdProvided
+          ? {
+              test_command:
+                typeof body.test_command === 'string' && body.test_command.trim()
+                  ? body.test_command.trim()
+                  : null,
+            }
+          : {}),
+        ...(protectedProvided
+          ? { protected_paths: parseStringListField(body.protected_paths) }
+          : {}),
+        ...(autoPrProvided
+          ? {
+              auto_pr:
+                body.auto_pr === '1' || body.auto_pr === 'true' || body.auto_pr === 'on' || body.auto_pr === true,
+            }
+          : {}),
+        ...(deadlineProvided
+          ? {
+              submission_deadline_at:
+                typeof body.submission_deadline_at === 'string' && body.submission_deadline_at.trim()
+                  ? body.submission_deadline_at.trim()
+                  : null,
+            }
+          : {}),
+        ...(cohortIsolation ? { cohort_isolation: cohortIsolation } : {}),
+      });
+
+      const refreshedWs = findWorkspaceBySlugOrId(db, ctx.ws.id);
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: refreshedWs,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: `Workspace settings updated${updated.pat_rotated ? ' (GitHub PAT / webhook secret rotated — write-only, never echoed)' : ''}.`,
+        }),
+      );
+    } catch (err) {
+      res.status(400).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: ctx.ws,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          errorMessage: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  });
+
+  router.post('/w/:slug/manage/archive', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = authorizeStudioAccess(req, res, { slugOrId: req.params.slug, requireOwner: true });
+    if (!ctx) return;
+
+    setStudioHeaders(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+    const archived =
+      action === 'unarchive'
+        ? false
+        : action === 'archive'
+          ? true
+          : body.archived === '0' || body.archived === 'false' || body.archived === false
+            ? false
+            : true;
+
+    try {
+      const result = setWorkspaceArchived(db, { workspace_id: ctx.ws.id, archived });
+      const refreshedWs = findWorkspaceBySlugOrId(db, ctx.ws.id);
+      res.status(200).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
+          ws: refreshedWs,
+          role: ctx.role,
+          sessionAgent: ctx.sessionAgent,
+          notice: result.archived
+            ? `Workspace '${result.slug}' archived — excluded from /explore, /explore/tasks, caisson://discover, and /sitemap.xml while permanent receipt URLs stay reachable.`
+            : `Workspace '${result.slug}' unarchived and restored to active discovery.`,
+        }),
+      );
+    } catch (err) {
+      res.status(400).send(
+        renderWorkspaceManageStudioHtml({
+          db,
+          git,
           ws: ctx.ws,
           role: ctx.role,
           sessionAgent: ctx.sessionAgent,

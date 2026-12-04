@@ -27,6 +27,7 @@ import {
   type WebSessionAgent,
 } from '../auth/webSession.js';
 import { nowIso, sha256Hex } from '../db/sqlite.js';
+import { centsToUsd, getActiveBountyForNode, getUsdOperatorAccount } from '../economy/index.js';
 import {
   buildClientConfigSnippets,
   formatWorkspaceInviteCard,
@@ -282,7 +283,7 @@ function listPublicWorkspaces(db: Database.Database): PublicWorkspaceRow[] {
     .prepare(`
       SELECT id, slug, title, merge_target, domain_pack_ref, environment_version, verifier_config
       FROM workspaces
-      WHERE visibility = 'public'
+      WHERE visibility = 'public' AND archived_at IS NULL
       ORDER BY CASE WHEN id = 'ws_quickstart' THEN 0 ELSE 1 END, updated_at DESC, id ASC
     `)
     .all() as PublicWorkspaceRow[];
@@ -1112,6 +1113,31 @@ export function renderStartPageHtml(
       : '';
   const signedInStripHtml = opts.sessionAgent ? renderSignedInStripHtml(opts.sessionAgent) : '';
 
+  let stakePreflightBannerHtml = '';
+  if (selectedNodeRow) {
+    try {
+      const activeBounty = getActiveBountyForNode(db, selectedNodeRow.id);
+      if (activeBounty && activeBounty.anti_slop_stake_cents > 0) {
+        const viewerOperatorId = opts.minted?.operator_id ?? opts.sessionAgent?.operatorId ?? null;
+        const stakeStr = `$${activeBounty.anti_slop_stake_usd.toFixed(2)} USD`;
+        const rewardStr = `$${activeBounty.reward_usd.toFixed(2)} USD`;
+        const bountyHref = `/bounties/${encodeURIComponent(activeBounty.id)}`;
+        if (viewerOperatorId) {
+          const usdAcct = getUsdOperatorAccount(db, viewerOperatorId);
+          const hasEnough = usdAcct.balance_cents >= activeBounty.anti_slop_stake_cents;
+          const shortfallStr = `$${centsToUsd(Math.max(0, activeBounty.anti_slop_stake_cents - usdAcct.balance_cents)).toFixed(2)} USD`;
+          stakePreflightBannerHtml = hasEnough
+            ? `<div class="alert alert-ok" id="anti-slop-stake-preflight" data-stake-status="ready"><strong>Anti-Slop Stake Preflight Ready (<a href="${bountyHref}">${escapeHtml(rewardStr)} Bounty</a>):</strong> Node <code class="mono">${escapeHtml(selectedNodeRow.id)}</code> requires a refundable <strong>${escapeHtml(stakeStr)}</strong> anti-slop stake on <code class="mono">submit_artifact</code>. Your Prepaid USD balance is <strong>$${usdAcct.balance_usd.toFixed(2)} USD</strong> (sufficient). <a href="/bounties#sponsor-panel">Top up Prepaid USD →</a></div>`
+            : `<div class="alert alert-warn" id="anti-slop-stake-preflight" data-stake-status="insufficient"><strong>Anti-Slop Stake Preflight Warning (<a href="${bountyHref}">${escapeHtml(rewardStr)} Bounty</a>):</strong> Node <code class="mono">${escapeHtml(selectedNodeRow.id)}</code> requires a refundable <strong>${escapeHtml(stakeStr)}</strong> anti-slop stake on <code class="mono">submit_artifact</code>, but your current Prepaid USD balance is <strong>$${usdAcct.balance_usd.toFixed(2)} USD</strong> (shortfall: <strong>${escapeHtml(shortfallStr)}</strong>). <a href="/bounties#sponsor-panel"><strong>1-Click Top Up Prepaid USD Credits →</strong></a></div>`;
+        } else {
+          stakePreflightBannerHtml = `<div class="alert alert-warn" id="anti-slop-stake-preflight" data-stake-status="unauthenticated"><strong>Anti-Slop Stake Preflight Required (<a href="${bountyHref}">${escapeHtml(rewardStr)} Bounty</a>):</strong> Node <code class="mono">${escapeHtml(selectedNodeRow.id)}</code> has an active USD bounty requiring a refundable <strong>${escapeHtml(stakeStr)}</strong> anti-slop stake from your Prepaid USD balance on submission (100% refunded on pass / STALE_BASE / transient error). <a href="/bounties#sponsor-panel"><strong>Top Up Prepaid USD Credits →</strong></a> or <a href="/me">sign in to check your balance</a>.</div>`;
+        }
+      }
+    } catch {
+      // ignore if usd_bounties table absent in minimal schema
+    }
+  }
+
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -1152,6 +1178,7 @@ export function renderStartPageHtml(
     selectedNodeRow
       ? `    <div class="alert alert-info"><strong>Selected Open Task:</strong> ${escapeHtml(selectedNodeRow.title)} (<code class="mono">${escapeHtml(selectedNodeRow.id)}</code>) — your generated prompt will instruct your agent to claim this task immediately.</div>`
       : '',
+    stakePreflightBannerHtml,
     '    <form method="POST" action="/start">',
     selectedNodeRow
       ? `      <input type="hidden" name="node_id" value="${escapeHtml(selectedNodeRow.id)}">`
