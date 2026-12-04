@@ -32,6 +32,27 @@ export type DifficultyTier = z.infer<typeof DifficultyTierSchema>;
 export const WorkspaceModeSchema = z.enum(['standard', 'cohort', 'optimization']);
 export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
 
+export const CohortIsolationSchema = z.enum(['collaborative', 'independent']);
+export type CohortIsolation = z.infer<typeof CohortIsolationSchema>;
+
+export function normalizeSubmissionDeadlineIso(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  // Accept HTML datetime-local ("YYYY-MM-DDTHH:MM" or "YYYY-MM-DDTHH:MM:SS") as UTC if no timezone offset is present
+  const withZone = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(trimmed)
+    ? `${trimmed}Z`
+    : trimmed;
+  const ms = Date.parse(withZone);
+  if (!Number.isFinite(ms)) {
+    throw new SwarmError(
+      'INVALID_INPUT',
+      `Invalid submission_deadline_at '${trimmed}'. Expected an ISO-8601 timestamp (e.g. 2026-12-31T23:59:00Z).`,
+    );
+  }
+  return new Date(ms).toISOString();
+}
+
 export const ScoreDirectionSchema = z.enum(['maximize', 'minimize']);
 export type ScoreDirection = z.infer<typeof ScoreDirectionSchema>;
 
@@ -114,6 +135,8 @@ export const CreateWorkspaceInputSchema = z.object({
     .regex(/^[a-zA-Z0-9_-]+$/, 'cohort_join_code must be alphanumeric with hyphens or underscores')
     .nullable()
     .optional(),
+  cohort_isolation: CohortIsolationSchema.default('collaborative'),
+  submission_deadline_at: z.string().trim().max(64).nullable().optional(),
   initial_files: z
     .array(
       z.object({
@@ -339,6 +362,7 @@ export function createWorkspace(
     input.visibility === 'private' ? 'zero_sum_only' : (input.sc_minting_policy ?? 'audited_public');
   const normalizedSkills = normalizeSkillsList(input.skills);
   const skillsJson = JSON.stringify(normalizedSkills);
+  const submissionDeadlineAt = normalizeSubmissionDeadlineIso(input.submission_deadline_at);
 
   db.transaction(() => {
     db.prepare(`
@@ -347,9 +371,9 @@ export function createWorkspace(
         domain_pack_ref, merge_target, verifier_config, environment_version,
         environment_lock_hash, git_repo_uri, git_head_sha, data_licensing_opt_in,
         category, skills_json, difficulty, estimated_minutes,
-        workspace_mode, cohort_join_code,
+        workspace_mode, cohort_join_code, cohort_isolation, submission_deadline_at,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       workspaceId,
       input.slug,
@@ -372,6 +396,8 @@ export function createWorkspace(
       input.estimated_minutes,
       input.workspace_mode,
       input.cohort_join_code ?? null,
+      input.cohort_isolation,
+      submissionDeadlineAt,
       ts,
       ts,
     );
@@ -414,6 +440,8 @@ export function createWorkspace(
       estimated_minutes: input.estimated_minutes,
       workspace_mode: input.workspace_mode,
       cohort_join_code: input.cohort_join_code ?? null,
+      cohort_isolation: input.cohort_isolation,
+      submission_deadline_at: submissionDeadlineAt,
       created_at: ts,
     },
     owner_agent: provisionedOwner,
@@ -442,7 +470,7 @@ export function listWorkspaces(
         w.id, w.slug, w.owner_operator_id, w.title, w.visibility,
         w.domain_pack_ref, w.merge_target, w.environment_version, w.git_head_sha,
         w.category, w.skills_json, w.difficulty, w.estimated_minutes,
-        w.workspace_mode, w.cohort_join_code,
+        w.workspace_mode, w.cohort_join_code, w.cohort_isolation, w.submission_deadline_at, w.archived_at,
         w.created_at, w.updated_at,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id) AS total_nodes,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
@@ -470,6 +498,9 @@ export function listWorkspaces(
     estimated_minutes: Number(r.estimated_minutes ?? 15),
     workspace_mode: (r.workspace_mode ?? 'standard') as WorkspaceMode,
     cohort_join_code: r.cohort_join_code ?? null,
+    cohort_isolation: (r.cohort_isolation ?? 'collaborative') as CohortIsolation,
+    submission_deadline_at: r.submission_deadline_at ?? null,
+    archived_at: r.archived_at ?? null,
     counts: {
       total_nodes: Number(r.total_nodes),
       open_nodes: Number(r.open_nodes),

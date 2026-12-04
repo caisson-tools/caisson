@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type Database from 'better-sqlite3';
 import express from 'express';
 import { getOperatorHandleMap } from '../auth/operatorIdentity.js';
+import { PUBLIC_COHORT_ISOLATION_SQL } from '../memo/artifactIndex.js';
 import { listDocPages, listDocSlugs } from './docsRoutes.js';
 
 const __seoDir = path.dirname(fileURLToPath(import.meta.url));
@@ -87,6 +88,7 @@ export function renderRobotsTxt(baseUrl?: string): string {
     '',
     'User-agent: *',
     'Allow: /',
+    'Disallow: /auth/',
     'Disallow: /me',
     'Disallow: /v1/admin',
     'Disallow: /v1/admin/',
@@ -222,6 +224,7 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.visibility = 'public' AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
       ORDER BY a.reuse_count DESC, a.created_at DESC, a.id ASC
       LIMIT 10000
     `)
@@ -337,6 +340,7 @@ export function renderLlmsFullTxt(
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.visibility = 'public' AND w.visibility = 'public' AND a.artifact_type <> 'dead_end'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
       ORDER BY a.reuse_count DESC, a.created_at DESC
       LIMIT 60
     `)
@@ -349,6 +353,7 @@ export function renderLlmsFullTxt(
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.visibility = 'public' AND w.visibility = 'public' AND a.artifact_type = 'dead_end'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
       ORDER BY a.created_at DESC
       LIMIT 60
     `)

@@ -49,7 +49,27 @@ export const sha256Hex = (input: string | Buffer): string =>
   crypto.createHash('sha256').update(input).digest('hex');
 
 export const newId = (
-  prefix: 'ws' | 'nd' | 'art' | 'agt' | 'run' | 'evt' | 'scj' | 'scl' | 'sub' | 'usj' | 'usl' | 'bty' | 'stk' | 'bpo' | 'op' | 'oevt',
+  prefix:
+    | 'ws'
+    | 'nd'
+    | 'art'
+    | 'agt'
+    | 'run'
+    | 'evt'
+    | 'scj'
+    | 'scl'
+    | 'sub'
+    | 'usj'
+    | 'usl'
+    | 'bty'
+    | 'stk'
+    | 'bpo'
+    | 'op'
+    | 'oevt'
+    | 'rcd'
+    | 'wlt'
+    | 'pay'
+    | 'prp',
 ): string => `${prefix}_${ulid()}`;
 
 export const nowIso = (): string => new Date().toISOString();

@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import { assertSafeRelPath, type BareGitStore } from '../storage/gitStore.js';
+import { isArtifactVisibleUnderCohortIsolation } from './artifactIndex.js';
 
 export interface ResolvedDependencyArtifact {
   artifact_id: string;
@@ -96,6 +97,16 @@ export function resolveDependencyBundle(
       if (!authorized) {
         return { ok: false, reason: 'UNAUTHORIZED', artifactId };
       }
+    }
+
+    if (
+      !isArtifactVisibleUnderCohortIsolation(
+        db,
+        { workspace_id: row.workspace_id, author_agent_id: row.author_agent_id },
+        opts.agentId ? { agentId: opts.agentId } : undefined,
+      )
+    ) {
+      return { ok: false, reason: 'UNAUTHORIZED', artifactId };
     }
 
     if (row.artifact_type === 'dead_end') {

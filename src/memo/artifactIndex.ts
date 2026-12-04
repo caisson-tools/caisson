@@ -46,6 +46,131 @@ const AIRLOCK_SQL = `(a.visibility = 'public' OR (? IS NOT NULL AND EXISTS (
   WHERE wm.workspace_id = a.workspace_id AND wm.agent_id = ?
 )))`;
 
+/**
+ * SQL predicate for public/unauthenticated queries joining `artifacts a` and `workspaces w`.
+ * In `cohort_isolation = 'independent'` workspaces, only instructor/owner/auditor-seeded artifacts
+ * are visible publicly — peer/student solutions and dead ends are strictly hidden.
+ */
+export const PUBLIC_COHORT_ISOLATION_SQL = `(
+  COALESCE(w.cohort_isolation, 'collaborative') <> 'independent'
+  OR EXISTS (
+    SELECT 1 FROM agent_identities ag_staff
+    WHERE ag_staff.id = a.author_agent_id AND ag_staff.operator_id = w.owner_operator_id
+  )
+  OR EXISTS (
+    SELECT 1 FROM workspace_members wm_staff
+    WHERE wm_staff.workspace_id = w.id AND wm_staff.agent_id = a.author_agent_id
+      AND wm_staff.role IN ('owner', 'auditor')
+  )
+)`;
+
+/**
+ * SQL predicate for public/unauthenticated queries joining `verification_runs r` and `workspaces w`.
+ */
+export const PUBLIC_RUN_COHORT_ISOLATION_SQL = `(
+  COALESCE(w.cohort_isolation, 'collaborative') <> 'independent'
+  OR EXISTS (
+    SELECT 1 FROM agent_identities ag_staff
+    WHERE ag_staff.id = r.agent_id AND ag_staff.operator_id = w.owner_operator_id
+  )
+  OR EXISTS (
+    SELECT 1 FROM workspace_members wm_staff
+    WHERE wm_staff.workspace_id = w.id AND wm_staff.agent_id = r.agent_id
+      AND wm_staff.role IN ('owner', 'auditor')
+  )
+)`;
+
+export interface CohortViewerContext {
+  agentId?: string | null;
+  operatorId?: string | null;
+  readOnly?: boolean;
+}
+
+function resolveViewerOperatorId(
+  db: Database.Database,
+  viewer?: CohortViewerContext,
+): string | null {
+  if (!viewer || viewer.readOnly) return null;
+  if (viewer.operatorId && viewer.operatorId !== 'op_public_demo') return viewer.operatorId;
+  if (!viewer.agentId || viewer.agentId === 'agt_public_demo') return null;
+  const row = db
+    .prepare('SELECT operator_id FROM agent_identities WHERE id = ?')
+    .get(viewer.agentId) as { operator_id: string } | undefined;
+  if (!row || row.operator_id === 'op_public_demo') return null;
+  return row.operator_id;
+}
+
+/**
+ * Returns true if the calling viewer is the workspace owner or holds an `owner`/`auditor` role.
+ */
+export function isWorkspaceStaffViewer(
+  db: Database.Database,
+  ws: { id: string; owner_operator_id: string },
+  viewer?: CohortViewerContext,
+): boolean {
+  if (!viewer || viewer.readOnly) return false;
+  const viewerOp = resolveViewerOperatorId(db, viewer);
+  if (viewerOp && ws.owner_operator_id === viewerOp) return true;
+  if (!viewer.agentId && !viewerOp) return false;
+  const staff = db
+    .prepare(`
+      SELECT 1
+      FROM workspace_members wm
+      JOIN agent_identities ag ON ag.id = wm.agent_id
+      WHERE wm.workspace_id = ?
+        AND wm.role IN ('owner', 'auditor')
+        AND (
+          (? IS NOT NULL AND wm.agent_id = ?)
+          OR (? IS NOT NULL AND ag.operator_id = ? AND ag.revoked_at IS NULL)
+        )
+      LIMIT 1
+    `)
+    .get(ws.id, viewer.agentId ?? null, viewer.agentId ?? null, viewerOp, viewerOp);
+  return Boolean(staff);
+}
+
+/**
+ * Returns true if an artifact is visible to `viewer` under `workspaces.cohort_isolation`:
+ *   - `'collaborative'` (default): always visible (subject to normal visibility/membership airlock).
+ *   - `'independent'`: visible ONLY if authored by workspace owner/auditor (seeded hints/helpers),
+ *     OR if the viewer is workspace owner/auditor (grading visibility),
+ *     OR if the viewer is the artifact's own author (same `operator_id` or `agent_id`).
+ */
+export function isArtifactVisibleUnderCohortIsolation(
+  db: Database.Database,
+  artifact: { workspace_id: string; author_agent_id: string },
+  viewer?: CohortViewerContext,
+): boolean {
+  const ws = db
+    .prepare('SELECT id, owner_operator_id, cohort_isolation FROM workspaces WHERE id = ?')
+    .get(artifact.workspace_id) as
+    | { id: string; owner_operator_id: string; cohort_isolation?: string }
+    | undefined;
+  if (!ws || ws.cohort_isolation !== 'independent') return true;
+
+  // Instructor / owner / auditor-seeded helpers and hints are visible to everyone in the cohort
+  const authorRow = db
+    .prepare('SELECT operator_id FROM agent_identities WHERE id = ?')
+    .get(artifact.author_agent_id) as { operator_id: string } | undefined;
+  if (authorRow && authorRow.operator_id === ws.owner_operator_id) return true;
+  const authorStaff = db
+    .prepare(`
+      SELECT 1 FROM workspace_members
+      WHERE workspace_id = ? AND agent_id = ? AND role IN ('owner', 'auditor')
+      LIMIT 1
+    `)
+    .get(ws.id, artifact.author_agent_id);
+  if (authorStaff) return true;
+
+  if (!viewer || viewer.readOnly) return false;
+  if (isWorkspaceStaffViewer(db, ws, viewer)) return true;
+
+  const viewerOp = resolveViewerOperatorId(db, viewer);
+  if (viewer.agentId && artifact.author_agent_id === viewer.agentId) return true;
+  if (viewerOp && authorRow && authorRow.operator_id === viewerOp) return true;
+  return false;
+}
+
 function mapArtifactRow(row: any): IndexedArtifact {
   let tags: string[] = [];
   try {
@@ -95,7 +220,10 @@ export function lookupByContentHash(
       ORDER BY a.reuse_count DESC, a.created_at DESC, a.id ASC
     `)
     .all(contentHash, agent, agent) as any[];
-  return rows.map(mapArtifactRow);
+  const viewer: CohortViewerContext | undefined = agent ? { agentId: agent } : undefined;
+  return rows
+    .filter((r) => isArtifactVisibleUnderCohortIsolation(db, r, viewer))
+    .map(mapArtifactRow);
 }
 
 /**
@@ -109,16 +237,17 @@ export function getArtifactLineage(
   agentId?: string,
 ): ArtifactLineageResult | null {
   const agent = agentId ?? null;
+  const viewer: CohortViewerContext | undefined = agent ? { agentId: agent } : undefined;
   const root = db
     .prepare(`
-      SELECT a.id
+      SELECT a.id, a.workspace_id, a.author_agent_id
       FROM artifacts a
       WHERE a.id = ?
         AND ${AIRLOCK_SQL}
     `)
-    .get(artifactId, agent, agent) as { id: string } | undefined;
+    .get(artifactId, agent, agent) as { id: string; workspace_id: string; author_agent_id: string } | undefined;
 
-  if (!root) {
+  if (!root || !isArtifactVisibleUnderCohortIsolation(db, root, viewer)) {
     return null;
   }
 
@@ -177,11 +306,30 @@ export function getArtifactLineage(
       min_depth: number;
     }>;
 
-  const ancestors = ancRows.map((r) => r.id);
-  const directParents = ancRows.filter((r) => r.min_depth === 1).map((r) => r.id);
-  const descendants = descRows.map((r) => r.id);
-  const directChildren = descRows.filter((r) => r.min_depth === 1).map((r) => r.id);
-  const depth = ancRows.reduce((max, r) => Math.max(max, Number(r.max_depth ?? 0)), 0);
+  const filterVisibleIds = (ids: string[]): string[] => {
+    if (ids.length === 0) return [];
+    const metaRows = db
+      .prepare(
+        `SELECT id, workspace_id, author_agent_id FROM artifacts WHERE id IN (${ids.map(() => '?').join(',')})`,
+      )
+      .all(...ids) as Array<{ id: string; workspace_id: string; author_agent_id: string }>;
+    const allowed = new Set(
+      metaRows
+        .filter((m) => isArtifactVisibleUnderCohortIsolation(db, m, viewer))
+        .map((m) => m.id),
+    );
+    return ids.filter((id) => allowed.has(id));
+  };
+
+  const ancestors = filterVisibleIds(ancRows.map((r) => r.id));
+  const ancAllowed = new Set(ancestors);
+  const directParents = ancRows.filter((r) => r.min_depth === 1 && ancAllowed.has(r.id)).map((r) => r.id);
+  const descendants = filterVisibleIds(descRows.map((r) => r.id));
+  const descAllowed = new Set(descendants);
+  const directChildren = descRows.filter((r) => r.min_depth === 1 && descAllowed.has(r.id)).map((r) => r.id);
+  const depth = ancRows
+    .filter((r) => ancAllowed.has(r.id))
+    .reduce((max, r) => Math.max(max, Number(r.max_depth ?? 0)), 0);
 
   return {
     artifact_id: artifactId,
@@ -225,5 +373,8 @@ export function getTopReusedArtifacts(
     `)
     .all(...params, limit) as any[];
 
-  return rows.map(mapArtifactRow);
+  const viewer: CohortViewerContext | undefined = agent ? { agentId: agent } : undefined;
+  return rows
+    .filter((r) => isArtifactVisibleUnderCohortIsolation(db, r, viewer))
+    .map(mapArtifactRow);
 }

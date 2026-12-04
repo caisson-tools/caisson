@@ -438,7 +438,7 @@ function renderWorkspaceManageStudioHtml(opts: {
             const nodeTitleHtml =
               ws.visibility === 'public'
                 ? `<a href="/explore/w/${encSlug}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a>`
-                : `<strong>${escapeHtml(n.title)}</strong>`;
+                : `<a href="/w/${encSlug}/nodes/${encodeURIComponent(n.id)}"><strong>${escapeHtml(n.title)}</strong></a>`;
             return `<tr>
               <td>${nodeTitleHtml}<div class="mono muted">${escapeHtml(n.id)}</div></td>
               <td>${escapeHtml(n.type)}</td>
@@ -606,7 +606,13 @@ function renderWorkspaceManageStudioHtml(opts: {
     `</div>`,
     `<div class="mono muted" style="margin:0.3rem 0 0.45rem">${escapeHtml(ws.id)} · slug: ${escapeHtml(ws.slug)} · ${escapeHtml(ws.domain_pack_ref ?? 'generic-byov')} · ${escapeHtml(ws.environment_version)} · HEAD ${escapeHtml(String(ws.git_head_sha).slice(0, 12))}</div>`,
     `<div class="link-row">`,
-    ws.visibility === 'public' ? `  <a href="/explore/w/${encSlug}">Open Live DAG Explorer →</a>` : '',
+    ws.visibility === 'public'
+      ? `  <a href="/explore/w/${encSlug}">Open Live DAG Explorer →</a>`
+      : `  <a href="/w/${encSlug}/view"><strong>Open Private Workspace Viewer →</strong></a>`,
+    ws.visibility === 'public' ? `  <a href="/w/${encSlug}/view">Member View</a>` : '',
+    ws.workspace_mode === 'cohort' && isOwner
+      ? `  <a href="/w/${encSlug}/cohort">Cohort Grading Matrix →</a>`
+      : '',
     ws.visibility === 'public' ? `  <a href="/w/${encSlug}/tree.md">Repo Tree (.md)</a>` : '',
     ws.visibility === 'public' ? `  <a href="/w/${encSlug}/llms.txt">Workspace llms.txt</a>` : '',
     `  <a href="/me">Back to My Hub</a>`,

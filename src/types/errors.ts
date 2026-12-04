@@ -8,7 +8,8 @@ export type SwarmErrorCode =
   | 'STALE_BASE'
   | 'PRECHECK_FAILED'
   | 'VERIFICATION_FAILED'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'DEADLINE_PASSED';
 
 export interface SwarmErrorEnvelope {
   error: {

@@ -208,6 +208,7 @@ export function renderAttributionTreeSvg(
   lineage: ArtifactLineageResult,
   metaById: Map<string, AttributionNodeMeta>,
   directEdges: Array<{ parent_id: string; child_id: string }>,
+  opts?: { artifactHrefBuilder?: (artifactId: string) => string },
 ): string {
   const tiers: Array<{ label: string; ids: string[] }> = [];
   if (lineage.ancestors.length > 0) {
@@ -247,7 +248,9 @@ export function renderAttributionTreeSvg(
       const stroke = isFocal ? '#2563eb' : isDeadEnd ? '#ef4444' : '#94a3b8';
       const title = meta?.title ?? id;
       const shortTitle = title.length > 26 ? `${title.slice(0, 25)}…` : title;
-      const href = `/explore/artifacts/${encodeURIComponent(id)}`;
+      const href = opts?.artifactHrefBuilder
+        ? opts.artifactHrefBuilder(id)
+        : `/explore/artifacts/${encodeURIComponent(id)}`;
 
       nodesSvg.push(
         `<a href="${href}">`,
@@ -305,6 +308,7 @@ export function renderScoreProgressionSvg(
   points: ReadonlyArray<ScoreProgressionPoint>,
   direction: 'maximize' | 'minimize' = 'maximize',
   title = 'Score Progression',
+  opts?: { artifactHrefBuilder?: (artifactId: string) => string },
 ): string {
   const width = 760;
   const height = 240;
@@ -381,7 +385,10 @@ export function renderScoreProgressionSvg(
     const label = `#${p.index} · score=${formatTick(p.score)} · ${p.authorLabel}${isBest ? ' (new best)' : ''}`;
     const dot = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fill}" stroke="#ffffff" stroke-width="1.5"><title>${escapeHtml(label)}</title></circle>`;
     if (p.artifactId) {
-      circlesSvg.push(`<a href="/explore/artifacts/${encodeURIComponent(p.artifactId)}">${dot}</a>`);
+      const href = opts?.artifactHrefBuilder
+        ? opts.artifactHrefBuilder(p.artifactId)
+        : `/explore/artifacts/${encodeURIComponent(p.artifactId)}`;
+      circlesSvg.push(`<a href="${escapeHtml(href)}">${dot}</a>`);
     } else {
       circlesSvg.push(dot);
     }
@@ -805,6 +812,8 @@ export interface ProofReceiptData {
   reuseCount: number;
   verifiedAt?: string | null;
   artifactLinkId?: string | null;
+  artifactLinkHref?: string | null;
+  isPrivate?: boolean;
   targetDeclaration?: string | null;
   relayHref?: string | null;
   downstreamNodeTitle?: string | null;
@@ -856,7 +865,7 @@ export function renderProofReceiptCard(data: ProofReceiptData): string {
 
   const artifactAnchor =
     data.subjectKind === 'node' && data.artifactLinkId
-      ? `<div style="font-size:0.78rem;margin-top:0.2rem"><a href="/explore/artifacts/${encodeURIComponent(data.artifactLinkId)}" class="mono">${escapeHtml(data.artifactLinkId)}</a></div>`
+      ? `<div style="font-size:0.78rem;margin-top:0.2rem"><a href="${escapeHtml(data.artifactLinkHref ?? `/explore/artifacts/${encodeURIComponent(data.artifactLinkId)}`)}" class="mono">${escapeHtml(data.artifactLinkId)}</a></div>`
       : '';
 
   const relayHref =
@@ -878,19 +887,33 @@ export function renderProofReceiptCard(data: ProofReceiptData): string {
     ? `<a class="pill" style="background:#ffffff;color:#0f172a;border-color:#94a3b8" href="${escapeHtml(data.patchHref)}" download>Download .patch</a>`
     : '';
 
-  const nudgeHtml = [
-    '  <div class="contextual-nudge" data-nudge="proof-receipt-handoff">',
-    `    <div><strong>Hand off a Warm Relay:</strong> Share this cached proof${data.downstreamNodeTitle ? ` into <em>${escapeHtml(data.downstreamNodeTitle)}</em>` : ''} so a teammate skips cold start and you earn cross-operator reuse credit.</div>`,
-    '    <div class="contextual-nudge-actions">',
-    patchBtnHtml ? `      ${patchBtnHtml}` : '',
-    prBadgeHtml ? `      ${prBadgeHtml}` : '',
-    `      <a class="btn-claim" href="${escapeHtml(relayHref)}">Create Warm Relay →</a>`,
-    '      <a class="pill" href="/me#golden-invites">Gift 2× Quota (Golden Invite)</a>',
-    '    </div>',
-    '  </div>',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const nudgeHtml = data.isPrivate
+    ? patchBtnHtml || prBadgeHtml
+      ? [
+          '  <div class="contextual-nudge" data-nudge="private-proof-actions">',
+          '    <div><strong>Private Airlocked Receipt:</strong> Visible only to authorized members of this workspace. Download the verified commit patch directly via authenticated export.</div>',
+          '    <div class="contextual-nudge-actions">',
+          patchBtnHtml ? `      ${patchBtnHtml}` : '',
+          prBadgeHtml ? `      ${prBadgeHtml}` : '',
+          '    </div>',
+          '  </div>',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : ''
+    : [
+        '  <div class="contextual-nudge" data-nudge="proof-receipt-handoff">',
+        `    <div><strong>Hand off a Warm Relay:</strong> Share this cached proof${data.downstreamNodeTitle ? ` into <em>${escapeHtml(data.downstreamNodeTitle)}</em>` : ''} so a teammate skips cold start and you earn cross-operator reuse credit.</div>`,
+        '    <div class="contextual-nudge-actions">',
+        patchBtnHtml ? `      ${patchBtnHtml}` : '',
+        prBadgeHtml ? `      ${prBadgeHtml}` : '',
+        `      <a class="btn-claim" href="${escapeHtml(relayHref)}">Create Warm Relay →</a>`,
+        '      <a class="pill" href="/me#golden-invites">Gift 2× Quota (Golden Invite)</a>',
+        '    </div>',
+        '  </div>',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
   return [
     '<section class="receipt-card" aria-label="Kernel-Verified Proof Receipt">',
@@ -955,6 +978,9 @@ export function renderPageShell(opts: {
   jsonLd?: Record<string, unknown> | Array<Record<string, unknown>>;
   enableCopyScript?: boolean;
   autoRefreshSeconds?: number;
+  noIndex?: boolean;
+  brandSubtitle?: string;
+  footerText?: string;
   bodyHtml: string;
 }): string {
   const crumbsHtml = opts.breadcrumbs?.length
@@ -1018,6 +1044,11 @@ export function renderPageShell(opts: {
     opts.autoRefreshSeconds && opts.autoRefreshSeconds > 0
       ? `<meta http-equiv="refresh" content="${Math.floor(opts.autoRefreshSeconds)}">`
       : '';
+  const robotsMeta = opts.noIndex ? '<meta name="robots" content="noindex, nofollow">' : '';
+  const brandSubtitle = opts.brandSubtitle ?? 'Explorer';
+  const footerText =
+    opts.footerText ??
+    'Caisson Read-Only Explorer · Public workspaces &amp; verified artifacts only · Private airlocked workspaces are never exposed.';
 
   return [
     '<!doctype html>',
@@ -1025,8 +1056,9 @@ export function renderPageShell(opts: {
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    robotsMeta,
     refreshMeta,
-    `<title>${escapeHtml(opts.title)} — Caisson Explorer</title>`,
+    `<title>${escapeHtml(opts.title)} — Caisson ${escapeHtml(brandSubtitle)}</title>`,
     canonicalLink,
     ogTags,
     altLink,
@@ -1036,7 +1068,7 @@ export function renderPageShell(opts: {
     '</head>',
     '<body>',
     '<header class="topbar">',
-    '  <div class="brand"><a href="/">CAISSON</a> <span class="muted" style="font-size:0.78rem;color:#94a3b8">Explorer</span></div>',
+    `  <div class="brand"><a href="/">CAISSON</a> <span class="muted" style="font-size:0.78rem;color:#94a3b8">${escapeHtml(brandSubtitle)}</span></div>`,
     '  <nav class="topnav">',
     '    <a href="/">Home</a>',
     `    <a href="/explore" class="${opts.activeNav === 'workspaces' ? 'active' : ''}">Workspaces</a>`,
@@ -1054,7 +1086,7 @@ export function renderPageShell(opts: {
     crumbsHtml,
     opts.bodyHtml,
     '</main>',
-    '<footer class="foot">Caisson Read-Only Explorer · Public workspaces &amp; verified artifacts only · Private airlocked workspaces are never exposed.</footer>',
+    `<footer class="foot">${footerText}</footer>`,
     copyScript,
     '</body>',
     '</html>',

@@ -47,6 +47,7 @@ import {
   type WorkspaceWizardRateLimiter,
 } from '../web/workspaceWizardRoutes.js';
 import { createWorkspaceManageRouter } from '../web/workspaceManageRoutes.js';
+import { createPrivateViewerRouter } from '../web/privateViewerRoutes.js';
 import { createCohortRouter } from '../web/cohortRoutes.js';
 import {
   createOnboardingRouter,
@@ -539,6 +540,9 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     }),
   );
 
+  // Epic 11 Group 1 (H1-1): Authenticated Member-Only Private Workspace Viewer (`/w/:slug/view`, `/nodes`, `/artifacts`, `/runs`)
+  // Mounted before `createDiscoveryRouter` so private workspace `/w/:slug/nodes/:nodeId` renders for members while public `.md` & unauthenticated discovery fall through cleanly.
+  app.use(createPrivateViewerRouter(db, git, { baseUrl: webBaseUrl }));
   // Dynamic root /llms.txt, public workspace discovery, Stuck-State .md, content negotiation, Repo Browser, SEO/Badge routes, and Thin Read-Only Web Explorer (E3-5, L2-3, G1-1, G1-2)
   app.use(createSeoRouter(db, { baseUrl: webBaseUrl, apiUrl, publicDir }));
   app.use(createDiscoveryRouter(db, git, webBaseUrl));

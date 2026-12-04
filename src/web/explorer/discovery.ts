@@ -14,6 +14,7 @@ import {
   parseSkillsJson,
   type DifficultyTier,
 } from '../../admin/workspaceAdmin.js';
+import { PUBLIC_COHORT_ISOLATION_SQL } from '../../memo/artifactIndex.js';
 
 export const DIFFICULTY_TIERS: ReadonlyArray<DifficultyTier> = [
   'warmup',
@@ -270,8 +271,8 @@ export function queryPublicDiscovery(
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'open') AS open_nodes,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status = 'verified') AS verified_nodes,
         (SELECT COUNT(*) FROM nodes n WHERE n.workspace_id = w.id AND n.status IN ('claimed', 'verifying')) AS claimed_nodes,
-        (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = w.id AND a.visibility = 'public' AND a.artifact_type <> 'dead_end') AS artifact_cnt,
-        (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = w.id AND a.visibility = 'public' AND a.artifact_type = 'dead_end') AS dead_end_cnt
+        (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = w.id AND a.visibility = 'public' AND a.artifact_type <> 'dead_end' AND ${PUBLIC_COHORT_ISOLATION_SQL}) AS artifact_cnt,
+        (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = w.id AND a.visibility = 'public' AND a.artifact_type = 'dead_end' AND ${PUBLIC_COHORT_ISOLATION_SQL}) AS dead_end_cnt
       FROM workspaces w
       WHERE w.visibility = 'public'
       ORDER BY CASE WHEN w.id = 'ws_quickstart' THEN 0 WHEN w.id = 'ws_quickstart_lean' THEN 1 ELSE 2 END,

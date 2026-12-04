@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import type Database from 'better-sqlite3';
 import type { BareGitStore } from '../storage/gitStore.js';
+import { PUBLIC_COHORT_ISOLATION_SQL } from '../memo/artifactIndex.js';
 
 const DEFAULT_BASE_URL = 'https://caisson.tools';
 const DEFAULT_API_URL = 'https://api.caisson.tools/mcp';
@@ -131,6 +132,7 @@ export function renderRootLlmsTxt(db: Database.Database, baseUrl?: string): stri
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.visibility = 'public' AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
     `)
     .get() as { verified_cnt: number | null; dead_end_cnt: number | null };
 
@@ -280,10 +282,12 @@ export function renderWorkspaceLlmsTxt(
 
   const deadEnds = db
     .prepare(`
-      SELECT id, source_node_id, summary, semantic_tags
-      FROM artifacts
-      WHERE workspace_id = ? AND artifact_type = 'dead_end' AND visibility = 'public'
-      ORDER BY created_at DESC
+      SELECT a.id, a.source_node_id, a.summary, a.semantic_tags
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      WHERE a.workspace_id = ? AND a.artifact_type = 'dead_end' AND a.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
+      ORDER BY a.created_at DESC
       LIMIT 30
     `)
     .all(ws.id) as any[];
@@ -384,9 +388,12 @@ export function renderOpenNodeMarkdown(
 
   const deadEnds = db
     .prepare(`
-      SELECT id, summary FROM artifacts
-      WHERE workspace_id = ? AND source_node_id = ? AND artifact_type = 'dead_end' AND visibility = 'public'
-      ORDER BY created_at DESC LIMIT 10
+      SELECT a.id, a.summary
+      FROM artifacts a
+      JOIN workspaces w ON w.id = a.workspace_id
+      WHERE a.workspace_id = ? AND a.source_node_id = ? AND a.artifact_type = 'dead_end' AND a.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
+      ORDER BY a.created_at DESC LIMIT 10
     `)
     .all(ws.id, node.id) as any[];
 
@@ -448,6 +455,7 @@ export function renderArtifactMarkdown(
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.id = ? AND a.visibility = 'public' AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
     `)
     .get(artifactId) as any;
   if (!art) return null;
@@ -504,6 +512,7 @@ export function renderPublicArtifactsIndexMarkdown(
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.visibility = 'public' AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
         AND ${isDead ? "a.artifact_type = 'dead_end'" : "a.artifact_type <> 'dead_end'"}
       ORDER BY a.reuse_count DESC, a.created_at DESC
       LIMIT 100

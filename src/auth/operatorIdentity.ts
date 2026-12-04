@@ -10,7 +10,7 @@
 
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { newId, nowIso } from '../db/sqlite.js';
+import { newId, nowIso, sha256Hex } from '../db/sqlite.js';
 import { setOperatorIdentityBond } from '../economy/scLedger.js';
 import { SwarmError } from '../types/errors.js';
 import { assertSafeWebhookUrl } from '../worker/webhook.js';
@@ -559,13 +559,42 @@ export function linkAgentKeyToOperator(
     `);
 
     let inheritedCount = 0;
-    if (params.inheritMemberships !== false && params.authenticatingAgentId) {
-      const existingMemberships = db
-        .prepare('SELECT workspace_id, role FROM workspace_members WHERE agent_id = ?')
-        .all(params.authenticatingAgentId) as Array<{ workspace_id: string; role: string }>;
-      for (const m of existingMemberships) {
-        const res = insertMember.run(m.workspace_id, identity.agentId, m.role, now);
-        if (res.changes > 0) inheritedCount++;
+    if (params.inheritMemberships !== false) {
+      if (params.authenticatingAgentId) {
+        const existingMemberships = db
+          .prepare('SELECT workspace_id, role FROM workspace_members WHERE agent_id = ?')
+          .all(params.authenticatingAgentId) as Array<{ workspace_id: string; role: string }>;
+        for (const m of existingMemberships) {
+          const res = insertMember.run(m.workspace_id, identity.agentId, m.role, now);
+          if (res.changes > 0) inheritedCount++;
+        }
+      } else {
+        // Inherit workspace memberships across all existing keys of this operator (e.g. account recovery)
+        const opMemberships = db
+          .prepare(`
+            SELECT wm.workspace_id, wm.role
+            FROM workspace_members wm
+            JOIN agent_identities ag ON ag.id = wm.agent_id
+            WHERE ag.operator_id = ?
+            ORDER BY CASE wm.role WHEN 'owner' THEN 0 WHEN 'auditor' THEN 1 WHEN 'contributor' THEN 2 ELSE 3 END
+          `)
+          .all(profile.operator_id) as Array<{ workspace_id: string; role: string }>;
+        const seenWs = new Set<string>();
+        for (const m of opMemberships) {
+          if (seenWs.has(m.workspace_id)) continue;
+          seenWs.add(m.workspace_id);
+          const res = insertMember.run(m.workspace_id, identity.agentId, m.role, now);
+          if (res.changes > 0) inheritedCount++;
+        }
+        const ownedWs = db
+          .prepare('SELECT id FROM workspaces WHERE owner_operator_id = ?')
+          .all(profile.operator_id) as Array<{ id: string }>;
+        for (const ws of ownedWs) {
+          if (seenWs.has(ws.id)) continue;
+          seenWs.add(ws.id);
+          const res = insertMember.run(ws.id, identity.agentId, 'owner', now);
+          if (res.changes > 0) inheritedCount++;
+        }
       }
     }
 
@@ -1002,5 +1031,183 @@ export async function completeGitHubOAuthCallback(
     linked_key: linkedKey,
     github_user: { id: ghId, login: ghLogin, name: ghName },
     bonded_identity: bondedIdentity,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Epic 11 / H1-3: Single-Use Hashed Operator Recovery Codes
+// -----------------------------------------------------------------------------
+
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous chars (5 bits each)
+export const DEFAULT_RECOVERY_CODE_COUNT = 8;
+
+export interface OperatorRecoveryCodeSummary {
+  total: number;
+  remaining: number;
+  used: number;
+  last_generated_at: string | null;
+}
+
+export interface GeneratedRecoveryCodesResult {
+  operator_id: string;
+  codes: string[];
+  count: number;
+  generated_at: string;
+}
+
+export interface RedeemedRecoveryCodeResult {
+  profile: OperatorProfileRecord;
+  linked_key: LinkedAgentKeyResult;
+  remaining_codes: number;
+}
+
+export function normalizeRecoveryCode(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function generateSingleRecoveryCode(): string {
+  const bytes = crypto.randomBytes(12);
+  let raw = '';
+  for (let i = 0; i < 12; i++) {
+    raw += RECOVERY_CODE_ALPHABET[bytes[i]! % RECOVERY_CODE_ALPHABET.length];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+/**
+ * Generates `count` (default 8) fresh single-use recovery codes for `operatorId`,
+ * replacing any previously generated codes. Only SHA-256 hashes are stored in SQLite/PG;
+ * plaintext codes are returned ONCE to the caller.
+ */
+export function generateOperatorRecoveryCodes(
+  db: Database.Database,
+  operatorId: string,
+  count = DEFAULT_RECOVERY_CODE_COUNT,
+): GeneratedRecoveryCodesResult {
+  ensureOperatorProfile(db, operatorId);
+  const safeCount = Math.max(1, Math.min(16, Math.floor(count)));
+  const now = nowIso();
+  const codes: string[] = [];
+  const seen = new Set<string>();
+  while (codes.length < safeCount) {
+    const code = generateSingleRecoveryCode();
+    const norm = normalizeRecoveryCode(code);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    codes.push(code);
+  }
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM operator_recovery_codes WHERE operator_id = ?').run(operatorId);
+    const ins = db.prepare(`
+      INSERT INTO operator_recovery_codes (id, operator_id, code_hash, code_prefix, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    for (const code of codes) {
+      const norm = normalizeRecoveryCode(code);
+      ins.run(newId('rcd'), operatorId, sha256Hex(norm), norm.slice(0, 4), now);
+    }
+  })();
+
+  return {
+    operator_id: operatorId,
+    codes,
+    count: codes.length,
+    generated_at: now,
+  };
+}
+
+export function getOperatorRecoveryCodeSummary(
+  db: Database.Database,
+  operatorId: string,
+): OperatorRecoveryCodeSummary {
+  try {
+    const row = db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN used_at IS NULL THEN 1 ELSE 0 END) AS remaining,
+          SUM(CASE WHEN used_at IS NOT NULL THEN 1 ELSE 0 END) AS used,
+          MAX(created_at) AS last_generated_at
+        FROM operator_recovery_codes
+        WHERE operator_id = ?
+      `)
+      .get(operatorId) as
+      | {
+          total: number;
+          remaining: number | null;
+          used: number | null;
+          last_generated_at: string | null;
+        }
+      | undefined;
+    return {
+      total: Number(row?.total ?? 0),
+      remaining: Number(row?.remaining ?? 0),
+      used: Number(row?.used ?? 0),
+      last_generated_at: row?.last_generated_at ? String(row.last_generated_at) : null,
+    };
+  } catch {
+    return { total: 0, remaining: 0, used: 0, last_generated_at: null };
+  }
+}
+
+/**
+ * Verifies `@handle` + single-use recovery code, atomically consumes the code,
+ * and mints a fresh linked API key (inheriting all private workspace memberships).
+ * Uses uniform UNAUTHORIZED errors to avoid handle/code enumeration.
+ */
+export function redeemOperatorRecoveryCode(
+  db: Database.Database,
+  params: { handleOrId: string; code: string; deviceLabel?: string },
+): RedeemedRecoveryCodeResult {
+  const genericErr = () =>
+    new SwarmError('UNAUTHORIZED', 'Invalid handle or recovery code (or code already used).');
+
+  const rawHandle = String(params.handleOrId ?? '').trim();
+  const normalizedCode = normalizeRecoveryCode(params.code);
+  if (!rawHandle || normalizedCode.length < 8) {
+    throw genericErr();
+  }
+
+  const profile = resolveOperatorByHandleOrId(db, rawHandle);
+  if (!profile) {
+    throw genericErr();
+  }
+
+  const codeHash = sha256Hex(normalizedCode);
+  const now = nowIso();
+
+  const consumed = db.transaction(() => {
+    const updated = db
+      .prepare(`
+        UPDATE operator_recovery_codes
+        SET used_at = ?
+        WHERE operator_id = ? AND code_hash = ? AND used_at IS NULL
+      `)
+      .run(now, profile.operator_id, codeHash);
+    return updated.changes === 1;
+  })();
+
+  if (!consumed) {
+    throw genericErr();
+  }
+
+  const linkedKey = linkAgentKeyToOperator(db, {
+    operatorId: profile.operator_id,
+    displayName: `${profile.handle} (recovered)`,
+    client: 'web-recovery',
+    deviceLabel: params.deviceLabel?.trim() || 'recovery-code',
+    inheritMemberships: true,
+    modelMetadata: { recovery_code_used_at: now },
+  });
+
+  const summary = getOperatorRecoveryCodeSummary(db, profile.operator_id);
+  return {
+    profile,
+    linked_key: linkedKey,
+    remaining_codes: summary.remaining,
   };
 }

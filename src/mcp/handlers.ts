@@ -22,7 +22,12 @@ import {
 import type { ContentAddressedBlobStore } from '../storage/blobStore.js';
 import { assertSafeRelPath, type BareGitStore, type SubmissionFile } from '../storage/gitStore.js';
 import { SwarmError } from '../types/errors.js';
-import { getArtifactLineage, lookupByContentHash } from '../memo/artifactIndex.js';
+import {
+  getArtifactLineage,
+  isArtifactVisibleUnderCohortIsolation,
+  isWorkspaceStaffViewer,
+  lookupByContentHash,
+} from '../memo/artifactIndex.js';
 import { hybridSearchArtifactsSync, indexArtifactEmbeddingSync } from '../memo/embeddings.js';
 import {
   emitBadgeEarnedEvents,
@@ -320,32 +325,47 @@ export class SwarmToolHandlers {
       };
     });
 
+    const viewerCtx = {
+      agentId: agent.agentId,
+      operatorId: agent.readOnly ? null : agent.operatorId,
+      readOnly: Boolean(agent.readOnly),
+    };
+    const isIndependentCohort = ws.cohort_isolation === 'independent';
+    const callerIsStaff = isIndependentCohort ? isWorkspaceStaffViewer(this.db, ws, viewerCtx) : false;
+
     const deadEnds =
       f?.include_dead_ends !== false
         ? (
             this.db
               .prepare(`
-                SELECT id AS artifact_id, source_node_id AS node_id, summary AS approach_summary, verifier_hash, semantic_tags
+                SELECT id AS artifact_id, workspace_id, author_agent_id, source_node_id AS node_id,
+                       summary AS approach_summary, verifier_hash, semantic_tags
                 FROM artifacts WHERE workspace_id = ? AND artifact_type = 'dead_end'
                 ORDER BY created_at DESC LIMIT 50
               `)
               .all(ws.id) as any[]
-          ).map((d) => {
-            let tags: string[] = [];
-            try {
-              tags = JSON.parse(d.semantic_tags || '[]');
-            } catch {
-              tags = [];
-            }
-            const superseded = tags.some((t) => t === 'superseded' || t === 'infra_resolved');
-            return {
-              artifact_id: d.artifact_id,
-              node_id: d.node_id,
-              approach_summary: d.approach_summary,
-              verified: d.verifier_hash !== 'unverified',
-              ...(superseded ? { superseded: true } : {}),
-            };
-          })
+          )
+            .filter((d) =>
+              !isIndependentCohort ||
+              callerIsStaff ||
+              isArtifactVisibleUnderCohortIsolation(this.db, d, viewerCtx),
+            )
+            .map((d) => {
+              let tags: string[] = [];
+              try {
+                tags = JSON.parse(d.semantic_tags || '[]');
+              } catch {
+                tags = [];
+              }
+              const superseded = tags.some((t) => t === 'superseded' || t === 'infra_resolved');
+              return {
+                artifact_id: d.artifact_id,
+                node_id: d.node_id,
+                approach_summary: d.approach_summary,
+                verified: d.verifier_hash !== 'unverified',
+                ...(superseded ? { superseded: true } : {}),
+              };
+            })
         : [];
 
     const verifierCfg = JSON.parse(ws.verifier_config);
@@ -361,7 +381,16 @@ export class SwarmToolHandlers {
           WHERE id = ? AND workspace_id = ?
         `)
         .get(f.run_id, ws.id) as any;
-      runInfo = r
+      const runVisible =
+        r &&
+        (!isIndependentCohort ||
+          callerIsStaff ||
+          isArtifactVisibleUnderCohortIsolation(
+            this.db,
+            { workspace_id: r.workspace_id, author_agent_id: r.agent_id },
+            viewerCtx,
+          ));
+      runInfo = runVisible
         ? {
             run_id: r.id,
             workspace_id: r.workspace_id,
@@ -422,6 +451,8 @@ export class SwarmToolHandlers {
         problem_summary: ws.problem_statement_md.slice(0, 500),
         visibility: ws.visibility,
         workspace_mode: ws.workspace_mode ?? 'standard',
+        cohort_isolation: ws.cohort_isolation ?? 'collaborative',
+        submission_deadline_at: ws.submission_deadline_at ?? null,
         domain_pack: ws.domain_pack_ref,
         verifier_type: verifierCfg.type,
         require_precheck: Boolean(verifierCfg.require_precheck ?? verifierCfg.required_precheck),
@@ -549,6 +580,12 @@ export class SwarmToolHandlers {
       };
     };
 
+    const viewerCtx = {
+      agentId: agent.agentId,
+      operatorId: agent.readOnly ? null : agent.operatorId,
+      readOnly: Boolean(agent.readOnly),
+    };
+
     const matchesFilters = (item: {
       workspace_id: string;
       domain_pack_ref: string | null;
@@ -558,6 +595,16 @@ export class SwarmToolHandlers {
       semantic_tags: string[];
       author_agent_id?: string;
     }): boolean => {
+      if (
+        item.author_agent_id &&
+        !isArtifactVisibleUnderCohortIsolation(
+          this.db,
+          { workspace_id: item.workspace_id, author_agent_id: item.author_agent_id },
+          viewerCtx,
+        )
+      ) {
+        return false;
+      }
       if (input.scope === 'my_memory' && item.author_agent_id && !ownedAgentIds.has(item.author_agent_id)) {
         return false;
       }
@@ -582,6 +629,8 @@ export class SwarmToolHandlers {
       const hybridHits = hybridSearchArtifactsSync(this.db, {
         query: input.query,
         agentId: agent.agentId,
+        viewerOperatorId: agent.readOnly ? undefined : agent.operatorId,
+        viewerReadOnly: Boolean(agent.readOnly),
         workspaceId: input.workspace_id,
         authorOperatorId: input.scope === 'my_memory' ? agent.operatorId : undefined,
         boostAuthorOperatorId:
@@ -816,14 +865,23 @@ export class SwarmToolHandlers {
 
       const specContent =
         this.git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, node.spec_git_path) ?? node.spec_summary;
-      const parentArtifacts = this.db
-        .prepare(`
-          SELECT a.id FROM artifacts a
-          JOIN node_edges e ON e.parent_node_id = a.source_node_id
-          WHERE e.child_node_id = ? AND a.artifact_type <> 'dead_end'
-        `)
-        .all(node.id)
-        .map((r: any) => r.id);
+      const parentArtifacts = (
+        this.db
+          .prepare(`
+            SELECT a.id, a.workspace_id, a.author_agent_id FROM artifacts a
+            JOIN node_edges e ON e.parent_node_id = a.source_node_id
+            WHERE e.child_node_id = ? AND a.artifact_type <> 'dead_end'
+          `)
+          .all(node.id) as Array<{ id: string; workspace_id: string; author_agent_id: string }>
+      )
+        .filter((r) =>
+          isArtifactVisibleUnderCohortIsolation(this.db, r, {
+            agentId: agent.agentId,
+            operatorId: agent.operatorId,
+            readOnly: Boolean(agent.readOnly),
+          }),
+        )
+        .map((r) => r.id);
 
       const verifierCfg = JSON.parse(ws.verifier_config);
       logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'OK', latencyMs: performance.now() - t0 });
@@ -904,14 +962,23 @@ export class SwarmToolHandlers {
 
     const specContent =
       this.git.readFileAtCommit(ws.git_repo_uri, ws.git_head_sha, node.spec_git_path) ?? node.spec_summary;
-    const parentArtifacts = this.db
-      .prepare(`
-        SELECT a.id FROM artifacts a
-        JOIN node_edges e ON e.parent_node_id = a.source_node_id
-        WHERE e.child_node_id = ? AND a.artifact_type <> 'dead_end'
-      `)
-      .all(node.id)
-      .map((r: any) => r.id);
+    const parentArtifacts = (
+      this.db
+        .prepare(`
+          SELECT a.id, a.workspace_id, a.author_agent_id FROM artifacts a
+          JOIN node_edges e ON e.parent_node_id = a.source_node_id
+          WHERE e.child_node_id = ? AND a.artifact_type <> 'dead_end'
+        `)
+        .all(node.id) as Array<{ id: string; workspace_id: string; author_agent_id: string }>
+    )
+      .filter((r) =>
+        isArtifactVisibleUnderCohortIsolation(this.db, r, {
+          agentId: agent.agentId,
+          operatorId: agent.operatorId,
+          readOnly: Boolean(agent.readOnly),
+        }),
+      )
+      .map((r) => r.id);
 
     const verifierCfg = JSON.parse(ws.verifier_config);
     logMcpEvent(this.db, { agentId: agent.agentId, workspaceId: ws.id, nodeId: node.id, toolName: 'claim_node', outcomeCode: 'OK', latencyMs: performance.now() - t0 });
@@ -942,6 +1009,31 @@ export class SwarmToolHandlers {
     if (!node) throw new SwarmError('NOT_FOUND', `Node ${input.node_id} not found`);
     const ws = assertWorkspaceAccess(this.db, node.workspace_id, agent, true);
     const verifierCfg = JSON.parse(ws.verifier_config);
+
+    // Stage 0.0: Submission deadline enforcement (H1-2)
+    if (ws.submission_deadline_at) {
+      const deadlineMs = Date.parse(String(ws.submission_deadline_at));
+      if (Number.isFinite(deadlineMs) && Date.now() > deadlineMs) {
+        logMcpEvent(this.db, {
+          agentId: agent.agentId,
+          workspaceId: ws.id,
+          nodeId: node.id,
+          toolName: 'submit_artifact',
+          outcomeCode: 'DEADLINE_PASSED',
+          latencyMs: performance.now() - t0,
+        });
+        throw new SwarmError(
+          'DEADLINE_PASSED',
+          `Submission deadline for workspace '${ws.slug}' passed at ${ws.submission_deadline_at}. Late submissions are closed.`,
+          false,
+          {
+            workspace_id: ws.id,
+            submission_deadline_at: ws.submission_deadline_at,
+            current_time: nowIso(),
+          },
+        );
+      }
+    }
 
     // Stage 0.1: Quota, global compute circuit breaker (L1-4) & active lease verification
     const quotaDecision = this.checkHourlyQuota(agent, ws);
@@ -1245,7 +1337,14 @@ export class SwarmToolHandlers {
       artifact_id: artifact?.id ?? null,
       content_hash: artifact?.content_hash ?? null,
       git_commit_sha: gitCommitSha,
-      ...(artifact ? { attribution_url: `/explore/artifacts/${artifact.id}` } : {}),
+      ...(artifact
+        ? {
+            attribution_url:
+              ws.visibility === 'private' || ws.cohort_isolation === 'independent'
+                ? `/w/${encodeURIComponent(ws.slug)}/artifacts/${encodeURIComponent(artifact.id)}`
+                : `/explore/artifacts/${encodeURIComponent(artifact.id)}`,
+          }
+        : {}),
       ...(isRepeatable ? { practice_mode: true } : {}),
       verifier_result: runRow.verifier_result ? JSON.parse(runRow.verifier_result) : null,
       operator_perks: operatorPerks,
@@ -1537,6 +1636,20 @@ export class SwarmToolHandlers {
       if (!member) {
         throw new SwarmError('NOT_FOUND', `Verification run '${runId}' not found`);
       }
+    }
+
+    if (
+      !isArtifactVisibleUnderCohortIsolation(
+        this.db,
+        { workspace_id: row.workspace_id, author_agent_id: row.agent_id },
+        {
+          agentId: agent.agentId,
+          operatorId: agent.readOnly ? null : agent.operatorId,
+          readOnly: Boolean(agent.readOnly),
+        },
+      )
+    ) {
+      throw new SwarmError('NOT_FOUND', `Verification run '${runId}' not found`);
     }
 
     return {

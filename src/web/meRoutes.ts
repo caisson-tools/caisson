@@ -18,7 +18,9 @@ import {
 import {
   authenticateWebRequest,
   clearSessionCookie,
+  consumeWebLoginToken,
   isCsrfError,
+  mintWebLoginToken,
   renderSignedInStripHtml,
   resolveSessionAgent,
   setSessionCookie,
@@ -29,15 +31,19 @@ import {
   buildGitHubOAuthAuthorizeUrl,
   completeGitHubOAuthCallback,
   ensureOperatorProfile,
+  generateOperatorRecoveryCodes,
   getGitHubOAuthConfig,
   getOperatorHandleMap,
+  getOperatorRecoveryCodeSummary,
   isOperatorOverflowComputeEnabled,
   linkAgentKeyToOperator,
   listOperatorKeys,
+  redeemOperatorRecoveryCode,
   revokeOperatorKey,
   updateOperatorProfile,
   type OperatorKeyRecord,
   type OperatorProfileRecord,
+  type OperatorRecoveryCodeSummary,
   type WebhookFormat,
 } from '../auth/operatorIdentity.js';
 import {
@@ -241,6 +247,8 @@ export interface OperatorPersonalSummary {
     workspace_id: string;
     workspace_slug: string;
     workspace_title: string;
+    workspace_visibility: 'public' | 'private';
+    workspace_cohort_isolation: 'collaborative' | 'independent';
     source_node_id: string;
     artifact_type: string;
     visibility: 'public' | 'private';
@@ -257,6 +265,8 @@ export interface OperatorPersonalSummary {
     parent_title: string;
     workspace_id: string;
     workspace_slug: string;
+    workspace_visibility: 'public' | 'private';
+    workspace_cohort_isolation: 'collaborative' | 'independent';
     reuser_operator_id: string;
     reuser_handle: string;
     cross_operator: boolean;
@@ -283,6 +293,7 @@ export interface OperatorPersonalSummary {
     workspace_id: string;
     workspace_slug: string;
     workspace_title: string;
+    workspace_visibility: 'public' | 'private';
     title: string;
     type: string;
     difficulty: string;
@@ -297,6 +308,7 @@ export interface OperatorPersonalSummary {
   };
   golden_invites: GoldenInvitesSummary;
   warm_relays: ReturnType<typeof listOperatorWarmRelays>;
+  recovery_codes: OperatorRecoveryCodeSummary;
 }
 
 /**
@@ -367,6 +379,7 @@ export function buildOperatorPersonalSummary(
   const artRows = db
     .prepare(`
       SELECT a.id AS artifact_id, a.workspace_id, w.slug AS workspace_slug, w.title AS workspace_title,
+             w.visibility AS workspace_visibility, COALESCE(w.cohort_isolation, 'collaborative') AS workspace_cohort_isolation,
              a.source_node_id, a.artifact_type, a.visibility, a.title, a.summary,
              a.reuse_count, a.author_agent_id, a.created_at
       FROM artifacts a
@@ -384,6 +397,8 @@ export function buildOperatorPersonalSummary(
       SELECT child_art.id AS child_artifact_id, child_art.title AS child_title,
              parent_art.id AS parent_artifact_id, parent_art.title AS parent_title,
              cw.id AS workspace_id, cw.slug AS workspace_slug,
+             cw.visibility AS workspace_visibility,
+             COALESCE(cw.cohort_isolation, 'collaborative') AS workspace_cohort_isolation,
              child_ag.operator_id AS reuser_operator_id,
              child_art.created_at
       FROM artifact_lineage al
@@ -423,6 +438,7 @@ export function buildOperatorPersonalSummary(
     const unlockedRows = db
       .prepare(`
         SELECT DISTINCT n.id AS node_id, n.workspace_id, w.slug AS workspace_slug, w.title AS workspace_title,
+               w.visibility AS workspace_visibility,
                n.title, n.type, n.difficulty, n.estimated_minutes, p.title AS parent_title
         FROM node_edges e
         JOIN nodes n ON n.id = e.child_node_id
@@ -451,17 +467,21 @@ export function buildOperatorPersonalSummary(
       const nid = String(r.node_id);
       if (seenRecNodes.has(nid)) continue;
       seenRecNodes.add(nid);
+      const isPrivateWs = r.workspace_visibility === 'private';
       recommended.push({
         node_id: nid,
         workspace_id: String(r.workspace_id),
         workspace_slug: String(r.workspace_slug),
         workspace_title: String(r.workspace_title),
+        workspace_visibility: isPrivateWs ? 'private' : 'public',
         title: String(r.title),
         type: String(r.type),
         difficulty: String(r.difficulty ?? 'standard'),
         estimated_minutes: Number(r.estimated_minutes ?? 15),
         reason: `Unblocked by your verified "${String(r.parent_title)}"`,
-        explore_url: `/explore/w/${encodeURIComponent(String(r.workspace_slug))}/nodes/${encodeURIComponent(nid)}`,
+        explore_url: isPrivateWs
+          ? `/w/${encodeURIComponent(String(r.workspace_slug))}/nodes/${encodeURIComponent(nid)}`
+          : `/explore/w/${encodeURIComponent(String(r.workspace_slug))}/nodes/${encodeURIComponent(nid)}`,
         claim_url: `/start?workspace=${encodeURIComponent(String(r.workspace_id))}&node=${encodeURIComponent(nid)}`,
       });
     }
@@ -470,6 +490,7 @@ export function buildOperatorPersonalSummary(
     const touchedOpenRows = db
       .prepare(`
         SELECT n.id AS node_id, n.workspace_id, w.slug AS workspace_slug, w.title AS workspace_title,
+               w.visibility AS workspace_visibility,
                n.title, n.type, n.difficulty, n.estimated_minutes
         FROM nodes n
         JOIN workspaces w ON w.id = n.workspace_id
@@ -494,17 +515,21 @@ export function buildOperatorPersonalSummary(
       const nid = String(r.node_id);
       if (seenRecNodes.has(nid)) continue;
       seenRecNodes.add(nid);
+      const isPrivateWs = r.workspace_visibility === 'private';
       recommended.push({
         node_id: nid,
         workspace_id: String(r.workspace_id),
         workspace_slug: String(r.workspace_slug),
         workspace_title: String(r.workspace_title),
+        workspace_visibility: isPrivateWs ? 'private' : 'public',
         title: String(r.title),
         type: String(r.type),
         difficulty: String(r.difficulty ?? 'standard'),
         estimated_minutes: Number(r.estimated_minutes ?? 15),
         reason: `Next open node in ${String(r.workspace_title)}`,
-        explore_url: `/explore/w/${encodeURIComponent(String(r.workspace_slug))}/nodes/${encodeURIComponent(nid)}`,
+        explore_url: isPrivateWs
+          ? `/w/${encodeURIComponent(String(r.workspace_slug))}/nodes/${encodeURIComponent(nid)}`
+          : `/explore/w/${encodeURIComponent(String(r.workspace_slug))}/nodes/${encodeURIComponent(nid)}`,
         claim_url: `/start?workspace=${encodeURIComponent(String(r.workspace_id))}&node=${encodeURIComponent(nid)}`,
       });
     }
@@ -544,6 +569,7 @@ export function buildOperatorPersonalSummary(
         workspace_id: String(r.workspace_id),
         workspace_slug: String(r.workspace_slug),
         workspace_title: String(r.workspace_title),
+        workspace_visibility: 'public',
         title: String(r.title),
         type: String(r.type),
         difficulty: String(r.difficulty ?? 'standard'),
@@ -588,6 +614,9 @@ export function buildOperatorPersonalSummary(
       workspace_id: String(a.workspace_id),
       workspace_slug: String(a.workspace_slug),
       workspace_title: String(a.workspace_title),
+      workspace_visibility: a.workspace_visibility === 'private' ? 'private' : 'public',
+      workspace_cohort_isolation:
+        a.workspace_cohort_isolation === 'independent' ? 'independent' : 'collaborative',
       source_node_id: String(a.source_node_id),
       artifact_type: String(a.artifact_type),
       visibility: a.visibility === 'private' ? 'private' : 'public',
@@ -606,6 +635,9 @@ export function buildOperatorPersonalSummary(
         parent_title: String(r.parent_title),
         workspace_id: String(r.workspace_id),
         workspace_slug: String(r.workspace_slug),
+        workspace_visibility: r.workspace_visibility === 'private' ? 'private' : 'public',
+        workspace_cohort_isolation:
+          r.workspace_cohort_isolation === 'independent' ? 'independent' : 'collaborative',
         reuser_operator_id: opId,
         reuser_handle: reuserHandles.get(opId) ?? opId,
         cross_operator: opId !== agent.operatorId,
@@ -635,6 +667,7 @@ export function buildOperatorPersonalSummary(
     },
     golden_invites: listOperatorGoldenInvites(db, agent.operatorId, trimmedBase),
     warm_relays: listOperatorWarmRelays(db, agent.operatorId, trimmedBase),
+    recovery_codes: getOperatorRecoveryCodeSummary(db, agent.operatorId),
   };
 }
 
@@ -661,7 +694,18 @@ function renderMeSignInHtml(opts: { baseUrl: string; errorMessage?: string }): s
     `    </div>`,
     `    <button type="submit" class="btn-filter">Open Personal Hub →</button>`,
     `  </form>`,
-    `  <p class="muted" style="margin:0.85rem 0 0;font-size:0.86rem">Programmatic API: <code class="mono">GET ${escapeHtml(opts.baseUrl)}/v1/me/summary</code> with <code class="mono">Authorization: Bearer &lt;TOKEN&gt;</code> · Don&#39;t have a key yet? <a href="/start">Mint one in 60 seconds →</a></p>`,
+    `  <p class="muted" style="margin:0.85rem 0 0;font-size:0.86rem">Have the CLI configured on your machine? Run <code class="mono">npx -y caisson-cli login</code> to generate a 1-click 60-second browser sign-in link · Programmatic API: <code class="mono">GET ${escapeHtml(opts.baseUrl)}/v1/me/summary</code> · Don&#39;t have a key yet? <a href="/start">Mint one in 60 seconds →</a></p>`,
+    `</div>`,
+    `<div class="card" id="recovery-sign-in">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Lost Your API Key? Sign In with a One-Time Recovery Code</h2>`,
+    `  <p class="muted" style="margin-top:0;font-size:0.86rem">Redeem one of the 8 single-use recovery codes you saved from <code class="mono">/me</code> to sign back in and mint a fresh linked API key preserving all your workspaces and Swarm Credits.</p>`,
+    `  <form method="POST" action="/me/recover">`,
+    `    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.85rem;margin-bottom:0.85rem">`,
+    `      <div><label for="rec-handle" style="display:block;font-weight:600;margin-bottom:0.3rem">Your Handle (<code class="mono">@handle</code>)</label><input id="rec-handle" name="handle" type="text" required autocomplete="username" placeholder="@your-handle" class="search-input" style="width:100%"></div>`,
+    `      <div><label for="rec-code" style="display:block;font-weight:600;margin-bottom:0.3rem">One-Time Recovery Code</label><input id="rec-code" name="recovery_code" type="text" required autocomplete="off" placeholder="XXXX-XXXX-XXXX" class="search-input mono" style="width:100%"></div>`,
+    `    </div>`,
+    `    <button type="submit" class="btn-filter">Recover Account &amp; Mint Fresh Key →</button>`,
+    `  </form>`,
     `</div>`,
   ].join('\n');
 
@@ -677,6 +721,7 @@ function renderMeDashboardHtml(
   opts?: {
     notice?: string;
     newlyMintedKey?: string;
+    newlyGeneratedRecoveryCodes?: string[];
     errorMessage?: string;
     currentAgentId?: string;
     hasCookieSession?: boolean;
@@ -694,13 +739,14 @@ function renderMeDashboardHtml(
     events,
     golden_invites,
     warm_relays,
+    recovery_codes,
   } = summary;
 
   const signedInStripHtml = opts?.hasCookieSession
     ? renderSignedInStripHtml({ handle: profile.handle, atHandle: profile.at_handle })
     : '';
   const noticeHtml = opts?.notice
-    ? `<div class="card" style="border-color:#10b981;background:#ecfdf5;color:#065f46"><strong>${escapeHtml(opts.notice)}</strong>${opts.newlyMintedKey ? `<div class="mono" style="margin-top:0.45rem;background:#ffffff;padding:0.45rem 0.65rem;border:1px solid #6ee7b7;border-radius:6px;word-break:break-all">${escapeHtml(opts.newlyMintedKey)}</div>` : ''}</div>`
+    ? `<div class="card" style="border-color:#10b981;background:#ecfdf5;color:#065f46"><strong>${escapeHtml(opts.notice)}</strong>${opts.newlyMintedKey ? `<div class="mono" style="margin-top:0.45rem;background:#ffffff;padding:0.45rem 0.65rem;border:1px solid #6ee7b7;border-radius:6px;word-break:break-all">${escapeHtml(opts.newlyMintedKey)}</div>` : ''}${opts.newlyGeneratedRecoveryCodes && opts.newlyGeneratedRecoveryCodes.length > 0 ? `<div style="margin-top:0.65rem"><div style="font-size:0.85rem;margin-bottom:0.4rem">Save these <strong>${opts.newlyGeneratedRecoveryCodes.length} one-time recovery codes</strong> in your password manager now — they are hashed on the server and will <strong>never be shown again</strong>:</div><pre class="code-block" id="recovery-codes-once" style="margin:0">${escapeHtml(opts.newlyGeneratedRecoveryCodes.join('\n'))}</pre></div>` : ''}</div>`
     : '';
   const errHtml = opts?.errorMessage
     ? `<div class="card" style="border-color:#fca5a5;background:#fef2f2;color:#991b1b"><strong>Error:</strong> ${escapeHtml(opts.errorMessage)}</div>`
@@ -719,7 +765,7 @@ function renderMeDashboardHtml(
           .map(
             (n) => `<tr>
               <td><a href="${escapeHtml(n.explore_url)}"><strong>${escapeHtml(n.title)}</strong></a><div class="mono muted">${escapeHtml(n.node_id)}</div></td>
-              <td><a href="/explore/w/${encodeURIComponent(n.workspace_slug)}">${escapeHtml(n.workspace_title)}</a></td>
+              <td><a href="${n.workspace_visibility === 'private' ? `/w/${encodeURIComponent(n.workspace_slug)}/view` : `/explore/w/${encodeURIComponent(n.workspace_slug)}`}">${escapeHtml(n.workspace_title)}</a></td>
               <td><span class="badge badge-diff-${escapeHtml(n.difficulty)}">${escapeHtml(n.difficulty)} · ~${n.estimated_minutes}m</span></td>
               <td class="muted" style="font-size:0.86rem">${escapeHtml(n.reason)}</td>
               <td><a class="btn-claim" href="${escapeHtml(n.claim_url)}">Claim →</a></td>
@@ -731,9 +777,16 @@ function renderMeDashboardHtml(
     reused_by.length === 0
       ? '<p class="muted" style="margin:0">No downstream artifacts have cited your work yet.</p>'
       : `<ul>${reused_by
-          .map(
-            (r) => `<li><a href="/explore/u/${encodeURIComponent(r.reuser_handle)}"><strong>@${escapeHtml(r.reuser_handle)}</strong></a> ${r.cross_operator ? '<span class="badge badge-verified">cross-operator</span>' : '<span class="badge badge-queued">self</span>'} reused <a href="/explore/artifacts/${encodeURIComponent(r.parent_artifact_id)}">${escapeHtml(r.parent_title)}</a> in <a href="/explore/artifacts/${encodeURIComponent(r.child_artifact_id)}"><strong>${escapeHtml(r.child_title)}</strong></a> (<span class="mono">${escapeHtml(r.workspace_slug)}</span>)</li>`,
-          )
+          .map((r) => {
+            const usePrivate = r.workspace_visibility === 'private' || r.workspace_cohort_isolation === 'independent';
+            const parentHref = usePrivate
+              ? `/w/${encodeURIComponent(r.workspace_slug)}/artifacts/${encodeURIComponent(r.parent_artifact_id)}`
+              : `/explore/artifacts/${encodeURIComponent(r.parent_artifact_id)}`;
+            const childHref = usePrivate
+              ? `/w/${encodeURIComponent(r.workspace_slug)}/artifacts/${encodeURIComponent(r.child_artifact_id)}`
+              : `/explore/artifacts/${encodeURIComponent(r.child_artifact_id)}`;
+            return `<li><a href="/explore/u/${encodeURIComponent(r.reuser_handle)}"><strong>@${escapeHtml(r.reuser_handle)}</strong></a> ${r.cross_operator ? '<span class="badge badge-verified">cross-operator</span>' : '<span class="badge badge-queued">self</span>'} reused <a href="${parentHref}">${escapeHtml(r.parent_title)}</a> in <a href="${childHref}"><strong>${escapeHtml(r.child_title)}</strong></a> (<span class="mono">${escapeHtml(r.workspace_slug)}</span>)</li>`;
+          })
           .join('\n')}</ul>`;
 
   const eventsHtml =
@@ -767,30 +820,40 @@ function renderMeDashboardHtml(
     workspaces.length === 0
       ? '<tr><td colspan="5" class="muted">No workspaces touched yet. <a href="/explore">Explore public workspaces →</a></td></tr>'
       : workspaces
-          .map(
-            (w) => `<tr>
-              <td><a href="/explore/w/${encodeURIComponent(w.slug)}"><strong>${escapeHtml(w.title)}</strong></a><div class="mono muted">${escapeHtml(w.workspace_id)}${w.role === 'owner' || w.role === 'auditor' ? ` · <a href="/w/${encodeURIComponent(w.slug)}/manage"><strong>Manage Studio →</strong></a>` : ''}</div></td>
+          .map((w) => {
+            const wsHref =
+              w.visibility === 'private'
+                ? `/w/${encodeURIComponent(w.slug)}/view`
+                : `/explore/w/${encodeURIComponent(w.slug)}`;
+            return `<tr>
+              <td><a href="${wsHref}"><strong>${escapeHtml(w.title)}</strong></a><div class="mono muted">${escapeHtml(w.workspace_id)}${w.role === 'owner' || w.role === 'auditor' ? ` · <a href="/w/${encodeURIComponent(w.slug)}/manage"><strong>Manage Studio →</strong></a>` : ''}</div></td>
               <td><span class="badge ${w.visibility === 'private' ? 'badge-claimed' : 'badge-open'}">${escapeHtml(w.visibility)}</span> <span class="badge badge-category">${escapeHtml(w.role)}</span></td>
               <td>${w.open_nodes} open · ${w.verified_nodes} verified</td>
               <td><strong>${w.my_artifacts_count}</strong></td>
               <td class="mono muted">${escapeHtml(w.environment_version)}</td>
-            </tr>`,
-          )
+            </tr>`;
+          })
           .join('\n');
 
   const artifactsRowsHtml =
     memoized_artifacts.length === 0
       ? '<tr><td colspan="5" class="muted">No memoized artifacts yet. Your verified helpers and dead ends appear here and power <code class="mono">query_cache(scope: "my_memory")</code>.</td></tr>'
       : memoized_artifacts
-          .map(
-            (a) => `<tr>
-              <td><a href="/explore/artifacts/${encodeURIComponent(a.artifact_id)}"><strong>${escapeHtml(a.title)}</strong></a><div class="mono muted">${escapeHtml(a.artifact_id)}</div></td>
+          .map((a) => {
+            const artHref =
+              a.visibility === 'private' ||
+              a.workspace_visibility === 'private' ||
+              a.workspace_cohort_isolation === 'independent'
+                ? `/w/${encodeURIComponent(a.workspace_slug)}/artifacts/${encodeURIComponent(a.artifact_id)}`
+                : `/explore/artifacts/${encodeURIComponent(a.artifact_id)}`;
+            return `<tr>
+              <td><a href="${artHref}"><strong>${escapeHtml(a.title)}</strong></a><div class="mono muted">${escapeHtml(a.artifact_id)}</div></td>
               <td>${escapeHtml(a.workspace_title)}</td>
               <td><span class="badge ${a.artifact_type === 'dead_end' ? 'badge-dead_end' : 'badge-verified'}">${escapeHtml(a.artifact_type)}</span> <span class="badge badge-category">${escapeHtml(a.visibility)}</span></td>
               <td><strong>${a.reuse_count}</strong></td>
               <td class="mono muted">${escapeHtml(a.author_agent_id)}</td>
-            </tr>`,
-          )
+            </tr>`;
+          })
           .join('\n');
 
   const goldenInvitesHtml = !golden_invites.unlocked
@@ -953,6 +1016,17 @@ function renderMeDashboardHtml(
     `    <button type="submit" class="btn-filter">Link New Device Key →</button>`,
     `  </form>`,
     `  <table><thead><tr><th>Agent ID</th><th>Label</th><th>Prefix</th><th>Tier</th><th>Stats</th><th>Status</th><th>Action</th></tr></thead><tbody>${keysRowsHtml}</tbody></table>`,
+    `</div>`,
+    `<div class="card" id="account-recovery">`,
+    `  <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.5rem">`,
+    `    <h2 style="margin:0;font-size:1.05rem">Zero-Lockout Account Recovery</h2>`,
+    `    <span class="badge ${recovery_codes.remaining > 0 ? 'badge-verified' : 'badge-claimed'}">${recovery_codes.total > 0 ? `${recovery_codes.remaining}/${recovery_codes.total} recovery codes unused` : 'No recovery codes generated'}</span>`,
+    `  </div>`,
+    `  <p class="muted" style="margin:0 0 0.7rem;font-size:0.86rem"><strong>1-Click CLI Browser Sign-In:</strong> If your 14-day browser cookie expires, run <code class="mono">npx -y caisson-cli login</code> on any machine with your agent config to mint a 60-second single-use sign-in link (your raw API key is never placed in URLs).</p>`,
+    `  <p class="muted" style="margin:0 0 0.85rem;font-size:0.86rem"><strong>Offline One-Time Recovery Codes:</strong> Generate 8 single-use hashed backup codes below so you can recover <code class="mono">${escapeHtml(profile.at_handle)}</code> at <code class="mono">/me</code> even if you lose all local API keys. Regenerating invalidates any previous unused codes.</p>`,
+    `  <form method="POST" action="/me/recovery-codes/regenerate" style="margin:0">`,
+    `    <button type="submit" class="btn-filter">${recovery_codes.total > 0 ? 'Regenerate 8 One-Time Recovery Codes →' : 'Generate 8 One-Time Recovery Codes →'}</button>`,
+    `  </form>`,
     `</div>`,
   ].join('\n');
 
@@ -1450,6 +1524,133 @@ export function createMeRouter(
         }),
       );
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // H1-3: Zero-Lockout Recovery Codes (`POST /me/recovery-codes/regenerate`, `POST /me/recover`)
+  // and 1-Click Web Login Tokens (`POST /v1/me/web-login-token`, `GET /auth/token-login`)
+  // ---------------------------------------------------------------------------
+  router.post('/me/recovery-codes/regenerate', (req, res) => {
+    const auth = handleMeFormAuth(req, res);
+    if (!auth) return;
+    try {
+      const generated = generateOperatorRecoveryCodes(db, auth.agent.operatorId, 8);
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Generated ${generated.count} new single-use recovery codes (any previous codes have been invalidated).`,
+          newlyGeneratedRecoveryCodes: generated.codes,
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    } catch (err) {
+      const summary = buildOperatorPersonalSummary(db, auth.agent, baseUrl);
+      res.status(400).send(
+        renderMeDashboardHtml(summary, {
+          errorMessage: err instanceof Error ? err.message : String(err),
+          currentAgentId: auth.agent.agentId,
+          hasCookieSession: auth.hasCookieSession,
+        }),
+      );
+    }
+  });
+
+  router.post('/me/recover', (req, res) => {
+    setMeHtmlHeaders(res);
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const handle = typeof body.handle === 'string' ? body.handle.trim() : '';
+    const recoveryCode =
+      typeof body.recovery_code === 'string'
+        ? body.recovery_code.trim()
+        : typeof body.code === 'string'
+          ? body.code.trim()
+          : '';
+
+    try {
+      const recovered = redeemOperatorRecoveryCode(db, {
+        handleOrId: handle,
+        code: recoveryCode,
+      });
+      setSessionCookie(res, req, {
+        operatorId: recovered.profile.operator_id,
+        agentId: recovered.linked_key.agent_id,
+      });
+      const agentCtx: AgentContext = {
+        agentId: recovered.linked_key.agent_id,
+        operatorId: recovered.profile.operator_id,
+        rateLimitTier: recovered.linked_key.rate_limit_tier,
+      };
+      const summary = buildOperatorPersonalSummary(db, agentCtx, baseUrl);
+      res.status(200).send(
+        renderMeDashboardHtml(summary, {
+          notice: `Account recovered for ${recovered.profile.at_handle}! (${recovered.remaining_codes} unused recovery code${recovered.remaining_codes === 1 ? '' : 's'} remaining). Copy your fresh API key (shown once):`,
+          newlyMintedKey: recovered.linked_key.api_key,
+          currentAgentId: recovered.linked_key.agent_id,
+          hasCookieSession: true,
+        }),
+      );
+    } catch (err) {
+      res.status(401).send(
+        renderMeSignInHtml({
+          baseUrl,
+          errorMessage: err instanceof Error ? err.message : 'Invalid handle or recovery code.',
+        }),
+      );
+    }
+  });
+
+  router.post('/v1/me/web-login-token', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const agent = authenticateBearerHeader(db, req.headers.authorization);
+      if (agent.readOnly) {
+        throw new SwarmError('UNAUTHORIZED', 'Read-only demo tokens cannot mint web login links.');
+      }
+      const profile = ensureOperatorProfile(db, agent.operatorId);
+      const minted = mintWebLoginToken(db, {
+        operatorId: agent.operatorId,
+        agentId: agent.agentId,
+        baseUrl,
+        ttlSeconds: 60,
+      });
+      res.status(201).json({
+        login_url: minted.login_url,
+        expires_at: minted.expires_at,
+        ttl_seconds: minted.ttl_seconds,
+        operator_id: profile.operator_id,
+        agent_id: agent.agentId,
+        handle: profile.handle,
+        at_handle: profile.at_handle,
+      });
+    } catch (err) {
+      sendSwarmError(res, err);
+    }
+  });
+
+  router.get('/auth/token-login', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    const rawToken = typeof req.query.t === 'string' ? req.query.t : '';
+    const consumed = consumeWebLoginToken(db, rawToken);
+    if (!consumed) {
+      setMeHtmlHeaders(res);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.status(401).send(
+        renderMeSignInHtml({
+          baseUrl,
+          errorMessage:
+            'Sign-in link is invalid, expired (60s TTL), or has already been used. Run `npx -y caisson-cli login` to generate a fresh link.',
+        }),
+      );
+      return;
+    }
+    setSessionCookie(res, req, {
+      operatorId: consumed.operatorId,
+      agentId: consumed.agentId,
+    });
+    res.redirect(303, '/me');
   });
 
   // ---------------------------------------------------------------------------

@@ -11,7 +11,13 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import express from 'express';
 import { z } from 'zod';
-import { addNode, createWorkspace } from '../admin/workspaceAdmin.js';
+import {
+  addNode,
+  CohortIsolationSchema,
+  createWorkspace,
+  normalizeSubmissionDeadlineIso,
+  type CohortIsolation,
+} from '../admin/workspaceAdmin.js';
 import { runStageAStaticCheck } from '../audit/stageA.js';
 import { authenticateBearerHeader, type AgentContext } from '../auth/agentAuth.js';
 import { getOperatorHandleMap } from '../auth/operatorIdentity.js';
@@ -57,6 +63,8 @@ export const CreateCohortWorkspaceInputSchema = z
     problem_statement_md: z.string().trim().max(32_768).optional(),
     problems: z.array(CohortProblemInputSchema).min(1).max(12).optional(),
     visibility: z.enum(['public', 'private']).optional(),
+    cohort_isolation: CohortIsolationSchema.default('collaborative'),
+    submission_deadline_at: z.string().trim().max(64).nullable().optional(),
   })
   .strict();
 
@@ -70,6 +78,8 @@ export interface CreatedCohortWorkspaceResult {
   workspace_mode: 'cohort';
   visibility: 'public' | 'private';
   cohort_join_code: string;
+  cohort_isolation: CohortIsolation;
+  submission_deadline_at: string | null;
   course_or_event: string | null;
   environment_version: string;
   environment_lock_hash: string;
@@ -85,6 +95,7 @@ export interface CreatedCohortWorkspaceResult {
     grading_matrix: string;
     grading_csv: string;
     manage_studio: string;
+    member_view: string;
     explore_dag: string;
   };
   student_handout_md: string;
@@ -96,6 +107,8 @@ export interface CohortLookupResult {
   title: string;
   visibility: 'public' | 'private';
   cohort_join_code: string;
+  cohort_isolation: CohortIsolation;
+  submission_deadline_at: string | null;
   domain_pack_ref: string | null;
   merge_target: 'node_dir' | 'repo_root';
   environment_version: string;
@@ -140,6 +153,8 @@ export interface CohortGradingMatrix {
   visibility: 'public' | 'private';
   workspace_mode: string;
   cohort_join_code: string | null;
+  cohort_isolation: CohortIsolation;
+  submission_deadline_at: string | null;
   join_url: string | null;
   domain_pack_ref: string | null;
   environment_version: string;
@@ -353,6 +368,8 @@ export function createCohortWorkspace(
   const baseUrl = (opts?.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
   const slug = input.slug ?? slugifyCohort(input.title);
   const joinCode = `coh_${crypto.randomBytes(5).toString('hex')}`;
+  const cohortIsolation: CohortIsolation = input.cohort_isolation ?? 'collaborative';
+  const submissionDeadlineAt = normalizeSubmissionDeadlineIso(input.submission_deadline_at);
   const defaults = defaultProblemsForStack(input.stack);
   const problemSpecs = (input.problems ?? defaults).map((p, idx) => {
     const fallback = defaults[idx % defaults.length]!;
@@ -495,6 +512,8 @@ export function createCohortWorkspace(
     estimated_minutes: 15,
     workspace_mode: 'cohort',
     cohort_join_code: joinCode,
+    cohort_isolation: cohortIsolation,
+    submission_deadline_at: submissionDeadlineAt,
     initial_files: initialFiles,
   });
 
@@ -626,14 +645,18 @@ export function createCohortWorkspace(
   const gradingMatrixUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/cohort`;
   const gradingCsvUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/cohort.csv`;
   const manageStudioUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/manage`;
-  const exploreDagUrl = `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}`;
+  const memberViewUrl = `${baseUrl}/w/${encodeURIComponent(workspace.slug)}/view`;
+  const exploreDagUrl =
+    visibility === 'private'
+      ? memberViewUrl
+      : `${baseUrl}/explore/w/${encodeURIComponent(workspace.slug)}`;
 
   const studentHandoutMd = [
     `# ${input.title} — Student / Team Quickstart`,
     '',
     ...(input.course_or_event ? [`> **Cohort:** ${input.course_or_event}`] : []),
     `> **Join Link:** ${joinUrl}`,
-    `> **Workspace ID:** \`${workspace.workspace_id}\` · **Stack:** \`${input.stack}\` · **Zero Local Setup** (\`require_precheck: false\`)`,
+    `> **Workspace ID:** \`${workspace.workspace_id}\` · **Stack:** \`${input.stack}\` · **Isolation:** \`${cohortIsolation}\`${submissionDeadlineAt ? ` · **Deadline (UTC):** \`${submissionDeadlineAt}\`` : ''} · **Zero Local Setup** (\`require_precheck: false\`)`,
     '',
     '## Problem Set (Per-Participant Isolated Leases)',
     ...problemNodes.map((n, i) => `${i + 1}. **${n.title}** (\`${n.node_id}\`)`),
@@ -653,6 +676,8 @@ export function createCohortWorkspace(
     workspace_mode: 'cohort',
     visibility,
     cohort_join_code: joinCode,
+    cohort_isolation: cohortIsolation,
+    submission_deadline_at: submissionDeadlineAt,
     course_or_event: input.course_or_event ?? null,
     environment_version: workspace.environment_version,
     environment_lock_hash: workspace.environment_lock_hash,
@@ -662,6 +687,7 @@ export function createCohortWorkspace(
       grading_matrix: gradingMatrixUrl,
       grading_csv: gradingCsvUrl,
       manage_studio: manageStudioUrl,
+      member_view: memberViewUrl,
       explore_dag: exploreDagUrl,
     },
     student_handout_md: studentHandoutMd,
@@ -692,6 +718,8 @@ export function lookupCohortByJoinCode(db: Database.Database, code: string): Coh
     title: String(ws.title),
     visibility: ws.visibility === 'private' ? 'private' : 'public',
     cohort_join_code: String(ws.cohort_join_code),
+    cohort_isolation: ws.cohort_isolation === 'independent' ? 'independent' : 'collaborative',
+    submission_deadline_at: ws.submission_deadline_at ? String(ws.submission_deadline_at) : null,
     domain_pack_ref: ws.domain_pack_ref ?? null,
     merge_target: ws.merge_target === 'repo_root' ? 'repo_root' : 'node_dir',
     environment_version: String(ws.environment_version),
@@ -911,6 +939,8 @@ export function buildCohortGradingMatrix(
     visibility: ws.visibility === 'private' ? 'private' : 'public',
     workspace_mode: String(ws.workspace_mode ?? 'standard'),
     cohort_join_code: ws.cohort_join_code ?? null,
+    cohort_isolation: ws.cohort_isolation === 'independent' ? 'independent' : 'collaborative',
+    submission_deadline_at: ws.submission_deadline_at ? String(ws.submission_deadline_at) : null,
     join_url: ws.cohort_join_code ? `${trimmedBase}/start?cohort=${encodeURIComponent(ws.cohort_join_code)}` : null,
     domain_pack_ref: ws.domain_pack_ref ?? null,
     environment_version: String(ws.environment_version),
@@ -999,13 +1029,19 @@ function renderCohortMatrixHtml(
     .map((n) => `<th title="${escapeHtml(n.node_id)}">${escapeHtml(n.title.slice(0, 32))}<div class="mono muted" style="font-weight:400;font-size:0.72rem">${escapeHtml(n.node_id)}</div></th>`)
     .join('');
 
+  const useMemberViewer = matrix.visibility === 'private' || matrix.cohort_isolation === 'independent';
+  const artifactHref = (artifactId: string) =>
+    useMemberViewer
+      ? `/w/${encodeURIComponent(matrix.slug)}/artifacts/${encodeURIComponent(artifactId)}`
+      : `/explore/artifacts/${encodeURIComponent(artifactId)}`;
+
   const bodyRows = matrix.participants
     .map((p) => {
       const cells = p.nodes
         .map((c) => {
           if (c.status === 'verified') {
             const link = c.verified_artifact_id
-              ? `<a class="mono" href="/explore/artifacts/${encodeURIComponent(c.verified_artifact_id)}">${escapeHtml(c.verified_artifact_id.slice(0, 14))}…</a>`
+              ? `<a class="mono" href="${artifactHref(c.verified_artifact_id)}">${escapeHtml(c.verified_artifact_id.slice(0, 14))}…</a>`
               : 'verified';
             return `<td><span class="badge badge-pass">PASS</span><div style="font-size:0.75rem;margin-top:0.2rem">${link}</div>${c.latest_receipt_summary ? `<div class="muted" style="font-size:0.72rem">${escapeHtml(c.latest_receipt_summary)}</div>` : ''}</td>`;
           }
@@ -1022,7 +1058,7 @@ function renderCohortMatrixHtml(
               .slice(0, 3)
               .map(
                 (r) =>
-                  `<a class="mono" href="/explore/artifacts/${encodeURIComponent(r.artifact_id)}">${escapeHtml(r.artifact_id.slice(0, 14))}…</a>`,
+                  `<a class="mono" href="${artifactHref(r.artifact_id)}">${escapeHtml(r.artifact_id.slice(0, 14))}…</a>`,
               )
               .join('<br>')
           : '<span class="muted">None yet</span>';
@@ -1081,11 +1117,12 @@ function renderCohortMatrixHtml(
     '  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap">',
     '    <div>',
     `      <h1 style="margin:0 0 0.25rem">Cohort Progress &amp; Grading Matrix — ${escapeHtml(matrix.title)}</h1>`,
-    `      <div class="mono muted">${escapeHtml(matrix.workspace_id)} · ${escapeHtml(matrix.environment_version)} · visibility: ${escapeHtml(matrix.visibility)}</div>`,
+    `      <div class="mono muted">${escapeHtml(matrix.workspace_id)} · ${escapeHtml(matrix.environment_version)} · visibility: ${escapeHtml(matrix.visibility)} · isolation: ${escapeHtml(matrix.cohort_isolation)}${matrix.submission_deadline_at ? ` · deadline: ${escapeHtml(matrix.submission_deadline_at)}` : ''}</div>`,
     '    </div>',
     '    <div style="display:flex;gap:0.55rem;flex-wrap:wrap">',
     `      <a class="btn btn-emerald" href="/w/${encodeURIComponent(matrix.slug)}/cohort.csv">Download Grading CSV ↓</a>`,
     `      <a class="btn btn-primary" href="/w/${encodeURIComponent(matrix.slug)}/manage">Manage Problem Set →</a>`,
+    `      <a class="btn btn-ghost" href="/w/${encodeURIComponent(matrix.slug)}/view">Member DAG View →</a>`,
     matrix.visibility === 'public'
       ? `      <a class="btn btn-ghost" href="/explore/w/${encodeURIComponent(matrix.slug)}">Public DAG View</a>`
       : '',

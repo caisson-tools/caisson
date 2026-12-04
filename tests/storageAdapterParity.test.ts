@@ -93,7 +93,12 @@ class InProcessPgHarness implements PgPoolLike {
       /golden_invites/i.test(trimmed) ||
       /workspace_mode/i.test(trimmed) ||
       /cohort_join_code/i.test(trimmed) ||
-      /score_direction/i.test(trimmed)
+      /score_direction/i.test(trimmed) ||
+      /cohort_isolation/i.test(trimmed) ||
+      /operator_recovery_codes/i.test(trimmed) ||
+      /web_login_tokens/i.test(trimmed) ||
+      /usd_payout_requests/i.test(trimmed) ||
+      /node_proposals/i.test(trimmed)
     ) {
       // Schema already initialized via SQLite parity tables; accept PG DDL cleanly
       return { rows: [], rowCount: 0 };
@@ -260,6 +265,8 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
     const netSql = fs.readFileSync(path.join(pgDir, '008_network_invites.sql'), 'utf8');
     const optCohortPgSql = fs.readFileSync(path.join(pgDir, '009_cohorts_and_optimization.sql'), 'utf8');
     const optCohortSqliteSql = fs.readFileSync(path.resolve('./migrations/009_cohorts_and_optimization.sql'), 'utf8');
+    const lifePgSql = fs.readFileSync(path.join(pgDir, '010_lifecycle_and_isolation.sql'), 'utf8');
+    const lifeSqliteSql = fs.readFileSync(path.resolve('./migrations/010_lifecycle_and_isolation.sql'), 'utf8');
 
     expect(initSql).toContain('CREATE EXTENSION IF NOT EXISTS vector');
     expect(initSql).toContain('USING hnsw (embedding vector_cosine_ops)');
@@ -288,6 +295,15 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
       expect(sql).toContain('best_score');
       expect(sql).toContain('best_artifact_id');
       expect(sql).toContain('idx_workspaces_cohort_join_code');
+    }
+    for (const sql of [lifePgSql, lifeSqliteSql]) {
+      expect(sql).toContain('cohort_isolation');
+      expect(sql).toContain('submission_deadline_at');
+      expect(sql).toContain('archived_at');
+      expect(sql).toContain('operator_recovery_codes');
+      expect(sql).toContain('web_login_tokens');
+      expect(sql).toContain('usd_payout_requests');
+      expect(sql).toContain('node_proposals');
     }
   });
 
@@ -514,6 +530,7 @@ describe('E3-1: Storage Adapter Layer + PostgreSQL & pgvector Migration', () => 
         '007_operator_identity.sql',
         '008_network_invites.sql',
         '009_cohorts_and_optimization.sql',
+        '010_lifecycle_and_isolation.sql',
       ]);
       await runParitySuite(pgAdapter, pgHarness);
     } finally {

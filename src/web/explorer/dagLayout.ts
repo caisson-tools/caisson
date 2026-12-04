@@ -205,7 +205,11 @@ export function computeDagLayout(
 /**
  * Renders a clickable inline SVG DAG with status pills and typed edge markers.
  */
-export function renderDagSvg(layout: DagLayoutResult, workspaceSlug: string): string {
+export function renderDagSvg(
+  layout: DagLayoutResult,
+  workspaceSlug: string,
+  opts?: { nodeHrefBuilder?: (nodeId: string) => string },
+): string {
   if (layout.nodes.length === 0) {
     return '<div class="empty-state">No DAG nodes registered in this workspace yet.</div>';
   }
@@ -218,7 +222,9 @@ export function renderDagSvg(layout: DagLayoutResult, workspaceSlug: string): st
 
   const nodeCards = layout.nodes.map((n) => {
     const palette = STATUS_COLORS[n.status] ?? STATUS_COLORS.open;
-    const href = `/explore/w/${encodeURIComponent(workspaceSlug)}/nodes/${encodeURIComponent(n.id)}`;
+    const href = opts?.nodeHrefBuilder
+      ? opts.nodeHrefBuilder(n.id)
+      : `/explore/w/${encodeURIComponent(workspaceSlug)}/nodes/${encodeURIComponent(n.id)}`;
     return [
       `<a href="${href}" class="dag-node-link">`,
       `  <g transform="translate(${n.x}, ${n.y})">`,

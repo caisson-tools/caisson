@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
@@ -27,8 +28,8 @@ import {
 } from './connect.js';
 import { formatDoctorReport, runCaissonDoctor } from './doctor.js';
 import { formatWorkspaceInviteCard } from './inviteCard.js';
-import { resolveProxyToken, startMcpStdioProxy } from './mcpProxy.js';
-import { CaissonRemoteClient } from './remoteClient.js';
+import { createHttp2Fetch, resolveProxyToken, startMcpStdioProxy } from './mcpProxy.js';
+import { CaissonRemoteClient, normalizeApiBaseUrl } from './remoteClient.js';
 
 const sha256File = (p: string): string =>
   crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -76,6 +77,195 @@ export interface RunCliAsyncOptions {
   customFetch?: typeof globalThis.fetch;
   cwd?: string;
   homeDir?: string;
+}
+
+export interface DiscoveredLocalToken {
+  token: string;
+  source: string;
+}
+
+function extractTokenFromMcpJson(raw: string): string | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, any>;
+    const caisson = parsed?.mcpServers?.caisson;
+    if (!caisson || typeof caisson !== 'object') return null;
+    const authHeader = caisson.headers?.Authorization ?? caisson.headers?.authorization;
+    if (typeof authHeader === 'string' && authHeader.trim().startsWith('Bearer ')) {
+      const tok = authHeader.trim().slice(7).trim();
+      if (tok && tok !== '<YOUR_AGENT_API_KEY>' && tok !== '<YOUR_CAISSON_API_KEY>') return tok;
+    }
+    const envTok = caisson.env?.CAISSON_API_TOKEN ?? caisson.env?.CAISSON_PILOT_TOKEN;
+    if (typeof envTok === 'string' && envTok.trim() && !envTok.includes('<YOUR_')) {
+      return envTok.trim();
+    }
+  } catch {
+    // ignore malformed config
+  }
+  return null;
+}
+
+function extractTokenFromCodexToml(raw: string): string | null {
+  const sectionMatch = /\[mcp_servers\.caisson\.env\]([\s\S]*?)(?:\n\[|$)/.exec(
+    raw.replace(/\r\n/g, '\n'),
+  );
+  if (!sectionMatch?.[1]) return null;
+  const tokMatch = /CAISSON_API_TOKEN\s*=\s*["']([^"']+)["']/.exec(sectionMatch[1]);
+  const tok = tokMatch?.[1]?.trim();
+  if (tok && !tok.includes('<YOUR_')) return tok;
+  return null;
+}
+
+/**
+ * Discovers the user's configured Caisson API token from CLI flags, environment variables,
+ * or local MCP client configuration files (`.mcp.json`, `.cursor/mcp.json`, Antigravity, Codex, Claude).
+ */
+export function discoverLocalApiToken(opts: {
+  token?: string;
+  tokenEnv?: string;
+  configPath?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  homeDir?: string;
+}): DiscoveredLocalToken | null {
+  const direct = resolveProxyToken({ token: opts.token, tokenEnv: opts.tokenEnv, env: opts.env });
+  if (direct) {
+    return {
+      token: direct,
+      source: opts.token ? '--token' : opts.tokenEnv ? `env:${opts.tokenEnv}` : 'env:CAISSON_API_TOKEN',
+    };
+  }
+
+  const cwd = opts.cwd ?? process.cwd();
+  const home = opts.homeDir ?? os.homedir();
+  const candidates: string[] = opts.configPath
+    ? [path.resolve(opts.configPath)]
+    : [
+        path.join(cwd, '.mcp.json'),
+        path.join(cwd, '.cursor', 'mcp.json'),
+        path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
+        path.join(home, '.codex', 'config.toml'),
+        path.join(home, '.claude.json'),
+      ];
+
+  for (const filePath of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const tok = filePath.endsWith('.toml')
+        ? extractTokenFromCodexToml(raw)
+        : extractTokenFromMcpJson(raw);
+      if (tok) {
+        return { token: tok, source: filePath };
+      }
+    } catch {
+      // ignore unreadable files
+    }
+  }
+  return null;
+}
+
+export interface CaissonLoginReport {
+  ok: boolean;
+  login_url: string;
+  expires_at: string;
+  ttl_seconds: number;
+  operator_id: string;
+  agent_id: string;
+  handle: string;
+  at_handle: string;
+  token_source: string;
+}
+
+export async function runCaissonLogin(opts: {
+  url?: string;
+  token?: string;
+  tokenEnv?: string;
+  configPath?: string;
+  timeoutMs?: number;
+  allowHttp1?: boolean;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  homeDir?: string;
+  tlsOptions?: tls.ConnectionOptions;
+  customFetch?: typeof globalThis.fetch;
+}): Promise<CaissonLoginReport> {
+  const found = discoverLocalApiToken({
+    token: opts.token,
+    tokenEnv: opts.tokenEnv,
+    configPath: opts.configPath,
+    env: opts.env,
+    cwd: opts.cwd,
+    homeDir: opts.homeDir,
+  });
+  if (!found) {
+    throw new Error(
+      'No Caisson API token found in --token, CAISSON_API_TOKEN, or local MCP client configs (.mcp.json, .cursor/mcp.json, ~/.gemini/antigravity/mcp_config.json, ~/.codex/config.toml). Pass --token <KEY> or run `npx -y caisson-cli connect`.',
+    );
+  }
+
+  const baseUrl = normalizeApiBaseUrl(
+    opts.url ?? opts.env?.CAISSON_API_URL ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools',
+  );
+  const endpoint = `${baseUrl}/v1/me/web-login-token`;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+
+  const h2 = opts.customFetch
+    ? null
+    : createHttp2Fetch({ allowHttp1: opts.allowHttp1, tlsOptions: opts.tlsOptions });
+  const fetchFn = opts.customFetch ?? h2!.fetch;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${found.token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let body: any = {};
+    try {
+      body = text ? JSON.parse(text) : {};
+    } catch {
+      body = { raw: text };
+    }
+    if (!res.ok) {
+      const msg = body?.error?.message ?? body?.message ?? `HTTP ${res.status}`;
+      throw new Error(`POST ${endpoint} failed (${res.status}): ${msg}`);
+    }
+    return {
+      ok: true,
+      login_url: String(body.login_url),
+      expires_at: String(body.expires_at),
+      ttl_seconds: Number(body.ttl_seconds ?? 60),
+      operator_id: String(body.operator_id),
+      agent_id: String(body.agent_id),
+      handle: String(body.handle),
+      at_handle: String(body.at_handle),
+      token_source: found.source,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (h2) await h2.close();
+  }
+}
+
+export function formatLoginReport(report: CaissonLoginReport): string {
+  return [
+    `Caisson 1-Click Browser Sign-In (${report.at_handle})`,
+    `  Token source : ${report.token_source}`,
+    `  Expires in   : ${report.ttl_seconds}s (${report.expires_at})`,
+    '',
+    'Open this single-use link in your browser to sign in to /me:',
+    `  ${report.login_url}`,
+    '',
+    '(Your raw API key is never placed in the URL; this link expires after 1 use or 60s.)',
+  ].join('\n');
 }
 
 /**
@@ -498,6 +688,35 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
     return null;
   }
 
+  if (cmd === 'login' || cmd === 'web') {
+    const url = flag('--web-url') ?? flag('--url') ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools';
+    const timeoutRaw = flag('--timeout');
+    const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+      io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+      return 2;
+    }
+    const asJson = args.includes('--json');
+
+    runCaissonLogin({
+      url,
+      token: flag('--token'),
+      tokenEnv: flag('--token-env'),
+      configPath: flag('--config-path'),
+      timeoutMs,
+      allowHttp1: args.includes('--allow-http1'),
+    })
+      .then((report) => {
+        io.stdout(asJson ? JSON.stringify(report, null, 2) : formatLoginReport(report));
+        process.exit(0);
+      })
+      .catch((err) => {
+        io.stderr(`[caisson login] Error: ${err instanceof Error ? err.message : String(err)}`);
+        process.exit(1);
+      });
+    return null;
+  }
+
   if (cmd === 'doctor') {
     const url = flag('--url') ?? process.env.CAISSON_API_URL ?? 'https://api.caisson.tools/mcp';
     const webUrl = flag('--web-url');
@@ -906,6 +1125,7 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
     [
       'Commands:',
       '  caisson connect [--client claude-code|cursor|antigravity|codex|windows-proxy|generic] [--handle <name>] [--workspace <ws_id>] [--token <KEY> [--link [--device <label>]] | --new] [--url <URL>] [--apply] [--config-path <path>] [--proxy] [--skip-doctor] [--json]',
+      '  caisson login (alias: web) [--url <URL>] [--token <KEY> | --token-env <VAR> | --config-path <path>] [--allow-http1] [--json]',
       '  caisson doctor [--url <URL>] [--token <KEY> | --token-env <VAR>] [--workspace <ws_id>] [--web-url <URL>] [--allow-http1] [--json]',
       '  caisson config --url <URL> --token <KEY> [--proxy]',
       '  caisson proxy --url <URL> [--token <KEY> | --token-env <VAR>] [--timeout <ms>] [--allow-http1]',
@@ -994,6 +1214,40 @@ export async function runCliAsync(
       return report.ok ? 0 : 1;
     } catch (err) {
       io.stderr(`[caisson connect] Error: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  }
+
+  if (args[0] === 'login' || args[0] === 'web') {
+    const flag = makeFlagGetter(args);
+    const env = extra?.env ?? process.env;
+    const url = flag('--web-url') ?? flag('--url') ?? env.CAISSON_API_URL ?? 'https://api.caisson.tools';
+    const timeoutRaw = flag('--timeout');
+    const timeoutMs = timeoutRaw ? Number(timeoutRaw) : 15_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
+      io.stderr('Invalid --timeout value (expected milliseconds >= 1000).');
+      return 2;
+    }
+    const asJson = args.includes('--json');
+
+    try {
+      const report = await runCaissonLogin({
+        url,
+        token: flag('--token'),
+        tokenEnv: flag('--token-env'),
+        configPath: flag('--config-path'),
+        timeoutMs,
+        allowHttp1: args.includes('--allow-http1'),
+        env,
+        cwd: extra?.cwd,
+        homeDir: extra?.homeDir,
+        tlsOptions: extra?.tlsOptions,
+        customFetch: extra?.customFetch,
+      });
+      io.stdout(asJson ? JSON.stringify(report, null, 2) : formatLoginReport(report));
+      return 0;
+    } catch (err) {
+      io.stderr(`[caisson login] Error: ${err instanceof Error ? err.message : String(err)}`);
       return 1;
     }
   }

@@ -27,7 +27,12 @@ import { getActiveBountyForNode } from '../../economy/bountyEngine.js';
 import { getOperatorAccount } from '../../economy/scLedger.js';
 import { formatUsdBadge } from '../bountyWebRoutes.js';
 import { SwarmError } from '../../types/errors.js';
-import { getArtifactLineage } from '../../memo/artifactIndex.js';
+import {
+  getArtifactLineage,
+  isArtifactVisibleUnderCohortIsolation,
+  PUBLIC_COHORT_ISOLATION_SQL,
+  PUBLIC_RUN_COHORT_ISOLATION_SQL,
+} from '../../memo/artifactIndex.js';
 import {
   computeOperatorBadges,
   hasPublicOperatorFootprint,
@@ -136,7 +141,7 @@ function safeParseJson(raw: unknown): Record<string, any> {
   }
 }
 
-function extractProofReceiptMeta(params: {
+export function extractProofReceiptMeta(params: {
   domainPackRef: string | null;
   verifierConfigRaw: unknown;
   verifierResultRaw: unknown;
@@ -620,6 +625,7 @@ function listPublicWorkspaceRecentRuns(
       LEFT JOIN agent_identities a ON a.id = r.agent_id
       LEFT JOIN artifacts pub_art ON pub_art.id = r.artifact_id AND pub_art.visibility = 'public'
       WHERE r.workspace_id = ? AND w.visibility = 'public'
+        AND ${PUBLIC_RUN_COHORT_ISOLATION_SQL}
       ORDER BY r.created_at DESC, r.id DESC
       LIMIT ?
     `)
@@ -660,10 +666,12 @@ export function buildPublicDagPayload(db: Database.Database, slugOrId: string) {
 
   const deadEnds = db
     .prepare(
-      `SELECT id, source_node_id, summary, verifier_hash, created_at
-       FROM artifacts
-       WHERE workspace_id = ? AND artifact_type = 'dead_end' AND visibility = 'public'
-       ORDER BY created_at DESC LIMIT 25`,
+      `SELECT a.id, a.source_node_id, a.summary, a.verifier_hash, a.created_at
+       FROM artifacts a
+       JOIN workspaces w ON w.id = a.workspace_id
+       WHERE a.workspace_id = ? AND a.artifact_type = 'dead_end' AND a.visibility = 'public'
+         AND ${PUBLIC_COHORT_ISOLATION_SQL}
+       ORDER BY a.created_at DESC LIMIT 25`,
     )
     .all(ws.id) as any[];
 
@@ -1145,19 +1153,23 @@ export function renderNodeProofViewerHtml(
 
   const artifacts = db
     .prepare(
-      `SELECT id, artifact_type, title, summary, reuse_count, verifier_hash, created_at
-       FROM artifacts
-       WHERE workspace_id = ? AND source_node_id = ? AND visibility = 'public'
-       ORDER BY created_at DESC`,
+      `SELECT a.id, a.artifact_type, a.title, a.summary, a.reuse_count, a.verifier_hash, a.created_at
+       FROM artifacts a
+       JOIN workspaces w ON w.id = a.workspace_id
+       WHERE a.workspace_id = ? AND a.source_node_id = ? AND a.visibility = 'public'
+         AND ${PUBLIC_COHORT_ISOLATION_SQL}
+       ORDER BY a.created_at DESC`,
     )
     .all(ws.id, node.id) as any[];
 
   const latestPassRun = db
     .prepare(
-      `SELECT id, verifier_result, compute_ms, verifier_hash, completed_at
-       FROM verification_runs
-       WHERE workspace_id = ? AND node_id = ? AND status = 'pass'
-       ORDER BY completed_at DESC, created_at DESC
+      `SELECT r.id, r.verifier_result, r.compute_ms, r.verifier_hash, r.completed_at
+       FROM verification_runs r
+       JOIN workspaces w ON w.id = r.workspace_id
+       WHERE r.workspace_id = ? AND r.node_id = ? AND r.status = 'pass'
+         AND ${PUBLIC_RUN_COHORT_ISOLATION_SQL}
+       ORDER BY r.completed_at DESC, r.created_at DESC
        LIMIT 1`,
     )
     .get(ws.id, node.id) as any;
@@ -1428,6 +1440,7 @@ export function renderArtifactAttributionHtml(
       JOIN workspaces w ON w.id = a.workspace_id
       LEFT JOIN nodes n ON n.id = a.source_node_id AND n.workspace_id = a.workspace_id
       WHERE a.id = ? AND a.visibility = 'public' AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
     `)
     .get(artifactId) as any;
   if (!art) return null;
@@ -1723,6 +1736,7 @@ export function buildPublicRunPayload(
       LEFT JOIN agent_identities a ON a.id = r.agent_id
       LEFT JOIN artifacts pub_art ON pub_art.id = r.artifact_id AND pub_art.visibility = 'public'
       WHERE r.id = ? AND w.visibility = 'public'
+        AND ${PUBLIC_RUN_COHORT_ISOLATION_SQL}
     `)
     .get(runId) as any;
 
@@ -2140,6 +2154,7 @@ export function buildPublicContributorProfilePayload(
       WHERE ag.operator_id = ?
         AND a.visibility = 'public'
         AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
         AND a.artifact_type <> 'dead_end'
       ORDER BY a.reuse_count DESC, a.created_at DESC, a.id ASC
       LIMIT 50
@@ -2156,6 +2171,7 @@ export function buildPublicContributorProfilePayload(
       WHERE ag.operator_id = ?
         AND a.visibility = 'public'
         AND w.visibility = 'public'
+        AND ${PUBLIC_COHORT_ISOLATION_SQL}
         AND a.artifact_type = 'dead_end'
       ORDER BY a.created_at DESC, a.id ASC
       LIMIT 30
@@ -2512,9 +2528,9 @@ export function buildArtifactPatch(
 ): { patch: string; filename: string; visibility: 'public' | 'private' } | null {
   const row = db
     .prepare(`
-      SELECT a.id, a.workspace_id, a.visibility AS art_visibility, a.payload_uri,
+      SELECT a.id, a.workspace_id, a.author_agent_id, a.visibility AS art_visibility, a.payload_uri,
              w.slug AS workspace_slug, w.visibility AS ws_visibility,
-             w.owner_operator_id, w.git_repo_uri
+             w.owner_operator_id, w.git_repo_uri, w.cohort_isolation
       FROM artifacts a
       JOIN workspaces w ON w.id = a.workspace_id
       WHERE a.id = ?
@@ -2526,21 +2542,32 @@ export function buildArtifactPatch(
 
   if (opts.publicOnly) {
     if (!isPublic) return null;
-  } else if (!isPublic) {
-    const agent = opts.agent;
-    if (!agent || agent.readOnly) return null;
-    const isOwner = row.owner_operator_id === agent.operatorId;
-    const isMember = Boolean(
-      db
-        .prepare(
-          `SELECT 1 FROM workspace_members wm
-           JOIN agent_identities ag ON ag.id = wm.agent_id
-           WHERE wm.workspace_id = ? AND (wm.agent_id = ? OR (ag.operator_id = ? AND ag.revoked_at IS NULL))
-           LIMIT 1`,
-        )
-        .get(row.workspace_id, agent.agentId, agent.operatorId),
-    );
-    if (!isOwner && !isMember) return null;
+    if (!isArtifactVisibleUnderCohortIsolation(db, row, undefined)) return null;
+  } else {
+    if (!isPublic) {
+      const agent = opts.agent;
+      if (!agent || agent.readOnly) return null;
+      const isOwner = row.owner_operator_id === agent.operatorId;
+      const isMember = Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM workspace_members wm
+             JOIN agent_identities ag ON ag.id = wm.agent_id
+             WHERE wm.workspace_id = ? AND (wm.agent_id = ? OR (ag.operator_id = ? AND ag.revoked_at IS NULL))
+             LIMIT 1`,
+          )
+          .get(row.workspace_id, agent.agentId, agent.operatorId),
+      );
+      if (!isOwner && !isMember) return null;
+    }
+    const viewer = opts.agent
+      ? {
+          agentId: opts.agent.agentId,
+          operatorId: opts.agent.readOnly ? null : opts.agent.operatorId,
+          readOnly: Boolean(opts.agent.readOnly),
+        }
+      : undefined;
+    if (!isArtifactVisibleUnderCohortIsolation(db, row, viewer)) return null;
   }
 
   const parsed = parseGitPayloadUri(row.payload_uri);

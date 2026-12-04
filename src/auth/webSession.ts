@@ -9,12 +9,14 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type express from 'express';
+import { newId, nowIso, sha256Hex } from '../db/sqlite.js';
 import { SwarmError } from '../types/errors.js';
 import { authenticateApiKey, authenticateBearerHeader, type AgentContext } from './agentAuth.js';
 import { ensureOperatorProfile } from './operatorIdentity.js';
 
 export const SESSION_COOKIE_NAME = 'caisson_session';
 export const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14; // 14 days
+export const DEFAULT_WEB_LOGIN_TOKEN_TTL_SECONDS = 60; // 60 seconds single-use
 const DEV_FALLBACK_SESSION_SECRET = 'caisson-dev-session-secret-fallback-change-in-prod-v1';
 
 export interface WebSessionPayload {
@@ -387,6 +389,123 @@ export function authenticateWebRequest(
 
 export function isCsrfError(err: unknown): boolean {
   return err instanceof SwarmError && Boolean((err.details as Record<string, unknown> | undefined)?.csrf);
+}
+
+export interface MintedWebLoginTokenResult {
+  token_id: string;
+  token: string;
+  login_url: string;
+  expires_at: string;
+  ttl_seconds: number;
+  operator_id: string;
+  agent_id: string;
+}
+
+/**
+ * Mints a short-lived (default 60s), single-use, SHA-256-hashed web login token stored in
+ * `web_login_tokens` so `caisson login` can open a 1-click authenticated `/me` browser session
+ * without ever placing raw API keys in URLs.
+ */
+export function mintWebLoginToken(
+  db: Database.Database,
+  params: {
+    operatorId: string;
+    agentId: string;
+    baseUrl?: string;
+    ttlSeconds?: number;
+    nowMs?: number;
+  },
+): MintedWebLoginTokenResult {
+  const nowMs = params.nowMs ?? Date.now();
+  const ttlSeconds = Math.max(10, Math.min(300, Math.floor(params.ttlSeconds ?? DEFAULT_WEB_LOGIN_TOKEN_TTL_SECONDS)));
+  const createdAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + ttlSeconds * 1000).toISOString();
+  const pruneBefore = new Date(nowMs - 86_400_000).toISOString();
+
+  const tokenId = newId('wlt');
+  const rawToken = `wlt_${crypto.randomBytes(24).toString('base64url')}`;
+  const tokenHash = sha256Hex(rawToken);
+  const trimmedBase = (params.baseUrl ?? 'https://caisson.tools').replace(/\/+$/, '');
+
+  db.transaction(() => {
+    db.prepare(`DELETE FROM web_login_tokens WHERE expires_at < ?`).run(pruneBefore);
+    db.prepare(`
+      INSERT INTO web_login_tokens (id, operator_id, agent_id, token_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(tokenId, params.operatorId, params.agentId, tokenHash, expiresAt, createdAt);
+  })();
+
+  return {
+    token_id: tokenId,
+    token: rawToken,
+    login_url: `${trimmedBase}/auth/token-login?t=${encodeURIComponent(rawToken)}`,
+    expires_at: expiresAt,
+    ttl_seconds: ttlSeconds,
+    operator_id: params.operatorId,
+    agent_id: params.agentId,
+  };
+}
+
+/**
+ * Verifies and atomically consumes a single-use `web_login_tokens` token.
+ * Returns `{ operatorId, agentId }` on first valid redemption, or `null` if unknown,
+ * expired, already consumed, or if the backing agent key has been revoked.
+ */
+export function consumeWebLoginToken(
+  db: Database.Database,
+  rawToken: string | undefined | null,
+  opts?: { nowIsoOverride?: string },
+): { operatorId: string; agentId: string } | null {
+  if (!rawToken || typeof rawToken !== 'string') return null;
+  const trimmed = rawToken.trim();
+  if (!trimmed || trimmed.length < 16 || trimmed.length > 256) return null;
+
+  const tokenHash = sha256Hex(trimmed);
+  const now = opts?.nowIsoOverride ?? nowIso();
+
+  return db.transaction(() => {
+    const row = db
+      .prepare(
+        `SELECT id, operator_id, agent_id, expires_at, used_at
+         FROM web_login_tokens
+         WHERE token_hash = ?`,
+      )
+      .get(tokenHash) as
+      | {
+          id: string;
+          operator_id: string;
+          agent_id: string;
+          expires_at: string;
+          used_at: string | null;
+        }
+      | undefined;
+
+    if (!row || row.used_at !== null || row.expires_at <= now) {
+      return null;
+    }
+
+    const updated = db
+      .prepare(
+        `UPDATE web_login_tokens
+         SET used_at = ?
+         WHERE id = ? AND used_at IS NULL AND expires_at > ?`,
+      )
+      .run(now, row.id, now);
+    if (updated.changes !== 1) {
+      return null;
+    }
+
+    const ag = db
+      .prepare('SELECT id, operator_id, revoked_at FROM agent_identities WHERE id = ? AND operator_id = ?')
+      .get(row.agent_id, row.operator_id) as
+      | { id: string; operator_id: string; revoked_at: string | null }
+      | undefined;
+    if (!ag || ag.revoked_at) {
+      return null;
+    }
+
+    return { operatorId: ag.operator_id, agentId: ag.id };
+  })();
 }
 
 function escapeAttr(s: string): string {

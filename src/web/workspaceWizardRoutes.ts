@@ -667,7 +667,10 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
         '  <div class="link-row">',
         `    <a href="/w/${encodeURIComponent(opts.createdRepo.slug)}/manage"><strong>Manage DAG &amp; Team Studio →</strong></a>`,
         ...(opts.createdRepo.visibility === 'private'
-          ? []
+          ? [
+              `    <a href="/w/${encodeURIComponent(opts.createdRepo.slug)}/view"><strong>Open Private Workspace Viewer →</strong></a>`,
+              `    <a href="/w/${encodeURIComponent(opts.createdRepo.slug)}/nodes/${encodeURIComponent(opts.createdRepo.task_node_id)}">View Task Node</a>`,
+            ]
           : [
               `    <a href="${escapeHtml(opts.createdRepo.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
               `    <a href="${escapeHtml(opts.createdRepo.urls.explore_node)}">View Task Node</a>`,
@@ -711,7 +714,10 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
         '  <div class="link-row">',
         `    <a href="/w/${encodeURIComponent(opts.createdLean.slug)}/manage"><strong>Manage Multi-Lemma DAG Studio →</strong></a>`,
         ...(opts.createdLean.visibility === 'private'
-          ? []
+          ? [
+              `    <a href="/w/${encodeURIComponent(opts.createdLean.slug)}/view"><strong>Open Private Workspace Viewer →</strong></a>`,
+              `    <a href="/w/${encodeURIComponent(opts.createdLean.slug)}/nodes/${encodeURIComponent(opts.createdLean.lemma_node_id)}">View Target Lemma</a>`,
+            ]
           : [
               `    <a href="${escapeHtml(opts.createdLean.urls.explore_dag)}">Open Live DAG Explorer →</a>`,
               `    <a href="${escapeHtml(opts.createdLean.urls.explore_node)}">View Target Lemma</a>`,
@@ -793,11 +799,12 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     ? [
         '<div class="card" id="cohort-created-card" style="border-color:#059669;border-width:2px">',
         '  <div class="alert alert-ok"><strong>Cohort Workspace Ready!</strong> Every problem node uses per-participant isolated leases (<code class="mono">repeatable = 1</code>) so students and hackathon teams verify concurrently without blocking each other.</div>',
-        `  <p style="margin:0 0 0.45rem"><strong>Cohort:</strong> <code class="mono">${escapeHtml(opts.createdCohort.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdCohort.slug)}</code>) · <span class="badge badge-cloud">${escapeHtml(opts.createdCohort.stack)}</span> · <strong>Join Code:</strong> <code class="mono">${escapeHtml(opts.createdCohort.cohort_join_code)}</code></p>`,
+        `  <p style="margin:0 0 0.45rem"><strong>Cohort:</strong> <code class="mono">${escapeHtml(opts.createdCohort.workspace_id)}</code> (<code class="mono">${escapeHtml(opts.createdCohort.slug)}</code>) · <span class="badge badge-cloud">${escapeHtml(opts.createdCohort.stack)}</span> · <span class="badge ${opts.createdCohort.cohort_isolation === 'independent' ? 'badge-warn' : 'badge-info'}">${escapeHtml(opts.createdCohort.cohort_isolation)}</span>${opts.createdCohort.submission_deadline_at ? ` · <strong>Deadline:</strong> <code class="mono">${escapeHtml(opts.createdCohort.submission_deadline_at)}</code>` : ''} · <strong>Join Code:</strong> <code class="mono">${escapeHtml(opts.createdCohort.cohort_join_code)}</code></p>`,
         '  <div class="link-row">',
         `    <a href="${escapeHtml(opts.createdCohort.urls.grading_matrix)}"><strong>Open Grading Matrix (/w/${escapeHtml(opts.createdCohort.slug)}/cohort) →</strong></a>`,
         `    <a href="${escapeHtml(opts.createdCohort.urls.grading_csv)}">Download CSV</a>`,
         `    <a href="${escapeHtml(opts.createdCohort.urls.manage_studio)}">Manage Problem Set</a>`,
+        `    <a href="${escapeHtml(opts.createdCohort.urls.member_view)}">Member DAG Viewer</a>`,
         ...(opts.createdCohort.visibility === 'public'
           ? [`    <a href="${escapeHtml(opts.createdCohort.urls.explore_dag)}">Public DAG Explorer</a>`]
           : []),
@@ -809,6 +816,7 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
     : '';
 
   const selectedCohortStack = (fv.stack ?? 'node-ts') as CohortStack;
+  const selectedCohortIsolation = fv.cohort_isolation === 'independent' ? 'independent' : 'collaborative';
   const cohortFormHtml = [
     '<div class="card" id="cohort-wizard-form">',
     '  <h2 style="margin:0 0 0.45rem;font-size:1.15rem">Class, Seminar &amp; Hackathon Cohort Workspace</h2>',
@@ -828,6 +836,13 @@ export function renderUnifiedWorkspaceWizardHtml(opts: {
       `<option value="foundry"${selectedCohortStack === 'foundry' ? ' selected' : ''}>Foundry / EVM Solidity (Smart-Contract Security)</option>` +
       '</select></div>',
     '      <div class="field"><label for="course_or_event">Course / Seminar / Hackathon Label (optional)</label><input id="course_or_event" name="course_or_event" type="text" maxlength="120" placeholder="e.g. Fall 2026 · ETHGlobal Track" value="' + escapeHtml(fv.course_or_event ?? '') + '"></div>',
+    '    </div>',
+    '    <div class="form-grid">',
+    '      <div class="field"><label for="cohort_isolation">Homework Isolation Mode</label><select id="cohort_isolation" name="cohort_isolation">' +
+      `<option value="collaborative"${selectedCohortIsolation === 'collaborative' ? ' selected' : ''}>Collaborative — Peers share helpers, lemmas &amp; dead ends</option>` +
+      `<option value="independent"${selectedCohortIsolation === 'independent' ? ' selected' : ''}>Independent (Graded Homework) — Students see only instructor hints + own work</option>` +
+      '</select></div>',
+    '      <div class="field"><label for="submission_deadline_at">Submission Deadline (optional, UTC)</label><input id="submission_deadline_at" name="submission_deadline_at" type="datetime-local" value="' + escapeHtml(fv.submission_deadline_at ?? '') + '"></div>',
     '    </div>',
     '    <div class="field">',
     '      <label for="problems_text">Problem Set List (optional — one per line as <code class="mono">Title | Summary</code>; leave blank for starter problem set)</label>',
@@ -1105,6 +1120,8 @@ export function createWorkspaceWizardRouter(
       'stack',
       'course_or_event',
       'problems_text',
+      'cohort_isolation',
+      'submission_deadline_at',
     ]) {
       if (typeof rawBody[key] === 'string') formValues[key] = rawBody[key];
     }
@@ -1166,6 +1183,10 @@ export function createWorkspaceWizardRouter(
             stack: (formValues.stack?.trim() || 'node-ts') as CohortStack,
             ...(formValues.course_or_event?.trim() ? { course_or_event: formValues.course_or_event.trim() } : {}),
             ...(parsedProblems ? { problems: parsedProblems } : {}),
+            cohort_isolation: formValues.cohort_isolation === 'independent' ? 'independent' : 'collaborative',
+            ...(formValues.submission_deadline_at?.trim()
+              ? { submission_deadline_at: formValues.submission_deadline_at.trim() }
+              : {}),
             visibility: requestedVisibility,
           },
           { baseUrl, apiUrl, envDir: opts?.envDir },

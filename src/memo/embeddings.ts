@@ -13,6 +13,7 @@ import {
   type StorageAdapter,
 } from '../db/adapter.js';
 import { nowIso, sha256Hex } from '../db/sqlite.js';
+import { isArtifactVisibleUnderCohortIsolation } from './artifactIndex.js';
 
 export const DEFAULT_EMBEDDING_DIM = 384;
 
@@ -466,6 +467,10 @@ export type HybridSearchMode = 'hybrid' | 'lexical' | 'semantic';
 export interface HybridSearchOptions {
   query: string;
   agentId: string;
+  /** Optional caller operator ID (for cohort_isolation = 'independent' multi-device ownership). */
+  viewerOperatorId?: string;
+  /** True for unauthenticated / demo callers. */
+  viewerReadOnly?: boolean;
   workspaceId?: string;
   /** G3-3: Restrict search strictly to artifacts authored by any key belonging to this operator (`scope: "my_memory"`). */
   authorOperatorId?: string;
@@ -664,7 +669,14 @@ export function hybridSearchArtifactsSync(
     baseParams.push(...opts.artifactTypes);
   }
 
+  const viewerCtx = {
+    agentId: opts.agentId,
+    operatorId: opts.viewerOperatorId,
+    readOnly: opts.viewerReadOnly,
+  };
+
   const filterTagMatch = (row: any): boolean => {
+    if (!isArtifactVisibleUnderCohortIsolation(db, row, viewerCtx)) return false;
     if (!opts.tags?.length) return true;
     const rowTags = parseRowTags(row.semantic_tags);
     return opts.tags.every((t) => rowTags.includes(t));
