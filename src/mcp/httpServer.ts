@@ -47,6 +47,7 @@ import {
   type WorkspaceWizardRateLimiter,
 } from '../web/workspaceWizardRoutes.js';
 import { createWorkspaceManageRouter } from '../web/workspaceManageRoutes.js';
+import { createProposalRouter } from '../web/proposalRoutes.js';
 import { createPrivateViewerRouter } from '../web/privateViewerRoutes.js';
 import { createCohortRouter } from '../web/cohortRoutes.js';
 import {
@@ -101,10 +102,11 @@ export async function handleMcpWebRequest(
   handlers: SwarmToolHandlers,
   request: Request,
   parsedBody?: unknown,
+  signal?: AbortSignal,
 ): Promise<Response> {
   try {
     const agent = authenticateBearerOrDemoHeader(db, request.headers.get('authorization') ?? undefined);
-    const server = createScopedMcpServer(handlers, agent);
+    const server = createScopedMcpServer(handlers, agent, { signal: signal ?? request.signal });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -143,7 +145,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
   app.use(express.urlencoded({ extended: false }));
 
   app.get('/healthz', (_req, res) => {
-    res.json({ ok: true, service: 'caisson', version: '0.5.0' });
+    res.json({ ok: true, service: 'caisson', version: '0.6.0' });
   });
 
   // Public Domain Pack SDK Discovery API (E5-3)
@@ -166,6 +168,11 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
 
   // Streamable HTTP MCP Endpoint (scoped per authenticated agent)
   app.post('/mcp', async (req, res) => {
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    };
+    res.on('close', onClose);
     try {
       if (process.env.MCP_JSON_RESPONSES !== '0') {
         const headers = new Headers();
@@ -176,7 +183,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
           method: req.method,
           headers,
         });
-        const response = await handleMcpWebRequest(db, handlers, request, req.body);
+        const response = await handleMcpWebRequest(db, handlers, request, req.body, abortCtrl.signal);
         const bytes = Buffer.from(await response.arrayBuffer());
         response.headers.forEach((value, key) => {
           const lower = key.toLowerCase();
@@ -189,7 +196,7 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
         res.end(bytes);
       } else {
         const agent = authenticateBearerOrDemoHeader(db, req.headers.authorization);
-        const server = createScopedMcpServer(handlers, agent);
+        const server = createScopedMcpServer(handlers, agent, { signal: abortCtrl.signal });
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         res.on('close', () => {
           transport.close();
@@ -201,17 +208,39 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
     } catch (err) {
       const swErr = err instanceof SwarmError ? err : new SwarmError('UNAUTHORIZED', 'Authentication failed');
       res.status(swErr.code === 'UNAUTHORIZED' ? 401 : 400).json(swErr.toEnvelope());
+    } finally {
+      res.off('close', onClose);
     }
   });
 
-  // Authenticated Lightweight Verification Run Polling Endpoint (Epic 8 / L3-3)
-  app.get('/v1/runs/:runId', (req, res) => {
+  // Authenticated Lightweight Verification Run Polling Endpoint (Epic 8 / L3-3 + Epic 11 / H3-1 `?wait=0..30` long-poll)
+  app.get('/v1/runs/:runId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    };
+    res.on('close', onClose);
     try {
       const agent = authenticateBearerHeader(db, req.headers.authorization);
-      const run = handlers.getVerificationRun(req.params.runId, agent);
-      res.status(200).json(run);
+      const rawWait = req.query.wait ?? req.query.wait_seconds;
+      let waitSeconds = 0;
+      if (rawWait !== undefined && rawWait !== '') {
+        const parsed = Number(Array.isArray(rawWait) ? rawWait[0] : rawWait);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 30) {
+          throw new SwarmError('INVALID_INPUT', 'Query parameter wait must be a number between 0 and 30 seconds');
+        }
+        waitSeconds = Math.floor(parsed);
+      }
+      const run = await handlers.waitForVerificationRun(req.params.runId, agent, {
+        waitSeconds,
+        signal: abortCtrl.signal,
+      });
+      if (!res.writableEnded) {
+        res.status(200).json(run);
+      }
     } catch (err) {
+      if (res.writableEnded) return;
       if (err instanceof SwarmError) {
         const status = err.code === 'UNAUTHORIZED' ? 401 : err.code === 'NOT_FOUND' ? 404 : 400;
         res.status(status).json(err.toEnvelope());
@@ -220,6 +249,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       res.status(400).json(
         new SwarmError('INVALID_INPUT', err instanceof Error ? err.message : String(err)).toEnvelope(),
       );
+    } finally {
+      res.off('close', onClose);
     }
   });
 
@@ -503,6 +534,8 @@ export function createHttpApp(deps: HttpAppDeps): express.Express {
       githubFetchImpl: deps.githubFetchImpl,
     }),
   );
+  // Epic 11 Group 3 (H3-2): Bottom-Up Contributor Decomposition Proposals (`node_proposals` + Studio 1-Click Approval)
+  app.use(createProposalRouter(db, git, { baseUrl: webBaseUrl }));
   // Epic 10 Group 4 (U4-3): Cohort Workspace Mode (`/w/:slug/cohort`, `/w/:slug/cohort.csv`, `/v1/cohorts/:slug/matrix`)
   app.use(
     createCohortRouter(db, git, {

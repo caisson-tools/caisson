@@ -53,6 +53,8 @@ async function createTestHarness(): Promise<TestHarness> {
   const adminToken = 'adm_test_super_secret_h2_token_12345';
 
   const server = http.createServer();
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -75,6 +77,7 @@ async function createTestHarness(): Promise<TestHarness> {
     baseUrl,
     adminToken,
     close: async () => {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (db.open) db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

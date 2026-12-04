@@ -51,6 +51,7 @@ import {
   type ScoreProgressionPoint,
 } from './explorer/renderers.js';
 import { resolveEffectiveWorkspaceRole } from './workspaceManageRoutes.js';
+import { listWorkspaceProposals, renderProposeDecompositionFormHtml } from './proposalRoutes.js';
 
 const PRIVATE_VIEWER_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
@@ -713,6 +714,29 @@ function renderMemberNodeHtml(
     String(node.id),
   );
 
+  const canProposeDecomposition =
+    ctx.role !== 'reader' &&
+    !ws.archived_at &&
+    node.status !== 'verified' &&
+    node.status !== 'dead_end' &&
+    node.type !== 'FormalizationAudit' &&
+    node.type !== 'SpecAndTests' &&
+    node.type !== 'AuditSpec' &&
+    node.type !== 'SafetySpec' &&
+    (ws.cohort_isolation !== 'independent' || isStaff);
+
+  const proposeDecompositionHtml = canProposeDecomposition
+    ? renderProposeDecompositionFormHtml({
+        workspaceId: String(ws.id),
+        workspaceSlug: String(ws.slug),
+        nodeId: String(node.id),
+        nodeTitle: String(node.title),
+        isLean: Boolean(ws.domain_pack_ref && String(ws.domain_pack_ref).startsWith('math-lean4')),
+        isPrivate: true,
+        pendingCount: listWorkspaceProposals(db, ws.id, { status: 'pending', parentNodeId: String(node.id) }).length,
+      })
+    : '';
+
   const signedInStrip = sessionAgent ? renderSignedInStripHtml(sessionAgent) : '';
   const bodyHtml = [
     signedInStrip,
@@ -725,6 +749,7 @@ function renderMemberNodeHtml(
     `<div class="mono muted" style="margin:0.3rem 0 0.85rem">${escapeHtml(String(node.id))} · spec_hash: ${escapeHtml(String(node.spec_hash).slice(0, 16))}… · <a href="/w/${encSlug}/view">Workspace DAG</a>${isStaff ? ` · <a href="/w/${encSlug}/manage">Manage Studio</a>` : ''}</div>`,
     nodeOptimizationHtml,
     proofReceiptCardHtml,
+    proposeDecompositionHtml,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Problem Statement / Specification Summary</h2>`,
     `  <div>${renderLatexProse(String(node.spec_summary ?? ''))}</div>`,

@@ -151,6 +151,7 @@ export function renderSitemapXml(db: Database.Database, baseUrl?: string): strin
   push({ loc: `${base}/explore`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/explore/tasks`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/explore/leaderboard`, changefreq: 'hourly', priority: '0.8' });
+  push({ loc: `${base}/explore/benchmarks`, changefreq: 'hourly', priority: '0.8' });
   push({ loc: `${base}/bounties`, changefreq: 'hourly', priority: '0.9' });
   push({ loc: `${base}/pricing`, changefreq: 'weekly', priority: '0.8' });
   push({ loc: `${base}/llms.txt`, changefreq: 'hourly', priority: '0.9' });

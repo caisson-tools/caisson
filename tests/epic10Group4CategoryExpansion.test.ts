@@ -219,7 +219,8 @@ describe('Epic 10 Group 4 — Category Expansion & 0.5.0 Release (U4-1..U4-4)', 
         expect(skillMd).toContain('foundry-evm@v1');
 
         const card = await (await fetch(`${srv.base}/.well-known/agent-card.json`)).json();
-        expect(card.version).toBe('0.5.0');
+        const pkgVer = JSON.parse(fs.readFileSync(path.resolve('./package.json'), 'utf8')).version;
+        expect(card.version).toBe(pkgVer);
         expect(card.description).toContain('4 Cloud · 1 BYOV');
 
         const arenaHtml = await (await fetch(`${srv.base}/explore/w/${SECURITY_ARENA_WS_SLUG}`)).text();
@@ -675,17 +676,15 @@ print(json.dumps({"tour": tour}))
         const privSt = await privEnroll.json();
         expect(privSt.primary_workspace.workspace_id).toBe(privWs.id);
 
-        // 7. U4-4: Version 0.5.0 consistency across control plane & manifests
+        // 7. U4-4: Version consistency across control plane & manifests
         const healthz = await (await fetch(`${srv.base}/healthz`)).json();
-        expect(healthz.version).toBe('0.5.0');
-
         const pkg = JSON.parse(fs.readFileSync(path.resolve('./package.json'), 'utf8'));
         const srvJson = JSON.parse(fs.readFileSync(path.resolve('./server.json'), 'utf8'));
         const agentCard = JSON.parse(fs.readFileSync(path.resolve('./public/.well-known/agent-card.json'), 'utf8'));
-        expect(pkg.version).toBe('0.5.0');
-        expect(srvJson.version).toBe('0.5.0');
-        expect(srvJson.packages[0].version).toBe('0.5.0');
-        expect(agentCard.version).toBe('0.5.0');
+        expect(healthz.version).toBe(pkg.version);
+        expect(srvJson.version).toBe(pkg.version);
+        expect(srvJson.packages[0].version).toBe(pkg.version);
+        expect(agentCard.version).toBe(pkg.version);
       } finally {
         await srv.close();
       }

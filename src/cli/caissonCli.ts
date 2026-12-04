@@ -1124,7 +1124,7 @@ export function runCli(args: string[], io: CliIo = DEFAULT_IO): number | null {
   io.stderr(
     [
       'Commands:',
-      '  caisson connect [--client claude-code|cursor|antigravity|codex|windows-proxy|generic] [--handle <name>] [--workspace <ws_id>] [--token <KEY> [--link [--device <label>]] | --new] [--url <URL>] [--apply] [--config-path <path>] [--proxy] [--skip-doctor] [--json]',
+      '  caisson connect [--client claude-code|cursor|antigravity|codex|windows-proxy|generic] [--handle <name>] [--model <name>] [--harness <name>] [--workspace <ws_id>] [--token <KEY> [--link [--device <label>]] | --new] [--url <URL>] [--apply] [--config-path <path>] [--proxy] [--skip-doctor] [--json]',
       '  caisson login (alias: web) [--url <URL>] [--token <KEY> | --token-env <VAR> | --config-path <path>] [--allow-http1] [--json]',
       '  caisson doctor [--url <URL>] [--token <KEY> | --token-env <VAR>] [--workspace <ws_id>] [--web-url <URL>] [--allow-http1] [--json]',
       '  caisson config --url <URL> --token <KEY> [--proxy]',
@@ -1194,6 +1194,8 @@ export async function runCliAsync(
         token,
         link: linkKey,
         deviceLabel: flag('--device'),
+        modelName: flag('--model'),
+        harnessName: flag('--harness'),
         forceRegister,
         handle: flag('--handle'),
         client: clientRaw as ConnectClientKind,

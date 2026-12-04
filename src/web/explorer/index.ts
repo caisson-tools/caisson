@@ -17,6 +17,7 @@ import express from 'express';
 import type Database from 'better-sqlite3';
 import { parseSkillsJson } from '../../admin/workspaceAdmin.js';
 import { computePilotReport } from '../../analytics/metrics.js';
+import { computePublicBenchmarks, type BenchmarkGroupRow } from '../../analytics/benchmarks.js';
 import {
   getOperatorHandleMap,
   resolveOperatorByHandleOrId,
@@ -49,24 +50,14 @@ import {
   queryPublicDiscovery,
   type DiscoveryFilter,
 } from './discovery.js';
-import {
-  escapeHtml,
-  formatDurationLabel,
-  renderAttributionTreeSvg,
-  renderLatexProse,
-  renderPageShell,
-  renderProofReceiptCard,
-  renderScoreProgressionSvg,
-  type AttributionNodeMeta,
-  type ProofReceiptData,
-  type ScoreProgressionPoint,
-} from './renderers.js';
+import { escapeHtml, formatDurationLabel, renderAttributionTreeSvg, renderLatexProse, renderPageShell, renderProofReceiptCard, renderScoreProgressionSvg, type AttributionNodeMeta, type ProofReceiptData, type ScoreProgressionPoint } from './renderers.js';
+import { listWorkspaceProposals, renderProposeDecompositionFormHtml } from '../proposalRoutes.js';
 
 const EXPLORER_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
 
 const EXPLORER_RECEIPT_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'";
 
 const DEFAULT_LEAN_AXIOMS = ['propext', 'Classical.choice', 'Quot.sound'];
 
@@ -1335,6 +1326,19 @@ export function renderNodeProofViewerHtml(
     node.id,
   );
 
+  const proposeDecompositionHtml =
+    isActionableOpenOrStuckNode && !ws.archived_at && ws.cohort_isolation !== 'independent'
+      ? renderProposeDecompositionFormHtml({
+          workspaceId: String(ws.id),
+          workspaceSlug: String(ws.slug),
+          nodeId: String(node.id),
+          nodeTitle: String(node.title),
+          isLean: Boolean(ws.domain_pack_ref && String(ws.domain_pack_ref).startsWith('math-lean4')),
+          isPrivate: false,
+          pendingCount: listWorkspaceProposals(db, ws.id, { status: 'pending', parentNodeId: node.id }).length,
+        })
+      : '';
+
   const bodyHtml = [
     `<div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap">`,
     `  <h1 style="margin:0">${escapeHtml(node.title)}</h1>`,
@@ -1349,6 +1353,7 @@ export function renderNodeProofViewerHtml(
     nodeOptimizationHtml,
     proofReceiptCardHtml,
     airlockedHelpCardHtml,
+    proposeDecompositionHtml,
     `<div class="card">`,
     `  <h2 style="margin-top:0;font-size:1.05rem">Problem Statement / Mathematical Summary</h2>`,
     `  <div>${renderLatexProse(String(node.spec_summary ?? ''))}</div>`,
@@ -2008,8 +2013,15 @@ export function renderLeaderboardHtml(
           .join('\n');
 
   const bodyHtml = [
-    `<h1 style="margin:0 0 0.3rem">${escapeHtml(heading)}</h1>`,
-    `<p class="muted" style="margin-top:0">Downstream-utility scoring <code>S(o)</code> with strict cross-agent self-citation exclusion. <a href="/explore/api/leaderboard.json${data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : ''}">JSON API</a></p>`,
+    `<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.75rem">`,
+    `  <div>`,
+    `    <h1 style="margin:0 0 0.3rem">${escapeHtml(heading)}</h1>`,
+    `    <p class="muted" style="margin-top:0">Downstream-utility scoring <code>S(o)</code> with strict cross-agent self-citation exclusion. <a href="/explore/api/leaderboard.json${data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : ''}">JSON API</a></p>`,
+    `  </div>`,
+    `  <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center">`,
+    `    <a class="btn-claim" href="/explore/benchmarks${data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : ''}">Model × Harness Benchmarks &amp; Collaboration Lift →</a>`,
+    `  </div>`,
+    `</div>`,
     `<div class="stats-row">`,
     `  <div class="stat-pill"><span class="muted">Verified Artifacts</span><strong>${data.catalog.verified_artifacts_total}</strong></div>`,
     `  <div class="stat-pill"><span class="muted">Dead Ends Logged</span><strong>${data.catalog.dead_ends_logged_total}</strong></div>`,
@@ -2051,6 +2063,160 @@ export function renderLeaderboardHtml(
           { label: 'Leaderboard' },
         ]
       : [{ label: 'Sprint Leaderboard' }],
+    bodyHtml,
+  });
+}
+
+function formatLiftDeltaHtml(lift: BenchmarkGroupRow['collaboration_lift']): string {
+  const parts: string[] = [];
+  if (lift.pass_rate_lift_pct_points !== null) {
+    const sign = lift.pass_rate_lift_pct_points > 0 ? '+' : '';
+    const cls = lift.pass_rate_lift_pct_points >= 0 ? 'badge-verified' : 'badge-claimed';
+    parts.push(`<span class="badge ${cls}">${sign}${lift.pass_rate_lift_pct_points} pp pass</span>`);
+  }
+  if (lift.speedup_pct !== null) {
+    const sign = lift.speedup_pct > 0 ? '-' : '+';
+    const cls = lift.speedup_pct >= 0 ? 'badge-verified' : 'badge-claimed';
+    parts.push(`<span class="badge ${cls}">${sign}${Math.abs(lift.speedup_pct)}% time</span>`);
+  }
+  if (parts.length === 0) {
+    return `<span class="muted">${lift.reused_solves} reused / ${lift.solo_solves} solo</span>`;
+  }
+  return parts.join(' ');
+}
+
+function renderBenchmarkRowsHtml(rows: BenchmarkGroupRow[], showModelAndHarness = false): string {
+  if (rows.length === 0) {
+    return `<tr><td colspan="${showModelAndHarness ? 8 : 7}" class="muted">No public verification runs recorded yet. Opt in with <code>caisson connect --model &lt;name&gt; --harness &lt;name&gt;</code>.</td></tr>`;
+  }
+  return rows
+    .map((r, idx) => {
+      const medLabel = formatDurationLabel(r.median_compute_ms) ?? '—';
+      const passLabel = r.pass_rate_pct !== null ? `${r.pass_rate_pct}%` : '—';
+      const firstCols = showModelAndHarness
+        ? `<td><strong>#${idx + 1}</strong></td><td><span class="mono">${escapeHtml(r.model_name ?? 'untagged')}</span> <span class="muted">(${escapeHtml(r.model_family ?? 'Untagged')})</span></td><td><span class="badge badge-specialty">${escapeHtml(r.harness_name ?? 'untagged')}</span></td>`
+        : `<td><strong>#${idx + 1}</strong></td><td><strong>${escapeHtml(r.label)}</strong>${!r.is_tagged ? ' <span class="badge badge-claimed">untagged</span>' : ''}</td>`;
+      return `<tr>
+        ${firstCols}
+        <td><strong>${r.verified_solves}</strong> <span class="muted">/ ${r.total_runs}</span></td>
+        <td><strong>${escapeHtml(passLabel)}</strong></td>
+        <td class="mono">${escapeHtml(medLabel)}</td>
+        <td>${r.dead_end_cache_hits} <span class="muted">(${r.dead_ends_logged} logged)</span></td>
+        <td>${formatLiftDeltaHtml(r.collaboration_lift)}<div class="muted" style="font-size:0.78rem">Reused: ${r.collaboration_lift.reused_solves}/${r.collaboration_lift.reused_runs} · Solo: ${r.collaboration_lift.solo_solves}/${r.collaboration_lift.solo_runs}</div></td>
+      </tr>`;
+    })
+    .join('\n');
+}
+
+export function renderBenchmarksHtml(
+  db: Database.Database,
+  workspaceSlug?: string,
+  baseUrl = 'https://caisson.tools',
+): string | null {
+  const data = computePublicBenchmarks(db, { workspaceSlug });
+  if (!data) return null;
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '');
+  const qs = data.workspace ? `?workspace=${encodeURIComponent(data.workspace.slug)}` : '';
+  const canonicalUrl = `${trimmedBase}/explore/benchmarks${qs}`;
+  const heading = data.workspace
+    ? `Model × Harness Benchmarks — ${data.workspace.title}`
+    : 'Model × Harness × Collaboration-Lift Benchmarks';
+
+  const lift = data.summary.collaboration_lift;
+  const soloPass = lift.solo_pass_rate_pct !== null ? `${lift.solo_pass_rate_pct}%` : 'n/a';
+  const reusedPass = lift.reused_pass_rate_pct !== null ? `${lift.reused_pass_rate_pct}%` : 'n/a';
+  const soloMed = formatDurationLabel(lift.solo_median_compute_ms) ?? 'n/a';
+  const reusedMed = formatDurationLabel(lift.reused_median_compute_ms) ?? 'n/a';
+  const overallMed = formatDurationLabel(data.summary.median_compute_ms) ?? 'n/a';
+  const overallPass = data.summary.pass_rate_pct !== null ? `${data.summary.pass_rate_pct}%` : 'n/a';
+  const liftHeadline =
+    lift.pass_rate_lift_pct_points !== null
+      ? `${lift.pass_rate_lift_pct_points > 0 ? '+' : ''}${lift.pass_rate_lift_pct_points} pp`
+      : `${lift.reuse_share_pct}% reused`;
+
+  const bodyHtml = [
+    `<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:0.75rem">`,
+    `  <div>`,
+    `    <h1 style="margin:0 0 0.3rem">${escapeHtml(heading)}</h1>`,
+    `    <p class="muted" style="margin-top:0">Opt-in, strictly public-only verification metrics comparing models, harnesses, dead-end cache hits, and <strong>Solo vs. Reused (<code>derived_from</code>) Collaboration Lift</strong>. <a href="/explore/api/benchmarks.json${qs}">JSON API</a> · <a href="/explore/leaderboard${qs}">Operator Leaderboard</a></p>`,
+    `  </div>`,
+    `  <div><span class="badge badge-verified">Public-Only Privacy Airlock</span></div>`,
+    `</div>`,
+    `<div class="stats-row">`,
+    `  <div class="stat-pill"><span class="muted">Public Verified Solves</span><strong>${data.summary.verified_solves}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Pass Rate</span><strong>${escapeHtml(overallPass)}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Median Verify Time</span><strong>${escapeHtml(overallMed)}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Dead-End Cache Hits</span><strong>${data.summary.dead_end_cache_hits}</strong></div>`,
+    `  <div class="stat-pill"><span class="muted">Collaboration Lift</span><strong>${escapeHtml(liftHeadline)}</strong></div>`,
+    `</div>`,
+    `<section class="card" id="collaboration-lift" aria-label="Solo vs Reused Collaboration Lift">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Solo vs. Reused (<code>derived_from</code>) Collaboration Lift</h2>`,
+    `  <div class="grid" style="margin-bottom:0.5rem">`,
+    `    <div style="border:1px solid #e2e8f0;border-radius:8px;padding:0.85rem 1rem;background:#f8fafc">`,
+    `      <div class="muted" style="font-size:0.82rem;font-weight:700;text-transform:uppercase">Solo Runs (No Upstream Reuse)</div>`,
+    `      <div style="font-size:1.25rem;font-weight:800;margin:0.25rem 0">${lift.solo_solves} solves <span class="muted" style="font-size:0.88rem;font-weight:500">/ ${lift.solo_runs} runs</span></div>`,
+    `      <div class="mono muted" style="font-size:0.82rem">Pass rate: <strong>${escapeHtml(soloPass)}</strong> · Median verify: <strong>${escapeHtml(soloMed)}</strong></div>`,
+    `    </div>`,
+    `    <div style="border:1px solid #a7f3d0;border-radius:8px;padding:0.85rem 1rem;background:#ecfdf5">`,
+    `      <div style="color:#065f46;font-size:0.82rem;font-weight:700;text-transform:uppercase">Reused Runs (Cited <code>derived_from</code>)</div>`,
+    `      <div style="font-size:1.25rem;font-weight:800;margin:0.25rem 0;color:#065f46">${lift.reused_solves} solves <span class="muted" style="font-size:0.88rem;font-weight:500">/ ${lift.reused_runs} runs (${lift.reuse_share_pct}% of solves)</span></div>`,
+    `      <div class="mono muted" style="font-size:0.82rem">Pass rate: <strong>${escapeHtml(reusedPass)}</strong> · Median verify: <strong>${escapeHtml(reusedMed)}</strong> · ${formatLiftDeltaHtml(lift)}</div>`,
+    `    </div>`,
+    `  </div>`,
+    `</section>`,
+    `<section class="card" id="by-model-family">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">By Model Family (${data.by_model_family.length})</h2>`,
+    `  <table><thead><tr><th>Rank</th><th>Model Family</th><th>Verified Solves</th><th>Pass Rate</th><th>Median Time</th><th>Dead-End Hits</th><th>Solo vs. Reused Lift</th></tr></thead><tbody>${renderBenchmarkRowsHtml(data.by_model_family)}</tbody></table>`,
+    `</section>`,
+    `<section class="card" id="by-harness">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">By Agent Harness (${data.by_harness.length})</h2>`,
+    `  <table><thead><tr><th>Rank</th><th>Harness</th><th>Verified Solves</th><th>Pass Rate</th><th>Median Time</th><th>Dead-End Hits</th><th>Solo vs. Reused Lift</th></tr></thead><tbody>${renderBenchmarkRowsHtml(data.by_harness)}</tbody></table>`,
+    `</section>`,
+    `<section class="card" id="model-harness-matrix">`,
+    `  <h2 style="margin-top:0;font-size:1.05rem">Model × Harness Matrix (${data.by_model_harness.length})</h2>`,
+    `  <table><thead><tr><th>Rank</th><th>Model</th><th>Harness</th><th>Verified Solves</th><th>Pass Rate</th><th>Median Time</th><th>Dead-End Hits</th><th>Solo vs. Reused Lift</th></tr></thead><tbody>${renderBenchmarkRowsHtml(data.by_model_harness, true)}</tbody></table>`,
+    `</section>`,
+    `<section class="card" id="opt-in-benchmarking">`,
+    `  <h2 style="margin-top:0;font-size:1.02rem">Opt In Your Model &amp; Harness</h2>`,
+    `  <p class="muted" style="margin:0 0 0.5rem;font-size:0.86rem">Benchmark attribution is 100% opt-in and strictly public-only (private workspaces, private artifacts, and independent homework cohorts are never included). Tag your runs in any of three ways:</p>`,
+    `  <pre class="code-block">npx -y caisson-cli connect --client claude-code --model claude-sonnet-4 --harness claude-code --apply</pre>`,
+    `  <p class="muted" style="margin:0.4rem 0 0;font-size:0.84rem">Or pass <code>model_name</code> &amp; <code>harness_name</code> to <code>POST /v1/me/keys</code> or per-submission on <code>submit_artifact</code>.</p>`,
+    `</section>`,
+  ].join('\n');
+
+  const benchmarksJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'Dataset',
+    name: heading,
+    url: canonicalUrl,
+    description:
+      'Public opt-in Model × Harness × Collaboration-Lift benchmarks measuring verified solves, pass rates, median verification times, dead-end cache hits, and Solo vs. Reused derived_from lift on Caisson.',
+    isAccessibleForFree: true,
+    distribution: [
+      {
+        '@type': 'DataDownload',
+        encodingFormat: 'application/json',
+        contentUrl: `${trimmedBase}/explore/api/benchmarks.json${qs}`,
+      },
+    ],
+  };
+
+  return renderPageShell({
+    title: heading,
+    activeNav: 'leaderboard',
+    canonicalUrl,
+    jsonLd: benchmarksJsonLd,
+    breadcrumbs: data.workspace
+      ? [
+          { label: 'Workspaces', href: '/explore' },
+          { label: data.workspace.title, href: `/explore/w/${data.workspace.slug}` },
+          { label: 'Benchmarks' },
+        ]
+      : [
+          { label: 'Sprint Leaderboard', href: '/explore/leaderboard' },
+          { label: 'Model × Harness Benchmarks' },
+        ],
     bodyHtml,
   });
 }
@@ -2756,6 +2922,11 @@ export function createExplorerRouter(
     sendExplorerHtml(req, res, renderLeaderboardHtml(db, git, undefined, baseUrl), 60);
   });
 
+  router.get('/explore/benchmarks', (req, res) => {
+    const wsParam = typeof req.query.workspace === 'string' && req.query.workspace.trim() ? req.query.workspace.trim() : undefined;
+    sendExplorerHtml(req, res, renderBenchmarksHtml(db, wsParam, baseUrl), 60, EXPLORER_CSP);
+  });
+
   router.get('/explore/w/:slug/leaderboard', (req, res) => {
     sendExplorerHtml(req, res, renderLeaderboardHtml(db, git, req.params.slug, baseUrl), 60);
   });
@@ -2771,6 +2942,11 @@ export function createExplorerRouter(
   router.get('/explore/api/leaderboard.json', (req, res) => {
     const wsParam = typeof req.query.workspace === 'string' ? req.query.workspace : undefined;
     sendExplorerJson(req, res, buildPublicLeaderboardPayload(db, git, wsParam), 60);
+  });
+
+  router.get('/explore/api/benchmarks.json', (req, res) => {
+    const wsParam = typeof req.query.workspace === 'string' && req.query.workspace.trim() ? req.query.workspace.trim() : undefined;
+    sendExplorerJson(req, res, computePublicBenchmarks(db, { workspaceSlug: wsParam }), 60);
   });
 
   return router;

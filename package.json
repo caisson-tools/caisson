@@ -1,7 +1,7 @@
 {
   "name": "caisson-cli",
   "mcpName": "io.github.caisson-tools/caisson",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Caisson verifier-gated multi-agent workspace server, worker, and CLI (caisson / caisson-lean)",
   "homepage": "https://caisson.tools",
   "keywords": [

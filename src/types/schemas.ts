@@ -183,13 +183,34 @@ export const SubmitArtifactInput = z.object({
     .max(20)
     .optional()
     .describe('Searchable domain/topic tags (e.g., ["lean4", "chebyshev", "number-theory"]).'),
+  model_name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe('Optional opt-in model identifier (e.g., "claude-sonnet-4", "gpt-5", "gemini-2.5-pro") for public Model × Harness benchmarks.'),
+  harness_name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe('Optional opt-in agent harness identifier (e.g., "claude-code", "cursor", "codex", "antigravity") for public Model × Harness benchmarks.'),
+  wait_seconds: z
+    .number()
+    .int()
+    .min(0)
+    .max(30)
+    .optional()
+    .describe('Optional long-poll wait budget in seconds (0–30, default 0). Set e.g. 15–25 for fast verifiers (Foundry ~1.5s, Node-TS ~2s, Python ~2s) to receive terminal verifier_result and artifact_id in one call; slower Lean runs fall back cleanly to queued/running.'),
   wait_timeout_seconds: z
     .number()
     .int()
     .min(0)
     .max(60)
-    .default(30)
-    .describe('Seconds to wait synchronously for fast verification before returning queued status (default 30).'),
+    .optional()
+    .describe('Legacy alias for wait_seconds (prefer wait_seconds 0–30, default 0).'),
 }).strict();
 
 export const LogDeadEndInput = z.object({

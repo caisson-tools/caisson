@@ -57,6 +57,7 @@ import {
 } from '../worker/githubSync.js';
 import { sanitizePublicRunLogs } from './explorer/index.js';
 import { escapeHtml } from './explorer/renderers.js';
+import { renderStudioProposalsSectionHtml } from './proposalRoutes.js';
 import {
   mintScopedTeammateInvite,
   type MintedTeammateInviteResult,
@@ -867,6 +868,8 @@ function renderWorkspaceManageStudioHtml(opts: {
     '</div>',
   ].join('\n');
 
+  const proposalsCardHtml = renderStudioProposalsSectionHtml(db, ws, role === 'owner' || role === 'auditor');
+
   const bodyHtml = [
     signedInStripHtml,
     `<div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap">`,
@@ -893,6 +896,7 @@ function renderWorkspaceManageStudioHtml(opts: {
     errorHtml,
     mintedInviteHtml,
     githubSyncCardHtml,
+    proposalsCardHtml,
     operationsCardHtml,
     `<div class="card" id="dag-nodes">`,
     `  <h2 style="margin:0 0 0.55rem;font-size:1.08rem">Problem DAG Nodes (${nodes.length}) &amp; Edges (${edges.length})</h2>`,

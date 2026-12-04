@@ -83,7 +83,11 @@ function registerAnnotatedTool<T>(
   }
 }
 
-export function createScopedMcpServer(handlers: SwarmToolHandlers, agent: AgentContext): McpServer {
+export function createScopedMcpServer(
+  handlers: SwarmToolHandlers,
+  agent: AgentContext,
+  opts?: { signal?: AbortSignal },
+): McpServer {
   const server = new McpServer({ name: 'caisson', version: '0.1.0' });
 
   // Register discovery/read-only tools first to encourage cache-first routing behavior.
@@ -112,7 +116,7 @@ export function createScopedMcpServer(handlers: SwarmToolHandlers, agent: AgentC
     server,
     MCP_TOOL_METADATA.submit_artifact,
     SubmitArtifactInput.shape,
-    wrapTool((a) => handlers.submitArtifact(a, agent)),
+    wrapTool((a) => handlers.submitArtifact(a, agent, { signal: opts?.signal })),
   );
 
   registerAnnotatedTool(

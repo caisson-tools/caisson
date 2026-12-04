@@ -44,6 +44,28 @@ import {
   SubmitArtifactInput,
 } from '../types/schemas.js';
 
+function sanitizeOptInTag(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(/[\x00-\x1F\x7F]/g, '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, maxLen);
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class SwarmToolHandlers {
   private readonly packRegistry: DomainPackRegistry;
   private readonly globalComputeLimitsOverride?: Partial<GlobalComputeLimits>;
@@ -999,8 +1021,12 @@ export class SwarmToolHandlers {
     };
   }
 
-  /** 4. submit_artifact (Stage 0 Control-Plane Preflight + Enqueue + Optional Sync Wait) */
-  async submitArtifact(rawInput: unknown, agent: AgentContext) {
+  /** 4. submit_artifact (Stage 0 Control-Plane Preflight + Enqueue + Optional Long-Poll Wait) */
+  async submitArtifact(
+    rawInput: unknown,
+    agent: AgentContext,
+    opts?: { signal?: AbortSignal; pollIntervalMs?: number },
+  ) {
     const t0 = performance.now();
     this.assertWritableAgent(agent, 'submit_artifact');
     const input = SubmitArtifactInput.parse(rawInput);
@@ -1254,6 +1280,19 @@ export class SwarmToolHandlers {
       `attempt(${node.id}): ${runId} by ${agent.agentId}`,
     );
 
+    const payloadMetaObj =
+      input.payload.metadata && typeof input.payload.metadata === 'object'
+        ? (input.payload.metadata as Record<string, unknown>)
+        : {};
+    const optInModelName = sanitizeOptInTag(
+      input.model_name ?? payloadMetaObj.model_name ?? payloadMetaObj.model,
+      128,
+    );
+    const optInHarnessName = sanitizeOptInTag(
+      input.harness_name ?? payloadMetaObj.harness_name ?? payloadMetaObj.harness,
+      64,
+    );
+
     this.db.transaction(() => {
       this.db.prepare(`
         INSERT INTO verification_runs
@@ -1274,6 +1313,8 @@ export class SwarmToolHandlers {
           semantic_tags: input.semantic_tags ?? [],
           derived_from: input.derived_from,
           entrypoint: input.payload.entrypoint ?? files[0]?.path,
+          ...(optInModelName ? { model_name: optInModelName } : {}),
+          ...(optInHarnessName ? { harness_name: optInHarnessName } : {}),
           ...(isRepeatable ? { practice_mode: true } : {}),
           ...(lockedStake ? { anti_slop_stake_id: lockedStake.id } : {}),
         }),
@@ -1288,10 +1329,20 @@ export class SwarmToolHandlers {
       }
     })();
 
-    const deadline = Date.now() + input.wait_timeout_seconds * 1000;
+    const waitSeconds = input.wait_seconds ?? input.wait_timeout_seconds ?? 0;
+    const pollMs = Math.max(25, Math.min(opts?.pollIntervalMs ?? 250, 1000));
+    const deadline = Date.now() + waitSeconds * 1000;
     let runRow = this.db.prepare('SELECT * FROM verification_runs WHERE id = ?').get(runId) as any;
-    while ((runRow.status === 'queued' || runRow.status === 'running') && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 250));
+    while (
+      waitSeconds > 0 &&
+      (runRow.status === 'queued' || runRow.status === 'running') &&
+      Date.now() < deadline &&
+      !opts?.signal?.aborted
+    ) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const continued = await sleepWithSignal(Math.min(pollMs, remainingMs), opts?.signal);
+      if (!continued) break;
       runRow = this.db.prepare('SELECT * FROM verification_runs WHERE id = ?').get(runId) as any;
     }
 
@@ -1332,6 +1383,7 @@ export class SwarmToolHandlers {
     return {
       run_id: runId,
       node_id: node.id,
+      status: runRow.status,
       node_status: isRepeatable ? 'open' : updatedNode.status,
       merged: runRow.status === 'pass' && Boolean(artifact),
       artifact_id: artifact?.id ?? null,
@@ -1378,7 +1430,7 @@ export class SwarmToolHandlers {
 
     const commitSha = this.git.commitDeadEndRecord(ws.git_repo_uri, node.id, artifactId, record);
     const payloadUri = `git://${ws.slug}@${commitSha}/nodes/${node.id}/dead_ends/${artifactId}.json`;
-    const isRepeatable = Boolean(node.repeatable);
+    const isRepeatable = Boolean(node.repeatable) || ws.workspace_mode === 'optimization';
     const nextStatus = isRepeatable ? 'open' : input.release_lease ? 'open' : node.status;
 
     this.db.transaction(() => {
@@ -1667,5 +1719,37 @@ export class SwarmToolHandlers {
       completed_at: row.completed_at ?? null,
       verifier_result: row.verifier_result ? JSON.parse(row.verifier_result) : null,
     };
+  }
+
+  /**
+   * H3-1 Long-Poll Verification Run Status helper (`GET /v1/runs/:runId?wait=25`):
+   * Waits cleanly up to `waitSeconds` (clamped to 0..30) at `pollIntervalMs` (default 250ms),
+   * aborting immediately on client disconnect (`signal`), until the run reaches a terminal status
+   * (`pass | fail | error`) or the budget elapses.
+   */
+  async waitForVerificationRun(
+    runId: string,
+    agent: AgentContext,
+    opts?: { waitSeconds?: number; signal?: AbortSignal; pollIntervalMs?: number },
+  ) {
+    let run = this.getVerificationRun(runId, agent);
+    const rawWait = opts?.waitSeconds ?? 0;
+    const waitSeconds = Math.max(0, Math.min(30, Math.floor(rawWait)));
+    if (waitSeconds <= 0) return run;
+
+    const pollMs = Math.max(25, Math.min(opts?.pollIntervalMs ?? 250, 1000));
+    const deadline = Date.now() + waitSeconds * 1000;
+    while (
+      (run.status === 'queued' || run.status === 'running') &&
+      Date.now() < deadline &&
+      !opts?.signal?.aborted
+    ) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const continued = await sleepWithSignal(Math.min(pollMs, remainingMs), opts?.signal);
+      if (!continued) break;
+      run = this.getVerificationRun(runId, agent);
+    }
+    return run;
   }
 }

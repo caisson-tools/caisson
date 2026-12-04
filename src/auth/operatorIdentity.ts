@@ -44,6 +44,8 @@ export interface OperatorKeyRecord {
   downstream_reuse_count: number;
   client: string | null;
   device_label: string | null;
+  model_name: string | null;
+  harness_name: string | null;
   active: boolean;
   revoked_at: string | null;
   created_at: string;
@@ -469,6 +471,8 @@ export function listOperatorKeys(db: Database.Database, operatorId: string): Ope
       downstream_reuse_count: Number(r.downstream_reuse_count ?? 0),
       client: typeof meta.client === 'string' ? meta.client : null,
       device_label: typeof meta.device_label === 'string' ? meta.device_label : null,
+      model_name: typeof meta.model_name === 'string' ? meta.model_name : null,
+      harness_name: typeof meta.harness_name === 'string' ? meta.harness_name : null,
       active: !r.revoked_at,
       revoked_at: r.revoked_at ? String(r.revoked_at) : null,
       created_at: String(r.created_at),
@@ -516,6 +520,8 @@ export function linkAgentKeyToOperator(
     displayName?: string;
     client?: string;
     deviceLabel?: string;
+    modelName?: string;
+    harnessName?: string;
     inviteUpgraded?: boolean;
     requestedTier?: 'sandbox' | 'standard' | 'trusted';
     inheritMemberships?: boolean;
@@ -532,6 +538,8 @@ export function linkAgentKeyToOperator(
 
   const clientTag = params.client?.trim() || 'agent';
   const deviceTag = params.deviceLabel?.trim();
+  const modelTag = params.modelName?.trim();
+  const harnessTag = params.harnessName?.trim();
   const displayName =
     params.displayName?.trim() ||
     (deviceTag ? `${profile.handle} (${deviceTag})` : `${profile.handle} (${clientTag})`);
@@ -548,6 +556,8 @@ export function linkAgentKeyToOperator(
         handle: profile.handle,
         client: clientTag,
         ...(deviceTag ? { device_label: deviceTag } : {}),
+        ...(modelTag ? { model_name: modelTag } : {}),
+        ...(harnessTag ? { harness_name: harnessTag } : {}),
         ...(params.authenticatingAgentId ? { linked_by_agent_id: params.authenticatingAgentId } : {}),
       },
     });

@@ -48,6 +48,10 @@ export interface ConnectOptions {
   link?: boolean;
   /** Optional device label when minting or linking a key (e.g. 'work-laptop'). */
   deviceLabel?: string;
+  /** Optional opt-in model name for public Model × Harness benchmarks (e.g. 'claude-sonnet-4'). */
+  modelName?: string;
+  /** Optional opt-in harness name for public Model × Harness benchmarks (e.g. 'claude-code'). */
+  harnessName?: string;
   /** Force minting a fresh sandbox key even if token is present in env. */
   forceRegister?: boolean;
   handle?: string;
@@ -80,6 +84,8 @@ export interface ConnectReport {
   agent_id: string | null;
   operator_id: string | null;
   handle: string | null;
+  model_name: string | null;
+  harness_name: string | null;
   rate_limit_tier: string | null;
   hourly_verification_quota: number | null;
   api_key_prefix: string;
@@ -332,6 +338,8 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
       const linkPayload: Record<string, unknown> = { client };
       if (opts.deviceLabel?.trim()) linkPayload.device_label = opts.deviceLabel.trim();
       else linkPayload.device_label = os.hostname().slice(0, 48);
+      if (opts.modelName?.trim()) linkPayload.model_name = opts.modelName.trim();
+      if (opts.harnessName?.trim()) linkPayload.harness_name = opts.harnessName.trim();
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -377,6 +385,8 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
       const payload: Record<string, unknown> = { client };
       if (opts.handle?.trim()) payload.handle = opts.handle.trim();
       if (opts.deviceLabel?.trim()) payload.device_label = opts.deviceLabel.trim();
+      if (opts.modelName?.trim()) payload.model_name = opts.modelName.trim();
+      if (opts.harnessName?.trim()) payload.harness_name = opts.harnessName.trim();
       if (opts.workspaceId?.trim()) payload.workspace_id = opts.workspaceId.trim();
       if (opts.inviteCode?.trim()) payload.invite_code = opts.inviteCode.trim();
 
@@ -496,6 +506,8 @@ export async function runCaissonConnect(opts: ConnectOptions = {}): Promise<Conn
     agent_id: agentId,
     operator_id: operatorId,
     handle,
+    model_name: opts.modelName?.trim() || null,
+    harness_name: opts.harnessName?.trim() || null,
     rate_limit_tier: rateLimitTier,
     hourly_verification_quota: hourlyQuota,
     api_key_prefix: apiKeyPrefix,
@@ -523,6 +535,8 @@ export function formatConnectReport(report: ConnectReport): string {
     `  Mode      : ${modeLine}`,
     ...(report.handle ? [`  Operator  : @${report.handle}${report.operator_id ? ` (${report.operator_id})` : ''}`] : []),
     `  Client    : ${report.client}`,
+    ...(report.model_name ? [`  Model     : ${report.model_name}`] : []),
+    ...(report.harness_name ? [`  Harness   : ${report.harness_name}`] : []),
     `  Workspace : ${report.workspace_id}`,
     `  MCP URL   : ${report.api_url}`,
   ];

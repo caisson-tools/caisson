@@ -1102,6 +1102,8 @@ const LinkKeyBodySchema = z
     display_name: z.string().trim().min(1).max(64).optional(),
     client: z.string().trim().min(1).max(32).optional(),
     device_label: z.string().trim().min(1).max(64).optional(),
+    model_name: z.string().trim().min(1).max(128).optional(),
+    harness_name: z.string().trim().min(1).max(64).optional(),
     inherit_memberships: z.boolean().default(true),
   })
   .strict();
@@ -1828,6 +1830,8 @@ export function createMeRouter(
         displayName: body.display_name,
         client: body.client,
         deviceLabel: body.device_label,
+        modelName: body.model_name,
+        harnessName: body.harness_name,
         inheritMemberships: body.inherit_memberships,
       });
       res.status(201).json(linked);
